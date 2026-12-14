@@ -80,7 +80,7 @@ jobs:
   build-macos:
     name: macOS (${{ matrix.arch }})
     needs: prepare
-    runs-on: macos-14
+    runs-on: macos-latest
     strategy:
       fail-fast: false
       matrix:
@@ -175,6 +175,7 @@ jobs:
   publish:
     name: Generate Checksums & Publish GitHub Release
     needs: [prepare, build-windows, build-macos, build-linux]
+    if: ${{ always() && needs.prepare.result == 'success' && (needs.build-windows.result == 'success' || needs.build-macos.result == 'success' || needs.build-linux.result == 'success') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -206,6 +207,7 @@ jobs:
           name: Tylos ${{ needs.prepare.outputs.tag }}
           prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
           generate_release_notes: true
+          fail_on_unmatched_files: false
           files: |
             dist/Tylos-Setup-x64.exe
             dist/Tylos-Portable-win64.zip
