@@ -14,7 +14,7 @@ cask "tylos" do
       verified: "github.com/ThanhLoc1964/Tylos/"
   name "Tylos"
   desc "Native Rust & GPUI code editor and multi-agent worktree orchestrator"
-  homepage "https://tylos-web.vercel.app"
+  homepage "https://tylos.locchomchia.io.vn"
 
   depends_on macos: ">= :monterey"
 

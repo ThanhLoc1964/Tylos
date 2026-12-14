@@ -3,9 +3,9 @@ PackageIdentifier: Tylos.Tylos
 PackageVersion: 0.1.0
 PackageLocale: en-US
 Publisher: Tylos Project
-PublisherUrl: https://tylos-web.vercel.app
+PublisherUrl: https://tylos.locchomchia.io.vn
 PackageName: Tylos
-PackageUrl: https://tylos-web.vercel.app/download
+PackageUrl: https://tylos.locchomchia.io.vn/download
 License: MIT
 ShortDescription: Native Rust & GPUI code editor and multi-agent worktree orchestrator
 Moniker: tylos
