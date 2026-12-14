@@ -10,11 +10,11 @@ cask "tylos" do
   sha256 arm:   "REPLACE_ARM64_SHA256",
          intel: "REPLACE_X64_SHA256"
 
-  url "https://github.com/OWNER/TYLOS/releases/download/v#{version}/Tylos-macos-#{arch}.dmg",
-      verified: "github.com/OWNER/TYLOS/"
+  url "https://github.com/ThanhLoc1964/Tylos/releases/download/v#{version}/Tylos-macos-#{arch}.dmg",
+      verified: "github.com/ThanhLoc1964/Tylos/"
   name "Tylos"
   desc "Native Rust & GPUI code editor and multi-agent worktree orchestrator"
-  homepage "https://tylos.vercel.app"
+  homepage "https://tylos-web.vercel.app"
 
   depends_on macos: ">= :monterey"
 

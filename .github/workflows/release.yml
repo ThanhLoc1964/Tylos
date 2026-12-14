@@ -52,7 +52,7 @@ jobs:
     runs-on: windows-latest
     env:
       TYLOS_UPDATE_URL: https://api.github.com/repos/${{ github.repository }}/releases/latest
-      TYLOS_DOWNLOAD_URL: ${{ vars.TYLOS_SITE_URL && format('{0}/download', vars.TYLOS_SITE_URL) || format('https://github.com/{0}/releases/latest', github.repository) }}
+      TYLOS_DOWNLOAD_URL: ${{ vars.TYLOS_SITE_URL && format('{0}/download', vars.TYLOS_SITE_URL) || 'https://tylos-web.vercel.app/download' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -66,7 +66,7 @@ jobs:
           ./packaging/windows/build-release.ps1 `
             -Version "${{ needs.prepare.outputs.version }}" `
             -GithubRepo "${{ github.repository }}" `
-            -SiteUrl "${{ vars.TYLOS_SITE_URL }}"
+            -SiteUrl "${{ vars.TYLOS_SITE_URL || 'https://tylos-web.vercel.app' }}"
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
@@ -91,7 +91,7 @@ jobs:
             target: x86_64-apple-darwin
     env:
       TYLOS_UPDATE_URL: https://api.github.com/repos/${{ github.repository }}/releases/latest
-      TYLOS_DOWNLOAD_URL: ${{ vars.TYLOS_SITE_URL && format('{0}/download', vars.TYLOS_SITE_URL) || format('https://github.com/{0}/releases/latest', github.repository) }}
+      TYLOS_DOWNLOAD_URL: ${{ vars.TYLOS_SITE_URL && format('{0}/download', vars.TYLOS_SITE_URL) || 'https://tylos-web.vercel.app/download' }}
       APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
       APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
       APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
@@ -128,7 +128,7 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       TYLOS_UPDATE_URL: https://api.github.com/repos/${{ github.repository }}/releases/latest
-      TYLOS_DOWNLOAD_URL: ${{ vars.TYLOS_SITE_URL && format('{0}/download', vars.TYLOS_SITE_URL) || format('https://github.com/{0}/releases/latest', github.repository) }}
+      TYLOS_DOWNLOAD_URL: ${{ vars.TYLOS_SITE_URL && format('{0}/download', vars.TYLOS_SITE_URL) || 'https://tylos-web.vercel.app/download' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -195,7 +195,7 @@ jobs:
             --version "${{ needs.prepare.outputs.version }}" \
             --tag "${{ needs.prepare.outputs.tag }}" \
             --repo "${{ github.repository }}" \
-            --site "${{ vars.TYLOS_SITE_URL }}" \
+            --site "${{ vars.TYLOS_SITE_URL || 'https://tylos-web.vercel.app' }}" \
             --cask-out dist/tylos.rb
           ls -lh dist/
 

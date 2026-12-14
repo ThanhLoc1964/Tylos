@@ -9,7 +9,7 @@
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$Repo = if ($env:TYLOS_GITHUB_REPO) { $env:TYLOS_GITHUB_REPO } else { "__TYLOS_GITHUB_REPO__" }
+$Repo = if ($env:TYLOS_GITHUB_REPO) { $env:TYLOS_GITHUB_REPO } else { "ThanhLoc1964/Tylos" }
 $InstallDir = if ($env:TYLOS_INSTALL_DIR) { $env:TYLOS_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Programs\Tylos" }
 $TargetVersion = $env:TYLOS_VERSION
 

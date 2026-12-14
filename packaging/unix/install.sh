@@ -8,7 +8,7 @@
 
 set -euo pipefail
 
-REPO="${TYLOS_GITHUB_REPO:-__TYLOS_GITHUB_REPO__}"
+REPO="${TYLOS_GITHUB_REPO:-ThanhLoc1964/Tylos}"
 TARGET_VERSION="${TYLOS_VERSION:-}"
 
 if [[ -z "${REPO}" || "${REPO}" == "__TYLOS_GITHUB_REPO__" ]]; then
