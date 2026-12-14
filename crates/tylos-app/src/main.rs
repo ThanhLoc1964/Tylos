@@ -3,7 +3,7 @@
 use gpui_kit::assets::AllAssets;
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::{
-    AppContext as _, Bounds, Size, TaskExt as _, WindowBounds, WindowOptions, px,
+    AppContext as _, Bounds, Size, TaskExt as _, WindowBounds, px,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -13,7 +13,7 @@ use tylos_ui::{
     TylosAppView, apply_theme_and_typography, register_keybindings_with_overrides,
 };
 use std::io::Write as _;
-use tylos_workspace::{load_settings, tylos_config_dir};
+use tylos_workspace::{TYLOS_WINDOWS_AUMID, load_settings, tylos_config_dir};
 
 fn install_crash_panic_logger() {
     let default_hook = std::panic::take_hook();
@@ -299,6 +299,7 @@ fn main() {
         .with_assets(AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            cx.set_app_identity(TYLOS_WINDOWS_AUMID, "Tylos");
             Theme::change(ThemeMode::Dark, None, cx);
             apply_theme_and_typography(&settings, &custom_themes, cx);
             register_keybindings_with_overrides(cx, &keybinding_overrides);
@@ -319,14 +320,16 @@ fn main() {
                 },
                 cx,
             );
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(Size {
-                    width: px(960.),
-                    height: px(620.),
-                }),
-                ..TitleBar::window_options()
-            };
+            let mut options = TitleBar::window_options();
+            options.window_bounds = Some(WindowBounds::Windowed(bounds));
+            options.window_min_size = Some(Size {
+                width: px(960.),
+                height: px(620.),
+            });
+            options.app_id = Some(TYLOS_WINDOWS_AUMID.to_string());
+            if let Some(ref mut tb) = options.titlebar {
+                tb.title = Some("Tylos".into());
+            }
 
             gpui_kit::open_window(options, cx, move |window, cx| {
                 let view = cx.new(|cx| TylosAppView::new(cli_workspace, window, cx));

@@ -1,1 +1,30 @@
 1 ICON "tylos.ico"
+
+1 VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "Tylos Project\0"
+            VALUE "FileDescription", "Tylos - Native Multi-Agent IDE\0"
+            VALUE "FileVersion", "0.1.0.0\0"
+            VALUE "InternalName", "tylos\0"
+            VALUE "LegalCopyright", "Copyright (c) Tylos Project\0"
+            VALUE "OriginalFilename", "tylos.exe\0"
+            VALUE "ProductName", "Tylos\0"
+            VALUE "ProductVersion", "0.1.0\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

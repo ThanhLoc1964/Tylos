@@ -1706,6 +1706,140 @@ impl TylosAppView {
                                             })),
                                     ),
                             )
+                            // Windows Desktop App registration (Start Menu Search, Desktop Shortcut, Taskbar AppID, Win+R)
+                            .when(self.desktop_app_status.supported, |col| {
+                                let dst = &self.desktop_app_status;
+                                let fully_registered = dst.start_menu_shortcut
+                                    && dst.app_paths_registered
+                                    && dst.installed_app_registered;
+                                let subtitle = if fully_registered && dst.matches_current_exe {
+                                    if dst.desktop_shortcut {
+                                        "Start Menu, Desktop shortcut, Win+R & Installed Apps active".to_string()
+                                    } else {
+                                        "Start Menu, Win+R & Installed Apps active".to_string()
+                                    }
+                                } else if fully_registered {
+                                    let reg = dst
+                                        .registered_exe
+                                        .as_ref()
+                                        .map(|p| p.display().to_string())
+                                        .unwrap_or_default();
+                                    format!("Shortcuts point to different path ({reg})")
+                                } else {
+                                    "Create Start Menu & Desktop shortcuts with Tylos icon so Windows Search finds Tylos".to_string()
+                                };
+                                let needs_setup = !fully_registered
+                                    || !dst.desktop_shortcut
+                                    || !dst.matches_current_exe;
+                                let has_any = dst.start_menu_shortcut
+                                    || dst.desktop_shortcut
+                                    || dst.app_paths_registered
+                                    || dst.installed_app_registered;
+                                col.child(
+                                    h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            v_flex()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .child(
+                                                    div()
+                                                        .text_size(text_body())
+                                                        .text_color(text_secondary())
+                                                        .child("Desktop App & Start Menu Shortcuts"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(text_meta())
+                                                        .text_color(if fully_registered && dst.matches_current_exe {
+                                                            success()
+                                                        } else {
+                                                            text_muted()
+                                                        })
+                                                        .truncate()
+                                                        .child(SharedString::from(subtitle)),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .when(needs_setup, |row| {
+                                                    let lbl = if has_any {
+                                                        "Update Shortcuts"
+                                                    } else {
+                                                        "Install App Shortcuts"
+                                                    };
+                                                    row.child(
+                                                        Button::new("set-desktop-app-install")
+                                                            .small()
+                                                            .primary()
+                                                            .label(lbl)
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    if let Some(exe) = tylos_workspace::resolve_tylos_gui_exe() {
+                                                                        match tylos_workspace::install_windows_desktop_app(&exe, true) {
+                                                                            Ok(next_st) => {
+                                                                                this.desktop_app_status = next_st;
+                                                                                this.shell_integration_status =
+                                                                                    tylos_workspace::windows_context_menu_status();
+                                                                                this.set_notice(
+                                                                                    "Registered Tylos in Start Menu, Desktop, Win+R & Explorer.",
+                                                                                    false,
+                                                                                    cx,
+                                                                                );
+                                                                            }
+                                                                            Err(err) => {
+                                                                                this.set_notice(
+                                                                                    format!("Failed to create app shortcuts: {err}"),
+                                                                                    true,
+                                                                                    cx,
+                                                                                );
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                                .when(has_any, |row| {
+                                                    row.child(
+                                                        Button::new("set-desktop-app-remove")
+                                                            .small()
+                                                            .secondary()
+                                                            .label("Remove")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    match tylos_workspace::uninstall_windows_desktop_app() {
+                                                                        Ok(()) => {
+                                                                            this.desktop_app_status =
+                                                                                tylos_workspace::windows_desktop_app_status();
+                                                                            this.shell_integration_status =
+                                                                                tylos_workspace::windows_context_menu_status();
+                                                                            this.set_notice(
+                                                                                "Removed Tylos shortcuts and Windows app registration.",
+                                                                                false,
+                                                                                cx,
+                                                                            );
+                                                                        }
+                                                                        Err(err) => {
+                                                                            this.set_notice(
+                                                                                format!("Failed to remove shortcuts: {err}"),
+                                                                                true,
+                                                                                cx,
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                }),
+                                        ),
+                                )
+                            })
                             // Windows Explorer right-click context menu ("Open with Tylos")
                             .when(self.shell_integration_status.supported, |col| {
                                 let st = &self.shell_integration_status;

@@ -45,6 +45,10 @@ foreach ($bin in @("tylos.exe", "tylosd.exe", "tylos-cli.exe")) {
     }
 }
 Copy-Item (Join-Path $PSScriptRoot "README.txt") (Join-Path $PortableDir "README.txt") -Force
+$AppIco = Join-Path $RepoRoot "crates\tylos-app\assets\tylos.ico"
+if (Test-Path $AppIco) {
+    Copy-Item $AppIco (Join-Path $PortableDir "tylos.ico") -Force
+}
 
 if ($BundleRuntime) {
     Write-Host "Fetching latest Windows Vulkan llama.cpp runtime for zero-Ollama bundling..." -ForegroundColor Cyan

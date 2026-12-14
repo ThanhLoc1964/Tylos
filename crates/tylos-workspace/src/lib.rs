@@ -30,9 +30,10 @@ pub use rules::{
 };
 pub use secrets::{is_protected_secret, protect_secret_string, unprotect_secret_string};
 pub use shell_integration::{
-    WindowsContextMenuStatus, install_windows_context_menu, is_workspace_manifest_file,
+    TYLOS_WINDOWS_AUMID, WindowsContextMenuStatus, WindowsDesktopAppStatus,
+    install_windows_context_menu, install_windows_desktop_app, is_workspace_manifest_file,
     resolve_tylos_gui_exe, sanitize_explorer_launch_path, uninstall_windows_context_menu,
-    windows_context_menu_status,
+    uninstall_windows_desktop_app, windows_context_menu_status, windows_desktop_app_status,
 };
 pub use skills::{
     SkillMetadata, SkillScope, discover_skills, discover_skills_with_global,

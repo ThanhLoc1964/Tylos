@@ -83,12 +83,12 @@ try {
             Write-Host "Added $InstallDir to User PATH." -ForegroundColor Green
         }
 
-        # Register Explorer 'Open with Tylos' context menu
+        # Register Start Menu/Desktop shortcuts, Win+R App Paths, Installed Apps & Explorer context menu
         $TylosCli = Join-Path $InstallDir "tylos-cli.exe"
         if (Test-Path $TylosCli) {
-            & $TylosCli shell-integration install --exe (Join-Path $InstallDir "tylos.exe")
+            & $TylosCli shell-integration install-app --exe (Join-Path $InstallDir "tylos.exe")
         }
-        Write-Host "Tylos $Tag installed to $InstallDir." -ForegroundColor Green
+        Write-Host "Tylos $Tag installed to $InstallDir (Start Menu, Desktop shortcut, Win+R & Explorer ready)." -ForegroundColor Green
     }
 } finally {
     Remove-Item -Path $TmpDir -Recurse -Force -ErrorAction SilentlyContinue

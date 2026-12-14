@@ -40,7 +40,7 @@ RestartApplications=no
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "addtopath"; Description: "Add 'tylos' and 'tylos-cli' to User PATH"; GroupDescription: "Integration:"
 Name: "contextmenu"; Description: "Add 'Open with Tylos' to Windows Explorer (files & folders)"; GroupDescription: "Integration:"
 
@@ -48,14 +48,26 @@ Name: "contextmenu"; Description: "Add 'Open with Tylos' to Windows Explorer (fi
 Source: "..\..\dist\Tylos-Portable\tylos.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\dist\Tylos-Portable\tylosd.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\..\dist\Tylos-Portable\tylos-cli.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\..\crates\tylos-app\assets\tylos.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\dist\Tylos-Portable\README.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\dist\Tylos-Portable\runtime\*"; DestDir: "{app}\runtime"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; Comment: "Tylos — Native Multi-Agent IDE"; AppUserModelID: "Tylos.IDE"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; Comment: "Tylos — Native Multi-Agent IDE"; AppUserModelID: "Tylos.IDE"; Tasks: desktopicon
 
 [Registry]
+; Native Windows App Identity (AppUserModelID, Win+R App Paths & Open With registration)
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Tylos.IDE"; ValueType: string; ValueName: "DisplayName"; ValueData: "{#MyAppName}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Tylos.IDE"; ValueType: string; ValueName: "IconUri"; ValueData: "{app}\tylos.ico"
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Tylos.IDE"; ValueType: string; ValueName: "IconBackgroundColor"; ValueData: "FF0E0E10"
+
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#MyAppExeName}"; ValueType: string; ValueData: "{app}\{#MyAppExeName}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#MyAppExeName}"; ValueType: string; ValueName: "Path"; ValueData: "{app}"
+
+Root: HKCU; Subkey: "Software\Classes\Applications\{#MyAppExeName}"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "{#MyAppName}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Applications\{#MyAppExeName}\DefaultIcon"; ValueType: string; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKCU; Subkey: "Software\Classes\Applications\{#MyAppExeName}\shell\open\command"; ValueType: string; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
 ; Explorer context menus: folder, folder background & files (User scope HKCU — no Admin required)
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\Tylos"; ValueType: string; ValueData: "Open with Tylos"; Tasks: contextmenu; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\Tylos"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"; Tasks: contextmenu

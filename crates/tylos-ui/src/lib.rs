@@ -528,6 +528,7 @@ impl TylosAppView {
             studio_sched_cron_input,
             studio_sched_prompt_input,
             shell_integration_status: tylos_workspace::windows_context_menu_status(),
+            desktop_app_status: tylos_workspace::windows_desktop_app_status(),
             update_checking: false,
             update_check_state: None,
         };

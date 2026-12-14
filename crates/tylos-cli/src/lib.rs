@@ -20,8 +20,9 @@ use tylos_ipc::{
 };
 use tylos_workspace::{
     PersistedTaskStatus, ProjectRegistry, ScheduledTaskRecord, TaskWorkspaceKind,
-    check_for_updates, install_windows_context_menu, load_settings, resolve_tylos_gui_exe,
-    resolve_update_manifest_url, uninstall_windows_context_menu, windows_context_menu_status,
+    check_for_updates, install_windows_context_menu, install_windows_desktop_app, load_settings,
+    resolve_tylos_gui_exe, resolve_update_manifest_url, uninstall_windows_context_menu,
+    uninstall_windows_desktop_app, windows_context_menu_status, windows_desktop_app_status,
 };
 
 const HELP_TEMPLATE: &str = "\
@@ -190,6 +191,19 @@ enum ShellIntegrationCommand {
     },
     /// Remove 'Open with Tylos' from Windows Explorer right-click menus
     Uninstall,
+    /// Register Tylos as a full Windows desktop app (Start Menu shortcut, Desktop shortcut, Win+R, Open with & Installed Apps)
+    #[command(name = "install-app")]
+    InstallApp {
+        /// Optional explicit path to tylos.exe (defaults to the GUI executable next to this binary)
+        #[arg(long, value_name = "PATH")]
+        exe: Option<PathBuf>,
+        /// Skip creating the Desktop shortcut (still creates Start Menu shortcut & OS registration)
+        #[arg(long)]
+        no_desktop: bool,
+    },
+    /// Remove Tylos Start Menu/Desktop shortcuts, App Paths, Installed Apps entry, and Explorer context menu
+    #[command(name = "uninstall-app")]
+    UninstallApp,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -683,26 +697,60 @@ fn handle_shell_integration(
     match cmd {
         ShellIntegrationCommand::Status => {
             let st = windows_context_menu_status();
+            let app_st = windows_desktop_app_status();
             if json_output {
-                writeln!(out, "{}", serde_json::to_string_pretty(&st)?)?;
+                writeln!(
+                    out,
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "context_menu": st,
+                        "desktop_app": app_st,
+                    }))?
+                )?;
             } else if !st.supported {
-                writeln!(out, "Windows Explorer context menu integration is only supported on Windows.")?;
-            } else if st.installed {
-                let exe = st
-                    .registered_exe
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "<unknown>".to_string());
-                writeln!(out, "Status: installed (Open with Tylos)")?;
-                writeln!(out, "  Executable : {exe}")?;
-                writeln!(out, "  Folders    : {}", if st.directory_registered { "yes" } else { "no" })?;
-                writeln!(out, "  Background : {}", if st.background_registered { "yes" } else { "no" })?;
-                writeln!(out, "  Files      : {}", if st.file_registered { "yes" } else { "no" })?;
-                if !st.matches_current_exe {
-                    writeln!(out, "  Note       : registered path differs from current tylos.exe (run `install` to update)")?;
-                }
+                writeln!(out, "Windows desktop & Explorer integration is only supported on Windows.")?;
             } else {
-                writeln!(out, "Status: not installed (run `tylos shell-integration install`)")?;
+                writeln!(
+                    out,
+                    "Desktop App: {}",
+                    if app_st.start_menu_shortcut && app_st.app_paths_registered {
+                        "installed"
+                    } else {
+                        "not installed (run `tylos shell-integration install-app`)"
+                    }
+                )?;
+                writeln!(
+                    out,
+                    "  Start Menu : {}",
+                    if app_st.start_menu_shortcut { "yes" } else { "no" }
+                )?;
+                writeln!(
+                    out,
+                    "  Desktop    : {}",
+                    if app_st.desktop_shortcut { "yes" } else { "no" }
+                )?;
+                writeln!(
+                    out,
+                    "  App Paths  : {}",
+                    if app_st.app_paths_registered { "yes" } else { "no" }
+                )?;
+                if st.installed {
+                    let exe = st
+                        .registered_exe
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "<unknown>".to_string());
+                    writeln!(out, "Context Menu: installed (Open with Tylos)")?;
+                    writeln!(out, "  Executable : {exe}")?;
+                    writeln!(out, "  Folders    : {}", if st.directory_registered { "yes" } else { "no" })?;
+                    writeln!(out, "  Background : {}", if st.background_registered { "yes" } else { "no" })?;
+                    writeln!(out, "  Files      : {}", if st.file_registered { "yes" } else { "no" })?;
+                    if !st.matches_current_exe {
+                        writeln!(out, "  Note       : registered path differs from current tylos.exe (run `install-app` to update)")?;
+                    }
+                } else {
+                    writeln!(out, "Context Menu: not installed (run `tylos shell-integration install`)")?;
+                }
             }
             Ok(0)
         }
@@ -734,6 +782,37 @@ fn handle_shell_integration(
                 writeln!(out, "{}", serde_json::to_string_pretty(&st)?)?;
             } else {
                 writeln!(out, "Removed 'Open with Tylos' from Windows Explorer context menus.")?;
+            }
+            Ok(0)
+        }
+        ShellIntegrationCommand::InstallApp { exe, no_desktop } => {
+            let target_exe = match exe.or_else(resolve_tylos_gui_exe) {
+                Some(p) => p,
+                None => {
+                    writeln!(err, "Error: could not resolve tylos.exe path; pass --exe <PATH>.")?;
+                    return Ok(1);
+                }
+            };
+            let st = install_windows_desktop_app(&target_exe, !no_desktop)?;
+            if json_output {
+                writeln!(out, "{}", serde_json::to_string_pretty(&st)?)?;
+            } else {
+                writeln!(
+                    out,
+                    "Registered Tylos desktop app (Start Menu{}, Win+R, Open with, Explorer) -> {}",
+                    if st.desktop_shortcut { ", Desktop" } else { "" },
+                    target_exe.display()
+                )?;
+            }
+            Ok(0)
+        }
+        ShellIntegrationCommand::UninstallApp => {
+            uninstall_windows_desktop_app()?;
+            let st = windows_desktop_app_status();
+            if json_output {
+                writeln!(out, "{}", serde_json::to_string_pretty(&st)?)?;
+            } else {
+                writeln!(out, "Removed Tylos Start Menu/Desktop shortcuts and Windows app registration.")?;
             }
             Ok(0)
         }

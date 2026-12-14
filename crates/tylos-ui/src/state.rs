@@ -851,6 +851,7 @@ pub struct TylosAppView {
     pub studio_sched_cron_input: Entity<InputState>,
     pub studio_sched_prompt_input: Entity<InputState>,
     pub shell_integration_status: tylos_workspace::WindowsContextMenuStatus,
+    pub desktop_app_status: tylos_workspace::WindowsDesktopAppStatus,
     pub update_checking: bool,
     pub update_check_state: Option<Result<tylos_workspace::UpdateCheckResult, String>>,
 }
