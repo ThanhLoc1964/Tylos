@@ -399,64 +399,122 @@ pub fn format_multi_root_workspace_preamble(
 }
 
 /// Formats prior persisted conversation turns into a bounded `<conversation_history>` block
-/// used when resuming an older thread whose live agent process has exited and cannot `session/load`.
+/// used when resuming an older thread or handing off an imported external conversation across agents.
 pub fn format_conversation_history_recap(
     history: &[PersistedMessage],
     max_chars: usize,
 ) -> Option<String> {
-    let mut turns: Vec<String> = Vec::new();
+    let mut system_blocks: Vec<String> = Vec::new();
+    let mut turns: Vec<(bool, String)> = Vec::new();
+
     for msg in history {
-        let role = match msg.role {
-            PersistedMessageRole::User => "User",
-            PersistedMessageRole::Assistant => "Assistant",
-            PersistedMessageRole::System => "System",
-            PersistedMessageRole::Tool => continue,
-        };
         let body = msg.content.trim();
         if body.is_empty() && msg.attachments.is_empty() {
             continue;
         }
-        let mut entry = format!("[{role}]: ");
-        if !body.is_empty() {
-            let truncated: String = body.chars().take(1200).collect();
-            entry.push_str(&truncated);
-            if body.chars().count() > 1200 {
-                entry.push_str("...");
+        match msg.role {
+            PersistedMessageRole::System => {
+                let truncated: String = body.chars().take(4_500).collect();
+                let mut entry = format!("[Context]: {truncated}");
+                if body.chars().count() > 4_500 {
+                    entry.push_str("...");
+                }
+                system_blocks.push(entry);
             }
-        }
-        if !msg.attachments.is_empty() {
-            let names: Vec<String> = msg
-                .attachments
-                .iter()
-                .map(|a| format!("{} ({})", a.label, a.path.display()))
-                .collect();
-            if !body.is_empty() {
-                entry.push(' ');
+            PersistedMessageRole::User | PersistedMessageRole::Assistant => {
+                let is_user = msg.role == PersistedMessageRole::User;
+                let role = if is_user { "User" } else { "Assistant" };
+                let mut entry = format!("[{role}]: ");
+                if !body.is_empty() {
+                    let truncated: String = body.chars().take(1_600).collect();
+                    entry.push_str(&truncated);
+                    if body.chars().count() > 1_600 {
+                        entry.push_str("...");
+                    }
+                }
+                if !msg.attachments.is_empty() {
+                    let names: Vec<String> = msg
+                        .attachments
+                        .iter()
+                        .map(|a| format!("{} ({})", a.label, a.path.display()))
+                        .collect();
+                    if !body.is_empty() {
+                        entry.push(' ');
+                    }
+                    entry.push_str(&format!("[Attachments: {}]", names.join(", ")));
+                }
+                turns.push((is_user, entry));
             }
-            entry.push_str(&format!("[Attachments: {}]", names.join(", ")));
+            PersistedMessageRole::Tool => continue,
         }
-        turns.push(entry);
     }
-    if turns.is_empty() {
+    if turns.is_empty() && system_blocks.is_empty() {
         return None;
     }
 
-    // Keep the most recent turns within `max_chars`.
-    let mut kept: Vec<String> = Vec::new();
-    let mut total = 0usize;
-    for turn in turns.into_iter().rev() {
-        let len = turn.chars().count() + 1;
-        if total + len > max_chars && !kept.is_empty() {
+    // Reserve up to 40% of budget for imported system artifacts/summaries, and preserve the
+    // opening user goal + most recent conversation turns within the remaining budget.
+    let mut sections: Vec<String> = Vec::new();
+    let mut used = 0usize;
+
+    let sys_budget = if turns.is_empty() {
+        max_chars
+    } else {
+        (max_chars * 2 / 5).max(3_000)
+    };
+    let mut sys_used = 0usize;
+    for blk in system_blocks {
+        let len = blk.chars().count() + 1;
+        if sys_used + len > sys_budget && sys_used > 0 {
             break;
         }
-        total += len;
-        kept.push(turn);
+        sys_used += len;
+        used += len;
+        sections.push(blk);
     }
-    kept.reverse();
+
+    if !turns.is_empty() {
+        let turn_budget = max_chars.saturating_sub(used).max(2_000);
+        let mut turn_used = 0usize;
+        let first_user_idx = turns.iter().position(|(is_u, _)| *is_u);
+        let kept_first = first_user_idx.and_then(|idx| {
+            let entry = &turns[idx].1;
+            let len = entry.chars().count() + 1;
+            if turns.len() > 1 && len < turn_budget / 3 {
+                turn_used += len;
+                Some((idx, entry.clone()))
+            } else {
+                None
+            }
+        });
+        let kept_first_idx = kept_first.as_ref().map(|(i, _)| *i);
+
+        let mut kept_tail: Vec<String> = Vec::new();
+        for (idx, (_, turn)) in turns.iter().enumerate().rev() {
+            if kept_first_idx == Some(idx) {
+                continue;
+            }
+            let len = turn.chars().count() + 1;
+            if turn_used + len > turn_budget && !kept_tail.is_empty() {
+                break;
+            }
+            turn_used += len;
+            kept_tail.push(turn.clone());
+        }
+        kept_tail.reverse();
+
+        if let Some((_, first_entry)) = kept_first {
+            sections.push(first_entry);
+            if kept_tail.len() + 1 < turns.len() {
+                sections.push("...[earlier intermediate turns omitted]...".to_string());
+            }
+        }
+        sections.extend(kept_tail);
+    }
 
     Some(format!(
-        "<conversation_history>\nThe previous agent process exited; continue this conversation seamlessly from the prior turns below:\n{}\n</conversation_history>",
-        kept.join("\n")
+        "<conversation_history>\nContinue this conversation seamlessly using the prior turns and imported context below:\n{}\n</conversation_history>",
+        sections.join("\n")
     ))
 }
 

@@ -31,8 +31,8 @@ use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock};
 use tylos_agent::{
     AgentEvent, AgentEventBus, AgentRegistry, AgentSessionContext, AgentSessionHandle, AgentStatus,
     AgentTier, ExternalChatTranscript, FanOutLaunchOptions, FanOutRun, PermissionDecision,
-    build_attached_context, compare_fan_out_diffs, launch_fan_out, pick_fan_out_winner,
-    split_referenced_conversations_prefix, start_agent_session,
+    build_attached_context, build_project_context_entry, compare_fan_out_diffs, launch_fan_out,
+    pick_fan_out_winner, split_referenced_conversations_prefix, start_agent_session,
 };
 use tylos_ai::{
     AiCommitRequest, AiStreamEvent, CommitLanguage, CommitStyle, DiagnosticsCache,
@@ -52,10 +52,12 @@ use tylos_search::FileEntry;
 use tylos_terminal::{TerminalSession, read_persisted_log};
 use tylos_workspace::agent_store::unix_timestamp_secs;
 use tylos_workspace::{
-    AgentTaskRecord, AgentTaskStore, AgentThreadMode, AgentThreadRecord, PersistedMessage,
-    PersistedMessageRole, PersistedTaskStatus, PersistedToolCall, ProjectConfig, ProjectEntry,
-    ProjectRegistry, ReviewAnnotation, TaskWorkspaceKind, TylosSettings, WorktreeRootMode,
-    dunce_canonicalize,
+    AgentTaskRecord, AgentTaskStore, AgentThreadMode, AgentThreadRecord,
+    ImportedProjectContextEntry, PersistedMessage, PersistedMessageRole, PersistedTaskStatus,
+    PersistedToolCall, ProjectConfig, ProjectEntry, ProjectRegistry, ReviewAnnotation,
+    TaskWorkspaceKind, TylosSettings, WorktreeRootMode, clear_project_imported_context,
+    dunce_canonicalize, load_project_imported_context_entries,
+    remove_project_imported_context_entry, upsert_project_imported_context_entries,
 };
 
 static UI_TASK_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -250,6 +252,8 @@ pub struct AgentHubView {
     on_revert_changed_file: Option<RevertChangedFileCallback>,
     on_resolve_context: Option<ResolveIdeContextCallback>,
     pub account_quotas: Vec<tylos_agent::AccountQuotaSnapshot>,
+    cached_project_context_entries: Vec<ImportedProjectContextEntry>,
+    cached_project_context_pid: Option<String>,
     last_badge: (usize, usize),
 }
 
@@ -425,10 +429,13 @@ impl AgentHubView {
             on_revert_changed_file: None,
             on_resolve_context: None,
             account_quotas: Vec::new(),
+            cached_project_context_entries: Vec::new(),
+            cached_project_context_pid: None,
             last_badge: (0, 0),
         };
 
         hub.wire_child_callbacks(cx);
+        hub.refresh_cached_project_context(cx);
         hub.refresh_inbox(cx);
         hub.sync_recent_tasks_to_chat(cx);
         hub.sync_selected_task_to_children(window, cx);
@@ -610,6 +617,162 @@ impl AgentHubView {
         self.chat_view.read(cx).has_attached_context(id)
     }
 
+    /// Returns external history IDs already imported into the active project's task history.
+    pub fn imported_external_ids_for_selected_project(&self) -> HashSet<String> {
+        let mut ids = HashSet::new();
+        let pid = self
+            .selected_project_id
+            .as_deref()
+            .or_else(|| self.registry.projects.first().map(|p| p.id.as_str()));
+        if let Some(pid) = pid
+            && let Some(store) = self.stores.get(pid)
+        {
+            for t in &store.tasks {
+                if let Some(ref ext_id) = t.external_import_id {
+                    ids.insert(ext_id.clone());
+                }
+            }
+        }
+        ids
+    }
+
+    /// Returns cached persistent imported chat context entries for the selected project (O(1), ZERO disk I/O).
+    pub fn cached_project_context_entries(&self) -> &[ImportedProjectContextEntry] {
+        &self.cached_project_context_entries
+    }
+
+    /// Refreshes the in-memory cached project context entries from disk only when the active
+    /// project changed or entries were modified (never called during GPUI render frames).
+    fn refresh_cached_project_context(&mut self, cx: &mut Context<Self>) {
+        let proj = self
+            .selected_project()
+            .or_else(|| self.registry.projects.first());
+        let next_pid = proj.map(|p| p.id.clone());
+        let entries = proj
+            .map(|p| load_project_imported_context_entries(&p.local_working_dir()))
+            .unwrap_or_default();
+        let count = entries.len();
+        self.cached_project_context_pid = next_pid;
+        self.cached_project_context_entries = entries;
+        self.chat_view.update(cx, |chat, cx| {
+            chat.set_project_context_count(count, cx);
+        });
+    }
+
+    /// Returns persistent imported chat context entries saved for the currently selected project.
+    pub fn selected_project_imported_context_entries(&self) -> Vec<ImportedProjectContextEntry> {
+        let Some(proj) = self
+            .selected_project()
+            .or_else(|| self.registry.projects.first())
+        else {
+            return Vec::new();
+        };
+        load_project_imported_context_entries(&proj.local_working_dir())
+    }
+
+    pub fn save_transcripts_to_project_context(
+        &mut self,
+        transcripts: &[ExternalChatTranscript],
+        include_artifacts: bool,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let Some(proj) = self
+            .selected_project()
+            .cloned()
+            .or_else(|| self.registry.projects.first().cloned())
+        else {
+            if let Some(ref cb) = self.on_notice {
+                cb(
+                    "Open a workspace folder before saving project chat context.".to_string(),
+                    true,
+                    cx,
+                );
+            }
+            return 0;
+        };
+        if transcripts.is_empty() {
+            return 0;
+        }
+        let entries: Vec<ImportedProjectContextEntry> = transcripts
+            .iter()
+            .map(|t| build_project_context_entry(t, include_artifacts, 6_000))
+            .collect();
+        let incoming_count = entries.len();
+        match upsert_project_imported_context_entries(&proj.local_working_dir(), entries) {
+            Ok(saved) => {
+                let total = saved.len();
+                self.cached_project_context_pid = Some(proj.id.clone());
+                self.cached_project_context_entries = saved;
+                self.chat_view.update(cx, |chat, cx| {
+                    chat.set_project_context_count(total, cx);
+                });
+                if let Some(ref cb) = self.on_notice {
+                    cb(
+                        format!(
+                            "Saved {incoming_count} conversation(s) to '{}' project context ({total} active for all new chats)",
+                            proj.name
+                        ),
+                        false,
+                        cx,
+                    );
+                }
+                cx.notify();
+                incoming_count
+            }
+            Err(err) => {
+                if let Some(ref cb) = self.on_notice {
+                    cb(format!("Failed saving project context: {err}"), true, cx);
+                }
+                0
+            }
+        }
+    }
+
+    pub fn remove_project_imported_context_item(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(proj) = self
+            .selected_project()
+            .cloned()
+            .or_else(|| self.registry.projects.first().cloned())
+        else {
+            return;
+        };
+        if let Ok(remaining) = remove_project_imported_context_entry(&proj.local_working_dir(), id)
+        {
+            let count = remaining.len();
+            self.cached_project_context_pid = Some(proj.id.clone());
+            self.cached_project_context_entries = remaining;
+            self.chat_view.update(cx, |chat, cx| {
+                chat.set_project_context_count(count, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    pub fn clear_selected_project_imported_context(&mut self, cx: &mut Context<Self>) {
+        let Some(proj) = self
+            .selected_project()
+            .cloned()
+            .or_else(|| self.registry.projects.first().cloned())
+        else {
+            return;
+        };
+        if clear_project_imported_context(&proj.local_working_dir()).is_ok() {
+            self.cached_project_context_pid = Some(proj.id.clone());
+            self.cached_project_context_entries.clear();
+            self.chat_view.update(cx, |chat, cx| {
+                chat.set_project_context_count(0, cx);
+            });
+            if let Some(ref cb) = self.on_notice {
+                cb(
+                    format!("Cleared saved imported chat context for '{}'", proj.name),
+                    false,
+                    cx,
+                );
+            }
+            cx.notify();
+        }
+    }
+
     pub fn attach_external_transcript_as_context(
         &mut self,
         transcript: &ExternalChatTranscript,
@@ -627,38 +790,18 @@ impl AgentHubView {
         cx.notify();
     }
 
-    pub fn import_external_transcript_as_task(
+    fn upsert_external_transcript_record(
         &mut self,
+        proj: &ProjectEntry,
         transcript: ExternalChatTranscript,
         include_artifacts: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let proj = self
-            .selected_project()
-            .cloned()
-            .or_else(|| self.registry.projects.first().cloned());
-        let Some(proj) = proj else {
-            if let Some(ref cb) = self.on_notice {
-                cb(
-                    "Open a workspace folder before importing a conversation.".to_string(),
-                    true,
-                    cx,
-                );
-            }
-            return false;
-        };
-
+        active_profile_id: &str,
+    ) -> (String, bool, usize, String) {
         let now = unix_timestamp_secs();
-        let seq = UI_TASK_SEQ.fetch_add(1, Ordering::Relaxed);
-        let task_id = format!("task-ext-{now}-{seq}");
-        let thread_id = format!("th-ext-{now}-{seq}");
-
-        let active_profile_id = self.chat_view.read(cx).selected_profile_id.clone();
         let can_native_resume = transcript
             .summary
             .source
-            .matches_profile_id(&active_profile_id);
+            .matches_profile_id(active_profile_id);
         let external_sid = if can_native_resume {
             Some(transcript.summary.native_session_id.clone())
         } else {
@@ -684,6 +827,46 @@ impl AgentHubView {
 
         let msg_count = messages.len();
         let title = transcript.summary.title.clone();
+        let ext_import_id = transcript.summary.id.clone();
+
+        let store = self
+            .stores
+            .entry(proj.id.clone())
+            .or_insert_with(|| AgentTaskStore {
+                project_id: proj.id.clone(),
+                tasks: Vec::new(),
+            });
+
+        // Deduplicate by `external_import_id` so re-importing opens/refreshes instead of duplicating.
+        if let Some(existing) = store
+            .tasks
+            .iter_mut()
+            .find(|t| t.external_import_id.as_deref() == Some(ext_import_id.as_str()))
+        {
+            let existing_id = existing.id.clone();
+            let existing_msgs = existing
+                .threads
+                .last()
+                .map(|th| th.messages.len())
+                .unwrap_or(0);
+            // Refresh messages only if external source gained newer turns and user hasn't added local turns.
+            if msg_count > existing_msgs
+                && let Some(th) = existing.threads.last_mut()
+            {
+                th.messages = messages;
+                th.updated_at_unix = now;
+                if th.external_session_id.is_none() {
+                    th.external_session_id = external_sid;
+                }
+            }
+            existing.title = title.clone();
+            existing.updated_at_unix = now;
+            return (existing_id, true, msg_count, title);
+        }
+
+        let seq = UI_TASK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let task_id = format!("task-ext-{now}-{seq}");
+        let thread_id = format!("th-ext-{now}-{seq}");
         let first_prompt = messages
             .iter()
             .find(|m| m.role == PersistedMessageRole::User)
@@ -707,10 +890,11 @@ impl AgentHubView {
             repo_root: proj.root_path.clone(),
             title: title.clone(),
             prompt: first_prompt,
-            agent_profile_id: active_profile_id,
+            agent_profile_id: active_profile_id.to_string(),
             workspace_kind: TaskWorkspaceKind::CurrentTree,
             status: PersistedTaskStatus::Idle,
             status_note: Some(status_note),
+            external_import_id: Some(ext_import_id),
             fan_out_group_id: None,
             threads: vec![AgentThreadRecord {
                 id: thread_id.clone(),
@@ -729,32 +913,151 @@ impl AgentHubView {
             updated_at_unix: now,
             ..Default::default()
         };
-
-        let store = self
-            .stores
-            .entry(proj.id.clone())
-            .or_insert_with(|| AgentTaskStore {
-                project_id: proj.id.clone(),
-                tasks: Vec::new(),
-            });
         store.upsert_task(record);
+        (task_id, false, msg_count, title)
+    }
+
+    pub fn import_external_transcript_as_task(
+        &mut self,
+        transcript: ExternalChatTranscript,
+        include_artifacts: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let proj = self
+            .selected_project()
+            .cloned()
+            .or_else(|| self.registry.projects.first().cloned());
+        let Some(proj) = proj else {
+            if let Some(ref cb) = self.on_notice {
+                cb(
+                    "Open a workspace folder before importing a conversation.".to_string(),
+                    true,
+                    cx,
+                );
+            }
+            return false;
+        };
+
+        let active_profile_id = self.chat_view.read(cx).selected_profile_id.clone();
+        let (task_id, was_existing, msg_count, title) =
+            self.upsert_external_transcript_record(&proj, transcript, include_artifacts, &active_profile_id);
         self.persist_project_store(&proj.id);
 
         self.selected_project_id = Some(proj.id);
         self.selected_task_id = Some(task_id);
         self.center_tab = AgentHubCenterTab::Chat;
         self.sync_selected_task_to_children(window, cx);
+        self.sync_recent_tasks_to_chat(cx);
         self.refresh_inbox(cx);
         self.focus_composer(window, cx);
         if let Some(ref cb) = self.on_notice {
-            cb(
-                format!("Imported '{title}' ({msg_count} messages) — ready to continue"),
-                false,
-                cx,
-            );
+            let msg = if was_existing {
+                format!("Opened imported chat '{title}' — ready to continue")
+            } else {
+                format!("Imported '{title}' ({msg_count} messages) — ready to continue")
+            };
+            cb(msg, false, cx);
         }
         cx.notify();
         true
+    }
+
+    /// Batch-imports multiple external conversations into the active Tylos project (deduplicated)
+    /// and optionally saves them as persistent project context for all future chats.
+    pub fn import_multiple_external_transcripts(
+        &mut self,
+        transcripts: Vec<ExternalChatTranscript>,
+        include_artifacts: bool,
+        also_save_project_context: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (usize, usize) {
+        let proj = self
+            .selected_project()
+            .cloned()
+            .or_else(|| self.registry.projects.first().cloned());
+        let Some(proj) = proj else {
+            if let Some(ref cb) = self.on_notice {
+                cb(
+                    "Open a workspace folder before importing project history.".to_string(),
+                    true,
+                    cx,
+                );
+            }
+            return (0, 0);
+        };
+        if transcripts.is_empty() {
+            return (0, 0);
+        }
+
+        if also_save_project_context {
+            let ctx_entries: Vec<ImportedProjectContextEntry> = transcripts
+                .iter()
+                .map(|t| build_project_context_entry(t, include_artifacts, 6_000))
+                .collect();
+            if let Ok(saved) =
+                upsert_project_imported_context_entries(&proj.local_working_dir(), ctx_entries)
+            {
+                self.cached_project_context_pid = Some(proj.id.clone());
+                self.cached_project_context_entries = saved;
+            }
+        }
+
+        let active_profile_id = self.chat_view.read(cx).selected_profile_id.clone();
+        let mut newly_imported = 0usize;
+        let mut updated_existing = 0usize;
+        let mut last_task_id: Option<String> = None;
+
+        for transcript in transcripts {
+            let (tid, was_existing, _, _) = self.upsert_external_transcript_record(
+                &proj,
+                transcript,
+                include_artifacts,
+                &active_profile_id,
+            );
+            if was_existing {
+                updated_existing += 1;
+            } else {
+                newly_imported += 1;
+            }
+            if last_task_id.is_none() {
+                last_task_id = Some(tid);
+            }
+        }
+
+        self.persist_project_store(&proj.id);
+        self.selected_project_id = Some(proj.id);
+        if self.selected_task_id.is_none()
+            && let Some(tid) = last_task_id
+        {
+            self.selected_task_id = Some(tid);
+            self.sync_selected_task_to_children(window, cx);
+        }
+        self.sync_recent_tasks_to_chat(cx);
+        self.refresh_inbox(cx);
+
+        if let Some(ref cb) = self.on_notice {
+            let ctx_suffix = if also_save_project_context {
+                " & synced to persistent Project Context"
+            } else {
+                ""
+            };
+            let summary_msg = if updated_existing > 0 {
+                format!(
+                    "Imported {newly_imported} new, refreshed {updated_existing} existing chat(s) into '{}'{}",
+                    proj.name, ctx_suffix
+                )
+            } else {
+                format!(
+                    "Imported {newly_imported} chat(s) into '{}'{}",
+                    proj.name, ctx_suffix
+                )
+            };
+            cb(summary_msg, false, cx);
+        }
+        cx.notify();
+        (newly_imported, updated_existing)
     }
 
     pub fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1722,9 +2025,18 @@ impl AgentHubView {
             }
         }
         items.sort_by(|a, b| b.0.cmp(&a.0));
-        let recent: Vec<ChatRecentTaskItem> = items.into_iter().take(15).map(|(_, i)| i).collect();
+        let recent: Vec<ChatRecentTaskItem> = items.into_iter().take(20).map(|(_, i)| i).collect();
+        let active_pid = self
+            .selected_project_id
+            .as_deref()
+            .or_else(|| self.registry.projects.first().map(|p| p.id.as_str()));
+        if self.cached_project_context_pid.as_deref() != active_pid {
+            self.refresh_cached_project_context(cx);
+        }
+        let proj_ctx_count = self.cached_project_context_entries.len();
         self.chat_view.update(cx, |chat, cx| {
             chat.set_recent_tasks(recent, cx);
+            chat.set_project_context_count(proj_ctx_count, cx);
         });
     }
 
@@ -1911,7 +2223,11 @@ impl AgentHubView {
                 } => (Some(worktree_path.clone()), Some(branch.clone()), base_branch.clone()),
                 TaskWorkspaceKind::CurrentTree => (Some(t.repo_root.clone()), None, "main".to_string()),
             };
-            let diff_opt = self.cached_diffs.get(&t.id).cloned();
+            let diff_opt = if self.center_tab == AgentHubCenterTab::Review {
+                self.cached_diffs.get(&t.id).cloned()
+            } else {
+                None
+            };
             let tid = t.id.clone();
             self.review_view.update(cx, |rev, cx| {
                 rev.load_task_review(
@@ -2699,11 +3015,23 @@ impl AgentHubView {
                                 .unwrap_or("repo");
                             total_add = total_add.saturating_add(sub_diff.additions);
                             total_del = total_del.saturating_add(sub_diff.deletions);
-                            if !sub_diff.raw_patch.is_empty() {
+                            const MAX_COMBINED_PATCH_BYTES: usize = 256 * 1024;
+                            if !sub_diff.raw_patch.is_empty()
+                                && combined_patch.len() < MAX_COMBINED_PATCH_BYTES
+                            {
                                 if !combined_patch.is_empty() {
                                     combined_patch.push('\n');
                                 }
-                                combined_patch.push_str(&sub_diff.raw_patch);
+                                let rem = MAX_COMBINED_PATCH_BYTES.saturating_sub(combined_patch.len());
+                                if sub_diff.raw_patch.len() <= rem {
+                                    combined_patch.push_str(&sub_diff.raw_patch);
+                                } else {
+                                    let mut cut = rem;
+                                    while cut > 0 && !sub_diff.raw_patch.is_char_boundary(cut) {
+                                        cut -= 1;
+                                    }
+                                    combined_patch.push_str(&sub_diff.raw_patch[..cut]);
+                                }
                             }
                             for cf in sub_diff.changed_files {
                                 combined_files.push(ChangedFile {
@@ -3586,8 +3914,10 @@ impl AgentHubView {
                     self.chat_view.update(cx, |chat, cx| {
                         chat.set_changed_files(chat_files, adds, dels, cx);
                     });
-                    self.review_view
-                        .update(cx, |rev, cx| rev.apply_diff_summary(Some(diff), cx));
+                    if self.center_tab == AgentHubCenterTab::Review {
+                        self.review_view
+                            .update(cx, |rev, cx| rev.apply_diff_summary(Some(diff), cx));
+                    }
                 }
                 self.refresh_inbox(cx);
                 cx.notify();
@@ -4218,18 +4548,32 @@ impl Render for AgentHubView {
         self.chat_view.update(cx, |c, _| {
             c.is_drawer_compact = false;
         });
-        let projects = self.registry.projects.clone();
+        let projects: Vec<(String, String)> = self
+            .registry
+            .projects
+            .iter()
+            .map(|p| (p.id.clone(), p.name.clone()))
+            .collect();
         let selected_pid = self.selected_project_id.clone();
         let selected_tid = self.selected_task_id.clone();
-        let tasks: Vec<AgentTaskRecord> = selected_pid
+        let tasks: Vec<(String, String, PersistedTaskStatus, String)> = selected_pid
             .as_ref()
             .and_then(|pid| self.stores.get(pid))
-            .map(|s| s.tasks.clone())
+            .map(|s| {
+                s.tasks
+                    .iter()
+                    .map(|t| {
+                        let branch_badge = match &t.workspace_kind {
+                            TaskWorkspaceKind::Worktree { branch, .. } => branch.clone(),
+                            TaskWorkspaceKind::CurrentTree => "current".to_string(),
+                        };
+                        (t.id.clone(), t.title.clone(), t.status, branch_badge)
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
-        let active_task = self.selected_task().cloned();
-        let active_diff = active_task
-            .as_ref()
-            .and_then(|t| self.cached_diffs.get(&t.id).cloned());
+        let active_task = self.selected_task();
+        let active_diff = active_task.and_then(|t| self.cached_diffs.get(&t.id));
 
         v_flex()
             .relative()
@@ -4239,8 +4583,8 @@ impl Render for AgentHubView {
             // Agents Workspace Top Header
             .child(
                 h_flex()
-                    .h(px(38.))
-                    .px_3()
+                    .h(gpui_kit::rems(2.625))
+                    .px_3p5()
                     .bg(bg_rail())
                     .border_b_1()
                     .border_color(border_subtle())
@@ -4257,7 +4601,7 @@ impl Render for AgentHubView {
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(text_body())
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(text_primary())
                                     .child("Agents"),
@@ -4265,8 +4609,8 @@ impl Render for AgentHubView {
                             .child(
                                 h_flex()
                                     .id("hub-daemon-status")
-                                    .h(px(22.))
-                                    .px_2()
+                                    .h(gpui_kit::rems(1.75))
+                                    .px_2p5()
                                     .gap_1p5()
                                     .rounded(px(99.))
                                     .bg(bg_surface())
@@ -4293,7 +4637,7 @@ impl Render for AgentHubView {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.))
+                                            .text_size(text_meta())
                                             .text_color(if self.daemon_connected {
                                                 text_primary()
                                             } else {
@@ -4332,7 +4676,7 @@ impl Render for AgentHubView {
                                                 .py_0p5()
                                                 .rounded(px(4.))
                                                 .cursor_pointer()
-                                                .text_size(px(11.))
+                                                .text_size(text_meta())
                                                 .font_weight(if active {
                                                     gpui_kit::FontWeight::MEDIUM
                                                 } else {
@@ -4352,6 +4696,25 @@ impl Render for AgentHubView {
                                         }),
                                     ),
                             )
+                            .when_some(self.on_open_external_history.clone(), |el, cb| {
+                                let ctx_cnt = self.cached_project_context_entries.len();
+                                let label = if ctx_cnt > 0 {
+                                    format!("Import History ({ctx_cnt} ctx)")
+                                } else {
+                                    "Import History".to_string()
+                                };
+                                el.child(
+                                    Button::new("hub-import-history-top")
+                                        .secondary()
+                                        .small()
+                                        .icon(LucideIcon::Clock)
+                                        .label(SharedString::from(label))
+                                        .tooltip("Import project chat history & context from Antigravity, Cursor, Codex, Claude, OpenCode (Ctrl+Alt+H)")
+                                        .on_click(move |_, window, cx| {
+                                            cb(window, cx);
+                                        }),
+                                )
+                            })
                             .when_some(self.on_open_accounts.clone(), |el, cb| {
                                 el.child(
                                     Button::new("hub-accounts-quota-top")
@@ -4398,8 +4761,8 @@ impl Render for AgentHubView {
                         // Column 1: Project -> AgentTask/Worktree -> Threads/Review
                         .child(
                             resizable_panel()
-                                .size(px(270.))
-                                .size_range(px(210.)..px(420.))
+                                .size(scaled_px(300.))
+                                .size_range(scaled_px(240.)..scaled_px(480.))
                                 .fixed()
                                 .child(
                                     v_flex()
@@ -4417,18 +4780,37 @@ impl Render for AgentHubView {
                                                 .border_color(border_subtle())
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_size(text_body())
                                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                         .text_color(text_muted())
                                                         .child("Projects"),
                                                 )
                                                 .child(
-                                                    Button::new("hub-add-proj")
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .icon(LucideIcon::FolderPlus)
-                                                        .tooltip("Add Project Folder...")
-                                                        .on_click(cx.listener(|_, _, window, cx| {
+                                                    h_flex()
+                                                        .gap_1()
+                                                        .items_center()
+                                                        .when_some(
+                                                            self.on_open_external_history.clone(),
+                                                            |el, cb| {
+                                                                el.child(
+                                                                    Button::new("hub-sidebar-import-hist")
+                                                                        .ghost()
+                                                                        .small()
+                                                                        .icon(LucideIcon::Clock)
+                                                                        .tooltip("Import chat history from Antigravity, Cursor, Codex, Claude… (Ctrl+Alt+H)")
+                                                                        .on_click(move |_, window, cx| {
+                                                                            cb(window, cx);
+                                                                        }),
+                                                                )
+                                                            },
+                                                        )
+                                                        .child(
+                                                            Button::new("hub-add-proj")
+                                                                .ghost()
+                                                                .small()
+                                                                .icon(LucideIcon::FolderPlus)
+                                                                .tooltip("Add Project Folder...")
+                                                                .on_click(cx.listener(|_, _, window, cx| {
                                                             let rx = cx.prompt_for_paths(PathPromptOptions {
                                                                 files: false,
                                                                 directories: true,
@@ -4454,6 +4836,7 @@ impl Render for AgentHubView {
                                                             })
                                                             .detach();
                                                         })),
+                                                        ),
                                                 ),
                                         )
                                         .child(
@@ -4466,9 +4849,8 @@ impl Render for AgentHubView {
                                                 .child(
                                                     v_flex()
                                                         .gap_1()
-                                                        .children(projects.into_iter().enumerate().map(|(pix, proj)| {
-                                                            let is_proj_sel = selected_pid.as_deref() == Some(proj.id.as_str());
-                                                            let pid = proj.id.clone();
+                                                        .children(projects.into_iter().enumerate().map(|(pix, (pid, proj_name))| {
+                                                            let is_proj_sel = selected_pid.as_deref() == Some(pid.as_str());
                                                             v_flex()
                                                                 .gap_1()
                                                                 .child(
@@ -4499,11 +4881,11 @@ impl Render for AgentHubView {
                                                                         )
                                                                         .child(
                                                                             div()
-                                                                                .text_xs()
+                                                                                .text_size(text_body())
                                                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                                                 .text_color(text_primary())
                                                                                 .truncate()
-                                                                                .child(SharedString::from(proj.name)),
+                                                                                .child(SharedString::from(proj_name)),
                                                                         ),
                                                                 )
                                                                 .when(is_proj_sel, |el| {
@@ -4511,16 +4893,16 @@ impl Render for AgentHubView {
                                                                         v_flex()
                                                                             .pl_3()
                                                                             .gap_0p5()
-                                                                            .children(tasks.iter().enumerate().map(|(tix, task)| {
-                                                                                let is_t_sel = selected_tid.as_deref() == Some(task.id.as_str());
-                                                                                let tid = task.id.clone();
-                                                                                let live = self.live_statuses.get(&task.id).copied();
-                                                                                let dot_color = match (live, task.status) {
+                                                                            .children(tasks.iter().enumerate().map(|(tix, (task_id, task_title, task_status, branch_badge))| {
+                                                                                let is_t_sel = selected_tid.as_deref() == Some(task_id.as_str());
+                                                                                let tid = task_id.clone();
+                                                                                let live = self.live_statuses.get(task_id).copied();
+                                                                                let dot_color = match (live, *task_status) {
                                                                                     (Some(AgentStatus::WaitingForInput), _) => warning(),
                                                                                     (Some(AgentStatus::Working), _) => info(),
                                                                                     (Some(AgentStatus::Failed), _) => danger(),
                                                                                     (Some(AgentStatus::Idle), _)
-                                                                                    | (Some(AgentStatus::Exited), _) => match task.status {
+                                                                                    | (Some(AgentStatus::Exited), _) => match *task_status {
                                                                                         PersistedTaskStatus::ReadyForReview => success(),
                                                                                         PersistedTaskStatus::Failed => danger(),
                                                                                         _ => text_muted(),
@@ -4531,10 +4913,7 @@ impl Render for AgentHubView {
                                                                                     (None, PersistedTaskStatus::ReadyForReview) => success(),
                                                                                     _ => text_muted(),
                                                                                 };
-                                                                                let branch_badge = match &task.workspace_kind {
-                                                                                    TaskWorkspaceKind::Worktree { branch, .. } => branch.clone(),
-                                                                                    TaskWorkspaceKind::CurrentTree => "current".to_string(),
-                                                                                };
+                                                                                let branch_badge = branch_badge.clone();
                                                                                 v_flex()
                                                                                     .gap_0p5()
                                                                                     .child(
@@ -4570,14 +4949,14 @@ impl Render for AgentHubView {
                                                                                                     .flex_1()
                                                                                                     .child(
                                                                                                         div()
-                                                                                                            .text_xs()
+                                                                                                            .text_size(text_body())
                                                                                                             .text_color(text_primary())
                                                                                                             .truncate()
-                                                                                                            .child(SharedString::from(task.title.clone())),
+                                                                                                            .child(SharedString::from(task_title.clone())),
                                                                                                     )
                                                                                                     .child(
                                                                                                         div()
-                                                                                                            .text_size(px(10.))
+                                                                                                            .text_size(text_badge())
                                                                                                             .text_color(text_muted())
                                                                                                             .truncate()
                                                                                                             .child(SharedString::from(branch_badge)),
@@ -4592,7 +4971,7 @@ impl Render for AgentHubView {
                                                                                                 .child(
                                                                                                     Button::new(("t-chat-jump", tix))
                                                                                                         .ghost()
-                                                                                                        .xsmall()
+                                                                                                        .small()
                                                                                                         .label("Thread")
                                                                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                                                                             this.center_tab = AgentHubCenterTab::Chat;
@@ -4602,13 +4981,21 @@ impl Render for AgentHubView {
                                                                                                 .child(
                                                                                                     Button::new(("t-rev-jump", tix))
                                                                                                         .ghost()
-                                                                                                        .xsmall()
+                                                                                                        .small()
                                                                                                         .label("Diff Review")
                                                                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                                                                             this.center_tab = AgentHubCenterTab::Review;
+                                                                                                            let cached_diff = this
+                                                                                                                .selected_task_id
+                                                                                                                .as_ref()
+                                                                                                                .and_then(|id| this.cached_diffs.get(id).cloned());
                                                                                                             this.review_view.update(cx, |r, cx| {
                                                                                                                 r.active_subtab = ReviewSubTab::DiffReview;
-                                                                                                                cx.notify();
+                                                                                                                if cached_diff.is_some() {
+                                                                                                                    r.apply_diff_summary(cached_diff, cx);
+                                                                                                                } else {
+                                                                                                                    cx.notify();
+                                                                                                                }
                                                                                                             });
                                                                                                             cx.notify();
                                                                                                         })),
@@ -4633,7 +5020,7 @@ impl Render for AgentHubView {
                                         .min_h_0()
                                         .child(
                                             h_flex()
-                                                .h(px(36.))
+                                                .h(gpui_kit::rems(2.5))
                                                 .px_3()
                                                 .bg(bg_rail())
                                                 .border_b_1()
@@ -4668,7 +5055,7 @@ impl Render for AgentHubView {
                                                                 }))
                                                                 .child(
                                                                     Icon::new(LucideIcon::Inbox)
-                                                                        .size(px(12.))
+                                                                        .size(icon_sm())
                                                                         .text_color(if self.center_tab == AgentHubCenterTab::Inbox {
                                                                             accent()
                                                                         } else {
@@ -4677,7 +5064,7 @@ impl Render for AgentHubView {
                                                                 )
                                                                 .child(
                                                                     div()
-                                                                        .text_xs()
+                                                                        .text_size(text_body())
                                                                         .font_weight(if self.center_tab == AgentHubCenterTab::Inbox {
                                                                             gpui_kit::FontWeight::MEDIUM
                                                                         } else {
@@ -4712,7 +5099,7 @@ impl Render for AgentHubView {
                                                                 }))
                                                                 .child(
                                                                     Icon::new(LucideIcon::MessageSquare)
-                                                                        .size(px(12.))
+                                                                        .size(icon_sm())
                                                                         .text_color(if self.center_tab == AgentHubCenterTab::Chat {
                                                                             accent()
                                                                         } else {
@@ -4721,7 +5108,7 @@ impl Render for AgentHubView {
                                                                 )
                                                                 .child(
                                                                     div()
-                                                                        .text_xs()
+                                                                        .text_size(text_body())
                                                                         .font_weight(if self.center_tab == AgentHubCenterTab::Chat {
                                                                             gpui_kit::FontWeight::MEDIUM
                                                                         } else {
@@ -4752,11 +5139,20 @@ impl Render for AgentHubView {
                                                                 .hover(|s| s.text_color(text_primary()))
                                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                                     this.center_tab = AgentHubCenterTab::Review;
+                                                                    let cached_diff = this
+                                                                        .selected_task_id
+                                                                        .as_ref()
+                                                                        .and_then(|id| this.cached_diffs.get(id).cloned());
+                                                                    if cached_diff.is_some() {
+                                                                        this.review_view.update(cx, |r, cx| {
+                                                                            r.apply_diff_summary(cached_diff, cx);
+                                                                        });
+                                                                    }
                                                                     cx.notify();
                                                                 }))
                                                                 .child(
                                                                     Icon::new(LucideIcon::FileDiff)
-                                                                        .size(px(12.))
+                                                                        .size(icon_sm())
                                                                         .text_color(if self.center_tab == AgentHubCenterTab::Review {
                                                                             accent()
                                                                         } else {
@@ -4765,7 +5161,7 @@ impl Render for AgentHubView {
                                                                 )
                                                                 .child(
                                                                     div()
-                                                                        .text_xs()
+                                                                        .text_size(text_body())
                                                                         .font_weight(if self.center_tab == AgentHubCenterTab::Review {
                                                                             gpui_kit::FontWeight::MEDIUM
                                                                         } else {
@@ -4793,8 +5189,8 @@ impl Render for AgentHubView {
                         // Column 3: Worktree Diff Summary & Open in Editor
                         .child(
                             resizable_panel()
-                                .size(px(280.))
-                                .size_range(px(220.)..px(460.))
+                                .size(scaled_px(320.))
+                                .size_range(scaled_px(260.)..scaled_px(520.))
                                 .fixed()
                                 .child(self.render_right_inspector(active_task, active_diff, cx)),
                         ),
@@ -4813,8 +5209,8 @@ impl Render for AgentHubView {
                         .bg(gpui_kit::hsla(0., 0., 0., 0.55))
                         .child(
                             v_flex()
-                                .w(px(440.))
-                                .p_4()
+                                .w(gpui_kit::rems(30.))
+                                .p_5()
                                 .gap_3()
                                 .rounded(px(8.))
                                 .bg(bg_surface())
@@ -4823,14 +5219,14 @@ impl Render for AgentHubView {
                                 .shadow_lg()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(text_body())
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(danger())
                                         .child("ARCHIVE & DELETE WORKTREE?"),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(text_body())
                                         .text_color(text_primary())
                                         .child(SharedString::from(format!(
                                             "This will stop any running agent, force-remove worktree '{}' and delete branch '{}'. Unmerged changes on this branch will be permanently lost.",
@@ -4873,8 +5269,8 @@ impl Render for AgentHubView {
 impl AgentHubView {
     fn render_right_inspector(
         &self,
-        active_task: Option<AgentTaskRecord>,
-        active_diff: Option<WorktreeDiffSummary>,
+        active_task: Option<&AgentTaskRecord>,
+        active_diff: Option<&WorktreeDiffSummary>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let Some(task) = active_task else {
@@ -4888,7 +5284,7 @@ impl AgentHubView {
                 .justify_center()
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(text_body())
                         .text_color(text_muted())
                         .child("Select a task or start a new one to inspect its worktree, diff summary, and merge controls."),
                 )
@@ -4952,7 +5348,7 @@ impl AgentHubView {
                                 .py_0p5()
                                 .rounded(px(4.))
                                 .cursor_pointer()
-                                .text_size(px(10.5))
+                                .text_size(text_meta())
                                 .font_weight(if is_sel {
                                     gpui_kit::FontWeight::SEMIBOLD
                                 } else {
@@ -4971,7 +5367,7 @@ impl AgentHubView {
             .child(
                 Button::new("insp-refresh-diff")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(LucideIcon::RefreshCw)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.refresh_task_diff(tid_diff.clone(), cx);
@@ -4988,7 +5384,7 @@ impl AgentHubView {
                 .child(if changed_files.is_empty() {
                     div()
                         .p_2()
-                        .text_xs()
+                        .text_size(text_body())
                         .text_color(text_muted())
                         .child("No changed files detected.")
                         .into_any_element()
@@ -5026,12 +5422,12 @@ impl AgentHubView {
                                         .items_center()
                                         .child(
                                             Icon::new(LucideIcon::FileDiff)
-                                                .size(px(12.))
+                                                .size(icon_sm())
                                                 .text_color(git_status_color(cf.status)),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(11.))
+                                                .text_size(text_meta())
                                                 .text_color(text_primary())
                                                 .truncate()
                                                 .child(SharedString::from(cf.path)),
@@ -5041,7 +5437,7 @@ impl AgentHubView {
                                     r.child(
                                         Button::new(("aux-file-open", ix))
                                             .ghost()
-                                            .xsmall()
+                                            .small()
                                             .icon(Icon::new(LucideIcon::ExternalLink).size(px(10.5)))
                                             .tooltip("Open file in editor")
                                             .on_click(move |_, window, cx| {
@@ -5065,14 +5461,14 @@ impl AgentHubView {
                         .gap_2()
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(text_body())
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(text_muted())
                                 .child("PLAN CHECKLIST"),
                         )
                         .children(if task.plan_steps.is_empty() {
                             vec![div()
-                                .text_xs()
+                                .text_size(text_body())
                                 .text_color(text_muted())
                                 .child("No plan published yet (try `/plan`).")
                                 .into_any_element()]
@@ -5098,13 +5494,13 @@ impl AgentHubView {
                                         .items_center()
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(text_body())
                                                 .text_color(color)
                                                 .child(glyph),
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(text_body())
                                                 .text_color(text_primary())
                                                 .child(SharedString::from(st.title.clone())),
                                         )
@@ -5115,7 +5511,7 @@ impl AgentHubView {
                         .child(
                             div()
                                 .pt_2()
-                                .text_xs()
+                                .text_size(text_body())
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(text_muted())
                                 .child(format!("ARTIFACTS ({})", task.artifacts.len())),
@@ -5132,14 +5528,14 @@ impl AgentHubView {
                                 .border_color(border_subtle())
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(text_body())
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(accent())
                                         .child(SharedString::from(art.title.clone())),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.))
+                                        .text_size(text_meta())
                                         .text_color(text_secondary())
                                         .child(SharedString::from(preview)),
                                 )
@@ -5154,7 +5550,7 @@ impl AgentHubView {
                 .p_2p5()
                 .child(if task.checkpoints.is_empty() {
                     div()
-                        .text_xs()
+                        .text_size(text_body())
                         .text_color(text_muted())
                         .child("Shadow-git checkpoints are automatically captured before each Native AI turn.")
                         .into_any_element()
@@ -5180,7 +5576,7 @@ impl AgentHubView {
                                         .min_w_0()
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(text_body())
                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                 .text_color(text_primary())
                                                 .truncate()
@@ -5191,7 +5587,7 @@ impl AgentHubView {
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(10.))
+                                                .text_size(text_badge())
                                                 .text_color(text_muted())
                                                 .child(SharedString::from(short_sha)),
                                         ),
@@ -5199,7 +5595,7 @@ impl AgentHubView {
                                 .child(
                                     Button::new(("aux-cp-rewind", ix))
                                         .secondary()
-                                        .xsmall()
+                                        .small()
                                         .icon(LucideIcon::Undo2)
                                         .label("Rewind")
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -5219,7 +5615,7 @@ impl AgentHubView {
                 .gap_2()
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(text_body())
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(text_primary())
                         .child(SharedString::from(task.title.clone())),
@@ -5234,12 +5630,12 @@ impl AgentHubView {
                             } else {
                                 LucideIcon::Folder
                             })
-                            .size(px(12.))
+                            .size(icon_sm())
                             .text_color(accent()),
                         )
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(text_meta())
                                 .text_color(text_secondary())
                                 .truncate()
                                 .child(SharedString::from(branch_name.clone())),
@@ -5247,7 +5643,7 @@ impl AgentHubView {
                 )
                 .child(
                     div()
-                        .text_size(px(10.))
+                        .text_size(text_badge())
                         .text_color(text_muted())
                         .truncate()
                         .child(SharedString::from(wt_path.to_string_lossy().to_string())),
@@ -5283,12 +5679,12 @@ impl AgentHubView {
                                     .items_center()
                                     .child(
                                         Icon::new(LucideIcon::ExternalLink)
-                                            .size(px(11.))
+                                            .size(icon_xs())
                                             .text_color(accent()),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(text_meta())
                                             .text_color(accent())
                                             .truncate()
                                             .child(SharedString::from(format!("PR: {url}"))),
@@ -5297,7 +5693,7 @@ impl AgentHubView {
                             .child(
                                 Button::new("aux-pr-copy")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(Icon::new(LucideIcon::Copy).size(px(10.5)))
                                     .tooltip("Copy PR URL")
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -5319,7 +5715,7 @@ impl AgentHubView {
                             .py_1()
                             .rounded(px(4.))
                             .bg(bg_surface())
-                            .text_size(px(11.))
+                            .text_size(text_meta())
                             .text_color(if ver.passed { success() } else { danger() })
                             .child(SharedString::from(if ver.passed {
                                 format!("✓ Verified: {}", ver.command)
@@ -5335,7 +5731,7 @@ impl AgentHubView {
                         .child(
                             Button::new("aux-run-verify")
                                 .secondary()
-                                .xsmall()
+                                .small()
                                 .icon(LucideIcon::Check)
                                 .label("Run Verify")
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -5346,7 +5742,7 @@ impl AgentHubView {
                             el.child(
                                 Button::new("aux-push-pr")
                                     .secondary()
-                                    .xsmall()
+                                    .small()
                                     .icon(LucideIcon::GitPullRequest)
                                     .label("Push & PR")
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -5381,7 +5777,7 @@ impl AgentHubView {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(text_body())
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(text_primary())
                                     .truncate()
@@ -5392,14 +5788,14 @@ impl AgentHubView {
                                     .gap_1p5()
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(text_body())
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(success())
                                             .child(format!("+{add}")),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(text_body())
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(danger())
                                             .child(format!("-{del}")),
@@ -5412,7 +5808,7 @@ impl AgentHubView {
                             .child(
                                 Button::new("insp-open-editor")
                                     .primary()
-                                    .xsmall()
+                                    .small()
                                     .icon(LucideIcon::ExternalLink)
                                     .label("Open in Editor")
                                     .on_click(move |_, window, cx| {
@@ -5424,7 +5820,7 @@ impl AgentHubView {
                             .child(
                                 Button::new("insp-open-review")
                                     .secondary()
-                                    .xsmall()
+                                    .small()
                                     .icon(LucideIcon::GitMerge)
                                     .label("Review & Merge")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -5469,7 +5865,7 @@ impl AgentHubView {
             .child(if all.is_empty() {
                 div()
                     .p_6()
-                    .text_xs()
+                    .text_size(text_body())
                     .text_color(text_muted())
                     .child("No active or recent tasks. Click `New Task` to spawn parallel worktree agents.")
                     .into_any_element()
@@ -5502,8 +5898,8 @@ impl AgentHubView {
                         };
                         v_flex()
                             .id(("grid-card", ix))
-                            .w(px(360.))
-                            .p_3()
+                            .w(gpui_kit::rems(25.))
+                            .p_3p5()
                             .gap_2()
                             .rounded(px(8.))
                             .bg(bg_surface())
@@ -5539,7 +5935,7 @@ impl AgentHubView {
                                             )
                                             .child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_size(text_body())
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(text_primary())
                                                     .truncate()
@@ -5548,7 +5944,7 @@ impl AgentHubView {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(text_meta())
                                             .text_color(text_muted())
                                             .child(SharedString::from(format!(
                                                 "+{} -{}",
@@ -5558,7 +5954,7 @@ impl AgentHubView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(text_meta())
                                     .text_color(text_secondary())
                                     .child(SharedString::from(snippet)),
                             )
@@ -5568,7 +5964,7 @@ impl AgentHubView {
                                     .justify_between()
                                     .child(
                                         div()
-                                            .text_size(px(10.))
+                                            .text_size(text_badge())
                                             .text_color(text_muted())
                                             .child(SharedString::from(format!(
                                                 "{pname} · {}",
@@ -5583,10 +5979,10 @@ impl AgentHubView {
                                                 r.child(
                                                     Button::new(("grid-card-stop", ix))
                                                         .ghost()
-                                                        .xsmall()
+                                                        .small()
                                                         .icon(
                                                             Icon::new(LucideIcon::Square)
-                                                                .size(px(10.))
+                                                                .size(icon_xs())
                                                                 .text_color(danger()),
                                                         )
                                                         .tooltip("Stop task")
@@ -5602,10 +5998,10 @@ impl AgentHubView {
                                                 r.child(
                                                     Button::new(("grid-card-del", ix))
                                                         .ghost()
-                                                        .xsmall()
+                                                        .small()
                                                         .icon(
                                                             Icon::new(LucideIcon::Trash)
-                                                                .size(px(10.))
+                                                                .size(icon_xs())
                                                                 .text_color(text_muted()),
                                                         )
                                                         .tooltip("Delete task")
@@ -5623,7 +6019,7 @@ impl AgentHubView {
                                             })
                                             .child(
                                                 div()
-                                                    .text_size(px(10.))
+                                                    .text_size(text_badge())
                                                     .text_color(accent())
                                                     .child("Open →"),
                                             ),
@@ -5713,7 +6109,7 @@ impl AgentHubView {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(text_body())
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(color)
                                     .child(title),
@@ -5723,7 +6119,7 @@ impl AgentHubView {
                                     .px_1p5()
                                     .rounded(px(99.))
                                     .bg(bg_surface())
-                                    .text_size(px(10.))
+                                    .text_size(text_badge())
                                     .text_color(text_secondary())
                                     .child(cards.len().to_string()),
                             ),
@@ -5765,14 +6161,14 @@ impl AgentHubView {
                                                 }))
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_size(text_body())
                                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                         .text_color(text_primary())
                                                         .child(SharedString::from(task.title)),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(10.5))
+                                                        .text_size(text_meta())
                                                         .text_color(text_muted())
                                                         .child(SharedString::from(format!(
                                                             "{pname} · {} · +{} -{}",

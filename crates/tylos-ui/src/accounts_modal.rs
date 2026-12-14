@@ -671,7 +671,7 @@ impl TylosAppView {
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(text_meta())
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                     .text_color(text_primary())
                                     .truncate()
@@ -683,7 +683,7 @@ impl TylosAppView {
                                     .py_0p5()
                                     .rounded(px(4.))
                                     .bg(bg_rail())
-                                    .text_size(px(9.5))
+                                    .text_size(text_badge())
                                     .text_color(text_muted())
                                     .flex_shrink_0()
                                     .child(SharedString::from(bucket.window_label.clone())),
@@ -691,8 +691,8 @@ impl TylosAppView {
                     )
                     .child(
                         div()
-                            .text_size(px(10.5))
-                            .font_family("Consolas")
+                            .text_size(text_meta())
+                            .font_family(mono_font_family())
                             .text_color(if bucket.disabled {
                                 text_muted()
                             } else {
@@ -807,7 +807,7 @@ impl TylosAppView {
                                                 .bg(bg_elevated())
                                                 .border_1()
                                                 .border_color(border_subtle())
-                                                .text_size(px(10.5))
+                                                .text_size(text_meta())
                                                 .text_color(text_secondary())
                                                 .truncate()
                                                 .child(SharedString::from(ident)),
@@ -817,7 +817,7 @@ impl TylosAppView {
                                 .when(!cli_installed, |el| {
                                     el.child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(text_meta())
                                             .text_color(text_muted())
                                             .child("CLI not installed"),
                                     )
@@ -832,7 +832,7 @@ impl TylosAppView {
                                     el.child(
                                         Button::new(("prov-oauth-add", p_ix))
                                             .primary()
-                                            .xsmall()
+                                            .small()
                                             .disabled(login_busy)
                                             .icon(if provider.supports_isolated_home() {
                                                 LucideIcon::UserPlus
@@ -900,8 +900,8 @@ impl TylosAppView {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_size(px(10.5))
-                                    .font_family("Consolas")
+                                    .text_size(text_meta())
+                                    .font_family(mono_font_family())
                                     .text_color(text_muted())
                                     .truncate()
                                     .child(SharedString::from(tok_line)),
@@ -916,7 +916,7 @@ impl TylosAppView {
                                 .bg(bg_canvas())
                                 .border_1()
                                 .border_color(border_subtle())
-                                .text_size(px(10.5))
+                                .text_size(text_meta())
                                 .text_color(warning())
                                 .child(SharedString::from(d)),
                         )
@@ -926,7 +926,7 @@ impl TylosAppView {
                 .when(provider == AgentAccountProvider::Antigravity, |el| {
                     el.child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(text_meta())
                             .text_color(text_muted())
                             .child(
                                 "Antigravity CLI (agy) stores 1 active Google OAuth login system-wide. Click 'Sign In with Another Google Account' to switch in browser (quotas refresh automatically), or add a GEMINI_API_KEY profile below.",
@@ -940,7 +940,7 @@ impl TylosAppView {
                         .gap_1()
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(text_meta())
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(text_muted())
                                 .child("Accounts"),
@@ -1020,7 +1020,7 @@ impl TylosAppView {
                                                         .items_center()
                                                         .child(
                                                             div()
-                                                                .text_xs()
+                                                                .text_size(text_body())
                                                                 .font_weight(if is_active {
                                                                     gpui_kit::FontWeight::SEMIBOLD
                                                                 } else {
@@ -1038,7 +1038,7 @@ impl TylosAppView {
                                                                 .py_0p5()
                                                                 .rounded(px(4.))
                                                                 .bg(bg_rail())
-                                                                .text_size(px(9.5))
+                                                                .text_size(text_badge())
                                                                 .text_color(text_muted())
                                                                 .flex_shrink_0()
                                                                 .child(auth_badge),
@@ -1046,7 +1046,7 @@ impl TylosAppView {
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(10.5))
+                                                        .text_size(text_meta())
                                                         .text_color(text_muted())
                                                         .truncate()
                                                         .child(SharedString::from(detail_sub)),
@@ -1072,8 +1072,8 @@ impl TylosAppView {
                                                     .py_0p5()
                                                     .rounded(px(4.))
                                                     .bg(bg_rail())
-                                                    .font_family("Consolas")
-                                                    .text_size(px(10.))
+                                                    .font_family(mono_font_family())
+                                                    .text_size(text_badge())
                                                     .text_color(c)
                                                     .child(format!("{r}%")),
                                             )
@@ -1088,7 +1088,7 @@ impl TylosAppView {
                                                 el.child(
                                                     Button::new(("acc-login", p_ix * 100 + a_ix))
                                                         .secondary()
-                                                        .xsmall()
+                                                        .small()
                                                         .disabled(login_busy)
                                                         .icon(LucideIcon::LogIn)
                                                         .label("Sign In")
@@ -1106,7 +1106,7 @@ impl TylosAppView {
                                                 el.child(
                                                     Button::new(("acc-login", p_ix * 100 + a_ix))
                                                         .ghost()
-                                                        .xsmall()
+                                                        .small()
                                                         .disabled(login_busy)
                                                         .icon(LucideIcon::LogIn)
                                                         .tooltip("Re-sign in to this account")
@@ -1128,7 +1128,7 @@ impl TylosAppView {
                                                 .py_0p5()
                                                 .rounded(px(5.))
                                                 .bg(accent_bg())
-                                                .text_size(px(10.5))
+                                                .text_size(text_meta())
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                 .text_color(accent())
                                                 .child("Active")
@@ -1136,7 +1136,7 @@ impl TylosAppView {
                                         } else {
                                             Button::new(("acc-use", p_ix * 100 + a_ix))
                                                 .secondary()
-                                                .xsmall()
+                                                .small()
                                                 .label("Use")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     let target = if is_default {
@@ -1152,7 +1152,7 @@ impl TylosAppView {
                                             el.child(
                                                 Button::new(("acc-del", p_ix * 100 + a_ix))
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(Icon::new(LucideIcon::Trash).size(px(11.)))
                                                     .tooltip("Remove account")
                                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1178,8 +1178,8 @@ impl TylosAppView {
 
         v_flex()
             .id("agent-accounts-modal")
-            .w(px(760.))
-            .max_h(px(680.))
+            .w(gpui_kit::rems(52.))
+            .max_h(gpui_kit::rems(46.))
             .rounded(px(10.))
             .bg(bg_elevated())
             .border_1()
@@ -1220,7 +1220,7 @@ impl TylosAppView {
                             .child(
                                 Button::new("acc-refresh-btn")
                                     .secondary()
-                                    .xsmall()
+                                    .small()
                                     .when(loading, |b| b.label("Refreshing..."))
                                     .when(!loading, |b| {
                                         b.icon(LucideIcon::RefreshCw).label("Refresh Quota")
@@ -1232,7 +1232,7 @@ impl TylosAppView {
                             .child(
                                 Button::new("acc-close-btn")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(LucideIcon::X)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.overlay = OverlayMode::None;
@@ -1258,7 +1258,7 @@ impl TylosAppView {
                             .items_center()
                             .child(
                                 Button::new("acc-filter-all")
-                                    .xsmall()
+                                    .small()
                                     .with_variant(if filter.is_none() {
                                         gpui_kit::component::button::ButtonVariant::Primary
                                     } else {
@@ -1274,7 +1274,7 @@ impl TylosAppView {
                                 |(ix, &prov)| {
                                     let is_sel = filter == Some(prov);
                                     Button::new(("acc-filter-prov", ix))
-                                        .xsmall()
+                                        .small()
                                         .with_variant(if is_sel {
                                             gpui_kit::component::button::ButtonVariant::Primary
                                         } else {
@@ -1295,10 +1295,10 @@ impl TylosAppView {
                                 .id("acc-modal-loading")
                                 .gap_1p5()
                                 .items_center()
-                                .child(Spinner::new().xsmall().color(accent()))
+                                .child(Spinner::new().small().color(accent()))
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(text_meta())
                                         .text_color(text_muted())
                                         .child("Probing live quotas..."),
                                 ),
@@ -1345,7 +1345,7 @@ impl TylosAppView {
                                                         .flex_1()
                                                         .child(
                                                             div()
-                                                                .text_xs()
+                                                                .text_size(text_body())
                                                                 .font_weight(
                                                                     gpui_kit::FontWeight::SEMIBOLD,
                                                                 )
@@ -1357,7 +1357,7 @@ impl TylosAppView {
                                                         )
                                                         .child(
                                                             div()
-                                                                .text_size(px(10.5))
+                                                                .text_size(text_meta())
                                                                 .text_color(text_secondary())
                                                                 .child(SharedString::from(msg)),
                                                         ),
@@ -1366,7 +1366,7 @@ impl TylosAppView {
                                         .child(
                                             Button::new("acc-login-cancel-btn")
                                                 .secondary()
-                                                .xsmall()
+                                                .small()
                                                 .icon(LucideIcon::X)
                                                 .label("Cancel")
                                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1407,7 +1407,7 @@ impl TylosAppView {
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_xs()
+                                                            .text_size(text_body())
                                                             .font_weight(
                                                                 gpui_kit::FontWeight::SEMIBOLD,
                                                             )
@@ -1422,7 +1422,7 @@ impl TylosAppView {
                                             .child(
                                                 Button::new("acc-toggle-apikey-btn")
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(if show_api_key {
                                                         LucideIcon::LogIn
                                                     } else {
@@ -1449,7 +1449,7 @@ impl TylosAppView {
                                                 |(ix, &prov)| {
                                                     let active = new_provider == prov;
                                                     Button::new(("new-acc-prov", ix))
-                                                        .xsmall()
+                                                        .small()
                                                         .with_variant(if active {
                                                             gpui_kit::component::button::ButtonVariant::Secondary
                                                         } else {
@@ -1465,7 +1465,7 @@ impl TylosAppView {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(text_meta())
                                             .text_color(text_muted())
                                             .child(if show_api_key {
                                                 format!(

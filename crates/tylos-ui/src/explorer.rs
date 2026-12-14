@@ -11,7 +11,7 @@ use gpui_kit::{
     AnyElement, ClipboardItem, Context, InteractiveElement as _, IntoElement, MouseButton,
     MouseDownEvent, ParentElement as _, Pixels, Point, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, hsla,
-    prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _, px, rems,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -72,18 +72,18 @@ fn context_menu_item(
     h_flex()
         .id(id)
         .w_full()
-        .px_2p5()
-        .py_1p5()
-        .rounded(px(4.))
-        .gap_2()
+        .px_3()
+        .py_2()
+        .rounded(px(5.))
+        .gap_2p5()
         .items_center()
         .cursor_pointer()
         .hover(|s| s.bg(bg_elevated()))
         .on_click(on_click)
-        .child(Icon::new(icon).size(px(13.)).text_color(icon_color))
+        .child(Icon::new(icon).size(icon_sm()).text_color(icon_color))
         .child(
             div()
-                .text_xs()
+                .text_size(text_body())
                 .text_color(label_color)
                 .child(label),
         )
@@ -153,7 +153,7 @@ impl TylosAppView {
                 .gap_3()
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(text_body())
                         .text_color(text_secondary())
                         .child("Open a project folder, .code-workspace, or .sublime-project."),
                 )
@@ -189,14 +189,14 @@ impl TylosAppView {
                         .border_color(border_subtle())
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(text_meta())
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(text_muted())
                                 .child("RECENT WORKSPACES"),
                         )
                         .children(if recents.is_empty() {
                             vec![div()
-                                .text_xs()
+                                .text_size(text_body())
                                 .text_color(text_muted())
                                 .child("No recent workspaces yet.")
                                 .into_any_element()]
@@ -213,9 +213,9 @@ impl TylosAppView {
                                     let full_text = path.to_string_lossy().to_string();
                                     div()
                                         .id(("recent-ws", ix))
-                                        .px_2()
-                                        .py_1()
-                                        .rounded(px(5.))
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded(px(6.))
                                         .cursor_pointer()
                                         .hover(|s| s.bg(bg_elevated()))
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -223,15 +223,16 @@ impl TylosAppView {
                                         }))
                                         .child(
                                             v_flex()
+                                                .gap_0p5()
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_size(text_body())
                                                         .text_color(text_primary())
                                                         .child(label),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_size(text_meta())
                                                         .text_color(text_muted())
                                                         .truncate()
                                                         .child(full_text),
@@ -335,10 +336,10 @@ impl TylosAppView {
                             .id(("tree-row", ix))
                             .relative()
                             .w_full()
-                            .h(px(24.))
-                            .pl_2()
-                            .pr_2()
-                            .gap_1p5()
+                            .h(rems(1.875))
+                            .pl_2p5()
+                            .pr_2p5()
+                            .gap_2()
                             .items_center()
                             .cursor_pointer()
                             .when(is_active_file || is_ctx_target, |el| el.bg(bg_elevated()))
@@ -380,7 +381,7 @@ impl TylosAppView {
                             .when(row.depth > 0, |el| {
                                 el.children((0..row.depth).map(|_| {
                                     div()
-                                        .w(px(12.))
+                                        .w(rems(0.875))
                                         .h_full()
                                         .flex_shrink_0()
                                         .flex()
@@ -390,7 +391,7 @@ impl TylosAppView {
                             })
                             .child(
                                 Icon::new(file_icon)
-                                    .size(px(13.))
+                                    .size(icon_sm())
                                     .text_color(file_icon_color),
                             )
                             .when(row.is_dir, |el| {
@@ -402,7 +403,7 @@ impl TylosAppView {
                                     } else {
                                         LucideIcon::Folder
                                     })
-                                    .size(px(14.))
+                                    .size(icon_sm())
                                     .text_color(if row.is_git_repo {
                                         text_secondary()
                                     } else {
@@ -414,7 +415,7 @@ impl TylosAppView {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_xs()
+                                    .text_size(text_body())
                                     .font_weight(if row.is_root || is_active_file {
                                         gpui_kit::FontWeight::MEDIUM
                                     } else {
@@ -427,7 +428,7 @@ impl TylosAppView {
                             .when_some(git_status, |el, st| {
                                 el.child(
                                     div()
-                                        .text_size(px(10.))
+                                        .text_size(text_badge())
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(git_status_color(st))
                                         .flex_shrink_0()
@@ -448,7 +449,7 @@ impl TylosAppView {
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(text_badge())
                                                 .text_color(text_muted())
                                                 .child(dirty_count.to_string()),
                                         ),
@@ -993,24 +994,24 @@ impl TylosAppView {
                 let parent_rel = self.compute_relative_path(parent_dir);
 
                 v_flex()
-                    .w(px(420.))
-                    .p_4()
+                    .w(rems(28.))
+                    .p_5()
                     .gap_3()
-                    .rounded(px(8.))
+                    .rounded(px(9.))
                     .bg(bg_surface())
                     .border_1()
                     .border_color(border_strong())
                     .shadow_lg()
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(text_meta())
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(accent())
                             .child(title),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(text_body())
                             .text_color(text_muted())
                             .truncate()
                             .child(SharedString::from(format!("In: {parent_rel}"))),
@@ -1051,24 +1052,24 @@ impl TylosAppView {
                 let rel = self.compute_relative_path(target);
 
                 v_flex()
-                    .w(px(420.))
-                    .p_4()
+                    .w(rems(28.))
+                    .p_5()
                     .gap_3()
-                    .rounded(px(8.))
+                    .rounded(px(9.))
                     .bg(bg_surface())
                     .border_1()
                     .border_color(border_strong())
                     .shadow_lg()
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(text_meta())
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(accent())
                             .child(title),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(text_body())
                             .text_color(text_muted())
                             .truncate()
                             .child(SharedString::from(rel)),
@@ -1114,24 +1115,24 @@ impl TylosAppView {
                 let full_path = target.to_string_lossy().to_string();
 
                 v_flex()
-                    .w(px(420.))
-                    .p_4()
+                    .w(rems(28.))
+                    .p_5()
                     .gap_3()
-                    .rounded(px(8.))
+                    .rounded(px(9.))
                     .bg(bg_surface())
                     .border_1()
                     .border_color(border_strong())
                     .shadow_lg()
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(text_meta())
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(danger())
                             .child(title),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(text_body())
                             .text_color(text_primary())
                             .child(SharedString::from(format!(
                                 "Move '{}'{} to Recycle Bin?",
@@ -1141,7 +1142,7 @@ impl TylosAppView {
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(text_meta())
                             .text_color(text_muted())
                             .truncate()
                             .child(SharedString::from(full_path)),

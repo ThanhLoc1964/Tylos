@@ -10,6 +10,7 @@ use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    rems,
 };
 
 impl TylosAppView {
@@ -30,8 +31,8 @@ impl TylosAppView {
                     .gap_2()
                     .border_b_1()
                     .border_color(border_subtle())
-                    .child(Input::new(&self.search_input).small().cleanable(true))
-                    .child(Input::new(&self.replace_input).small().cleanable(true))
+                    .child(Input::new(&self.search_input).cleanable(true))
+                    .child(Input::new(&self.replace_input).cleanable(true))
                     .child(
                         h_flex()
                             .gap_1()
@@ -44,11 +45,11 @@ impl TylosAppView {
                                     .child(
                                         div()
                                             .id("search-case")
-                                            .px_2()
-                                            .py_0p5()
+                                            .px_2p5()
+                                            .py_1()
                                             .rounded(px(5.))
                                             .cursor_pointer()
-                                            .text_size(px(11.))
+                                            .text_size(text_meta())
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .bg(if case_sensitive {
                                                 bg_elevated()
@@ -77,11 +78,11 @@ impl TylosAppView {
                                     .child(
                                         div()
                                             .id("search-word")
-                                            .px_2()
-                                            .py_0p5()
+                                            .px_2p5()
+                                            .py_1()
                                             .rounded(px(5.))
                                             .cursor_pointer()
-                                            .text_size(px(11.))
+                                            .text_size(text_meta())
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .bg(if whole_word {
                                                 bg_elevated()
@@ -109,11 +110,11 @@ impl TylosAppView {
                                     .child(
                                         div()
                                             .id("search-regex")
-                                            .px_2()
-                                            .py_0p5()
+                                            .px_2p5()
+                                            .py_1()
                                             .rounded(px(5.))
                                             .cursor_pointer()
-                                            .text_size(px(11.))
+                                            .text_size(text_meta())
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .bg(if use_regex {
                                                 bg_elevated()
@@ -141,8 +142,8 @@ impl TylosAppView {
                                     .child(
                                         div()
                                             .id("search-filters-toggle")
-                                            .w(px(24.))
-                                            .h(px(22.))
+                                            .w(rems(1.75))
+                                            .h(rems(1.625))
                                             .rounded(px(5.))
                                             .flex()
                                             .items_center()
@@ -166,7 +167,7 @@ impl TylosAppView {
                                             }))
                                             .child(
                                                 Icon::new(LucideIcon::Settings)
-                                                    .size(px(12.))
+                                                    .size(icon_sm())
                                                     .text_color(if show_filters {
                                                         accent()
                                                     } else {
@@ -181,7 +182,7 @@ impl TylosAppView {
                                     .child(
                                         Button::new("search-go")
                                             .primary()
-                                            .xsmall()
+                                            .small()
                                             .loading(running)
                                             .icon(LucideIcon::Search)
                                             .label("Find")
@@ -192,7 +193,7 @@ impl TylosAppView {
                                     .child(
                                         Button::new("search-replace-all")
                                             .secondary()
-                                            .xsmall()
+                                            .small()
                                             .disabled(running || self.workspace.is_none())
                                             .label("Replace")
                                             .tooltip("Replace All in Workspace")
@@ -223,7 +224,7 @@ impl TylosAppView {
                     })
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(text_meta())
                             .text_color(text_muted())
                             .child(if running {
                                 "Searching workspace in parallel...".to_string()
@@ -264,7 +265,7 @@ impl TylosAppView {
                             }))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(text_body())
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(accent())
                                     .truncate()
@@ -272,7 +273,8 @@ impl TylosAppView {
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .font_family(mono_font_family())
+                                    .text_size(text_meta())
                                     .text_color(text_secondary())
                                     .truncate()
                                     .child(SharedString::from(preview)),

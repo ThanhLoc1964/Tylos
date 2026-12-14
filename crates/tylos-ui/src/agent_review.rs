@@ -553,21 +553,21 @@ impl AgentReviewView {
                             .items_center()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(text_body())
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(text_primary())
                                     .child(SharedString::from(format!("{file_count} file(s)"))),
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(text_body())
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(success())
                                     .child(format!("+{add_count}")),
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(text_body())
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(danger())
                                     .child(format!("-{del_count}")),
@@ -579,7 +579,7 @@ impl AgentReviewView {
                                         .py_0p5()
                                         .rounded(px(4.))
                                         .bg(accent_bg())
-                                        .text_size(px(11.))
+                                        .text_size(text_meta())
                                         .text_color(accent())
                                         .child(SharedString::from(branch.clone())),
                                 )
@@ -594,7 +594,7 @@ impl AgentReviewView {
                                 el.child(
                                     Button::new("review-send-comments")
                                         .primary()
-                                        .xsmall()
+                                        .small()
                                         .icon(LucideIcon::Send)
                                         .label(SharedString::from(format!(
                                             "Send Review Comments ({unresolved})"
@@ -614,7 +614,7 @@ impl AgentReviewView {
                                 el.child(
                                     Button::new("review-open-editor")
                                         .secondary()
-                                        .xsmall()
+                                        .small()
                                         .icon(LucideIcon::ExternalLink)
                                         .label("Open in Editor")
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -629,7 +629,7 @@ impl AgentReviewView {
                                 .child(
                                     Button::new("review-run-verify")
                                         .secondary()
-                                        .xsmall()
+                                        .small()
                                         .icon(LucideIcon::Check)
                                         .label(match self.verification_passed {
                                             Some(true) => "Verified ✓",
@@ -647,7 +647,7 @@ impl AgentReviewView {
                                 .child(
                                     Button::new("review-diff-mode")
                                     .secondary()
-                                    .xsmall()
+                                    .small()
                                     .label(SharedString::from(format!("View: {mode_label}")))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.diff_mode = match this.diff_mode {
@@ -662,7 +662,7 @@ impl AgentReviewView {
                             .child(
                                 Button::new("review-refresh-diff")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(LucideIcon::RefreshCw)
                                     .tooltip("Refresh Worktree Diff")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -692,8 +692,8 @@ impl AgentReviewView {
                         .items_center()
                         .child(
                             div()
-                                .text_xs()
-                                .font_family("Consolas")
+                                .text_size(text_body())
+                                .font_family(mono_font_family())
                                 .text_color(accent())
                                 .flex_shrink_0()
                                 .child(SharedString::from(format!("{file}:{line} ({side_lbl})"))),
@@ -702,7 +702,7 @@ impl AgentReviewView {
                         .child(
                             Button::new("draft-ann-save")
                                 .primary()
-                                .xsmall()
+                                .small()
                                 .label("Add Note")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.commit_draft_annotation(window, cx);
@@ -711,7 +711,7 @@ impl AgentReviewView {
                         .child(
                             Button::new("draft-ann-cancel")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(LucideIcon::X)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.draft_target = None;
@@ -740,7 +740,7 @@ impl AgentReviewView {
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(text_body())
                                     .text_color(text_muted())
                                     .child("No uncommitted or branch changes relative to base ref yet."),
                             )
@@ -787,12 +787,12 @@ impl AgentReviewView {
                                                 } else {
                                                     LucideIcon::MessageSquareWarning
                                                 })
-                                                .size(px(12.))
+                                                .size(icon_sm())
                                                 .text_color(if resolved { success() } else { warning() }),
                                             )
                                             .child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_size(text_body())
                                                     .text_color(if resolved {
                                                         text_muted()
                                                     } else {
@@ -810,7 +810,7 @@ impl AgentReviewView {
                                                     "ann-res-{id_toggle}"
                                                 )))
                                                 .ghost()
-                                                .xsmall()
+                                                .small()
                                                 .label(if resolved { "Reopen" } else { "Resolve" })
                                                 .on_click(move |_, window, cx| {
                                                     let id_c = id_toggle.clone();
@@ -827,8 +827,8 @@ impl AgentReviewView {
                                                     "ann-del-{id_del}"
                                                 )))
                                                 .ghost()
-                                                .xsmall()
-                                                .icon(Icon::new(LucideIcon::Trash).size(px(11.)))
+                                                .small()
+                                                .icon(Icon::new(LucideIcon::Trash).size(icon_xs()))
                                                 .on_click(move |_, window, cx| {
                                                     let id_c = id_del.clone();
                                                     let _ = weak_del.update(cx, |view, cx| {
@@ -928,7 +928,7 @@ impl AgentReviewView {
                                             .enumerate()
                                             .map(|(ix, (st, lbl))| {
                                                 Button::new(("merge-strat", ix))
-                                                    .xsmall()
+                                                    .small()
                                                     .with_variant(if strategy == st {
                                                         gpui_kit::component::button::ButtonVariant::Primary
                                                     } else {
@@ -949,7 +949,7 @@ impl AgentReviewView {
                                         .child(
                                             Button::new("rev-archive-toggle")
                                                 .ghost()
-                                                .xsmall()
+                                                .small()
                                                 .label(if self.archive_after_merge {
                                                     "✓ Archive WT"
                                                 } else {
@@ -970,7 +970,7 @@ impl AgentReviewView {
                                         .when_some(self.busy_label.as_ref(), |el, busy| {
                                             el.child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_size(text_body())
                                                     .text_color(accent())
                                                     .child(SharedString::from(busy.clone())),
                                             )
@@ -1095,14 +1095,14 @@ impl AgentReviewView {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(text_body())
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(accent())
                                     .child("FAN-OUT: COMPARE AGENTS ON PARALLEL WORKTREES"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(text_meta())
                                     .text_color(text_muted())
                                     .child(format!("{selected_count} profile(s) selected")),
                             ),
@@ -1115,7 +1115,7 @@ impl AgentReviewView {
                                 let pid = prof.id.clone();
                                 let selected = self.selected_fan_out_profiles.contains(&pid);
                                 Button::new(("fanout-prof", ix))
-                                    .xsmall()
+                                    .small()
                                     .with_variant(if selected {
                                         gpui_kit::component::button::ButtonVariant::Primary
                                     } else {
@@ -1146,7 +1146,7 @@ impl AgentReviewView {
                                     .items_center()
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(text_body())
                                             .text_color(text_secondary())
                                             .child("Base:"),
                                     )
@@ -1284,7 +1284,7 @@ impl AgentReviewView {
                                                     .gap_0p5()
                                                     .child(
                                                         div()
-                                                            .text_xs()
+                                                            .text_size(text_body())
                                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                             .text_color(text_primary())
                                                             .child(SharedString::from(
@@ -1293,7 +1293,7 @@ impl AgentReviewView {
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_size(px(10.))
+                                                            .text_size(text_badge())
                                                             .text_color(text_muted())
                                                             .child(SharedString::from(stats)),
                                                     ),
@@ -1301,7 +1301,7 @@ impl AgentReviewView {
                                             .child(
                                                 Button::new(("fan-pick-win", ix))
                                                     .primary()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(LucideIcon::GitMerge)
                                                     .label("Pick Winner & Merge")
                                                     .on_click(cx.listener(
@@ -1336,7 +1336,7 @@ impl AgentReviewView {
                                 .border_color(border_subtle())
                                 .child(
                                     Button::new("fan-toggle-sbs")
-                                        .xsmall()
+                                        .small()
                                         .with_variant(if sbs {
                                             gpui_kit::component::button::ButtonVariant::Primary
                                         } else {
@@ -1390,7 +1390,7 @@ impl AgentReviewView {
                                                     .bg(bg_rail())
                                                     .border_b_1()
                                                     .border_color(border_subtle())
-                                                    .text_xs()
+                                                    .text_size(text_body())
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(text_primary())
                                                     .child(SharedString::from(label)),
@@ -1407,7 +1407,7 @@ impl AgentReviewView {
                                     .justify_center()
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(text_body())
                                             .text_color(text_muted())
                                             .child(if self.fan_out_state.branches.is_empty() {
                                                 "Select 2-3 profiles above and launch a Fan-out run to compare parallel agent solutions."
@@ -1445,7 +1445,7 @@ impl Render for AgentReviewView {
                             .gap_1()
                             .child(
                                 Button::new("subtab-diff-review")
-                                    .xsmall()
+                                    .small()
                                     .with_variant(if is_review {
                                         gpui_kit::component::button::ButtonVariant::Primary
                                     } else {
@@ -1460,7 +1460,7 @@ impl Render for AgentReviewView {
                             )
                             .child(
                                 Button::new("subtab-fan-out")
-                                    .xsmall()
+                                    .small()
                                     .with_variant(if !is_review {
                                         gpui_kit::component::button::ButtonVariant::Primary
                                     } else {
@@ -1476,7 +1476,7 @@ impl Render for AgentReviewView {
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(text_body())
                             .text_color(text_muted())
                             .truncate()
                             .child(SharedString::from(self.task_title.clone())),

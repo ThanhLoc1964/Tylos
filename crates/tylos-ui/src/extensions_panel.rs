@@ -36,7 +36,7 @@ impl TylosAppView {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(text_body())
                                     .text_color(text_secondary())
                                     .child(SharedString::from(format!(
                                         "{ext_count} extension(s) active"
@@ -45,7 +45,7 @@ impl TylosAppView {
                             .child(
                                 Button::new("ext-reload")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(LucideIcon::RefreshCw)
                                     .tooltip("Reload Extensions")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -60,7 +60,7 @@ impl TylosAppView {
                             .child(
                                 Button::new("ext-sample")
                                     .primary()
-                                    .xsmall()
+                                    .small()
                                     .icon(LucideIcon::Plus)
                                     .label("Create Sample")
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -87,7 +87,7 @@ impl TylosAppView {
                             .child(
                                 Button::new("ext-open-dir")
                                     .secondary()
-                                    .xsmall()
+                                    .small()
                                     .icon(LucideIcon::FolderOpen)
                                     .label("Open Folder")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -130,7 +130,7 @@ impl TylosAppView {
                     .children(if self.loaded_extensions.is_empty() {
                         vec![div()
                             .p_2()
-                            .text_xs()
+                            .text_size(text_body())
                             .text_color(text_muted())
                             .child("No extensions installed. Click 'Create Sample' to generate an extension.toml pack (themes, LSP servers, tasks, keybindings).")
                             .into_any_element()]
@@ -150,10 +150,10 @@ impl TylosAppView {
                                 );
                                 v_flex()
                                     .id(("ext-card", ix))
-                                    .p_2p5()
+                                    .p_3()
                                     .mb_2()
-                                    .gap_1()
-                                    .rounded(px(6.))
+                                    .gap_1p5()
+                                    .rounded(px(7.))
                                     .bg(bg_surface())
                                     .border_1()
                                     .border_color(border_subtle())
@@ -163,7 +163,7 @@ impl TylosAppView {
                                             .justify_between()
                                             .child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_size(text_body())
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(text_primary())
                                                     .child(SharedString::from(format!(
@@ -177,20 +177,20 @@ impl TylosAppView {
                                                     .py_0p5()
                                                     .rounded(px(4.))
                                                     .bg(accent_bg())
-                                                    .text_size(px(10.))
+                                                    .text_size(text_badge())
                                                     .text_color(accent())
                                                     .child(SharedString::from(ext.scope.clone())),
                                             ),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(text_body())
                                             .text_color(text_secondary())
                                             .child(SharedString::from(m.description.clone())),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.))
+                                            .text_size(text_meta())
                                             .text_color(text_muted())
                                             .child(SharedString::from(summary)),
                                     )
@@ -201,7 +201,7 @@ impl TylosAppView {
                                             .child(
                                                 Button::new(("ext-edit", ix))
                                                     .secondary()
-                                                    .xsmall()
+                                                    .small()
                                                     .label("Edit Manifest")
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {

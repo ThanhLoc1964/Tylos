@@ -20,7 +20,8 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 use tylos_workspace::{
-    PersistedMessage, PersistedMessageRole, PersistedToolCall, dunce_canonicalize,
+    ImportedProjectContextEntry, PersistedMessage, PersistedMessageRole, PersistedToolCall,
+    strip_jsonc_comments_and_trailing_commas,
 };
 
 /// External application or agent CLI where a historical conversation originated.
@@ -112,6 +113,9 @@ pub enum ExternalSessionLocator {
     ClaudeJsonl {
         path: PathBuf,
     },
+    ClaudeProjectMemory {
+        files: Vec<PathBuf>,
+    },
     CursorGlobalDb {
         db_path: PathBuf,
         composer_id: String,
@@ -192,6 +196,88 @@ impl ExternalChatSessionSummary {
             Some(base)
         }
     }
+
+    /// Returns true if any workspace path recorded on this session overlaps `project_key`
+    /// (a normalized path key produced by [`group_sessions_by_project`]).
+    pub fn matches_project_key(&self, project_key: &str) -> bool {
+        if project_key.is_empty() || self.workspace_paths.is_empty() {
+            return false;
+        }
+        self.workspace_paths.iter().any(|sp| {
+            let sk = normalize_path_key(sp);
+            !sk.is_empty() && paths_overlap(&sk, project_key)
+        })
+    }
+}
+
+/// Aggregated project group across all discovered external AI sources (Antigravity, Cursor,
+/// Codex, Claude Code, OpenCode, Gemini CLI) for project-level filtering and batch import.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalProjectGroup {
+    pub key: String,
+    pub label: String,
+    pub path: PathBuf,
+    pub session_count: usize,
+    pub sources: Vec<ExternalHistorySource>,
+    pub latest_updated_unix: u64,
+    pub matches_active_workspace: bool,
+}
+
+/// Groups discovered external sessions by their workspace/project path across all sources,
+/// sorting projects matching `active_roots` first, then by most recent activity.
+pub fn group_sessions_by_project(
+    sessions: &[ExternalChatSessionSummary],
+    active_roots: &[PathBuf],
+) -> Vec<ExternalProjectGroup> {
+    let norm_roots: Vec<String> = active_roots
+        .iter()
+        .map(|p| normalize_path_key(p))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut groups: HashMap<String, ExternalProjectGroup> = HashMap::new();
+    for s in sessions {
+        let mut seen_for_session: HashSet<String> = HashSet::new();
+        for wp in &s.workspace_paths {
+            let key = normalize_path_key(wp);
+            if key.is_empty() || !seen_for_session.insert(key.clone()) {
+                continue;
+            }
+            let label = wp
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| wp.to_string_lossy().into_owned());
+            let matches_ws = norm_roots.iter().any(|rk| paths_overlap(&key, rk));
+            let entry = groups.entry(key.clone()).or_insert_with(|| ExternalProjectGroup {
+                key,
+                label,
+                path: wp.clone(),
+                session_count: 0,
+                sources: Vec::new(),
+                latest_updated_unix: 0,
+                matches_active_workspace: matches_ws,
+            });
+            entry.session_count += 1;
+            if !entry.sources.contains(&s.source) {
+                entry.sources.push(s.source);
+            }
+            if s.updated_at_unix > entry.latest_updated_unix {
+                entry.latest_updated_unix = s.updated_at_unix;
+            }
+            entry.matches_active_workspace |= matches_ws;
+        }
+    }
+
+    let mut list: Vec<ExternalProjectGroup> = groups.into_values().collect();
+    list.sort_by(|a, b| {
+        b.matches_active_workspace
+            .cmp(&a.matches_active_workspace)
+            .then_with(|| b.latest_updated_unix.cmp(&a.latest_updated_unix))
+            .then_with(|| b.session_count.cmp(&a.session_count))
+    });
+    list
 }
 
 /// Full lazy-loaded conversation transcript + optional companion artifacts.
@@ -222,14 +308,14 @@ pub fn discover_all_external_sessions() -> Vec<ExternalChatSessionSummary> {
         return all;
     };
 
-    all.extend(scan_antigravity_sessions(&home, 160));
-    all.extend(scan_codex_sessions(&home, 160));
-    all.extend(scan_claude_code_sessions(&home, 100));
-    all.extend(scan_opencode_sessions(&home, 100));
-    all.extend(scan_gemini_cli_sessions(&home, 60));
+    all.extend(scan_antigravity_sessions(&home, 600));
+    all.extend(scan_codex_sessions(&home, 500));
+    all.extend(scan_claude_code_sessions(&home, 300));
+    all.extend(scan_opencode_sessions(&home, 250));
+    all.extend(scan_gemini_cli_sessions(&home, 150));
 
     if let Some(config_dir) = dirs::config_dir() {
-        all.extend(scan_cursor_sessions(&config_dir, 140));
+        all.extend(scan_cursor_sessions(&config_dir, 500));
     }
 
     // Deduplicate by composite ID keeping the freshest record.
@@ -249,6 +335,9 @@ pub fn load_external_transcript(
         }
         ExternalSessionLocator::CodexRollout { path } => load_codex_rollout_messages(path)?,
         ExternalSessionLocator::ClaudeJsonl { path } => load_claude_jsonl_messages(path)?,
+        ExternalSessionLocator::ClaudeProjectMemory { files } => {
+            load_claude_memory_files_messages(files)?
+        }
         ExternalSessionLocator::CursorGlobalDb {
             db_path,
             composer_id,
@@ -883,6 +972,23 @@ pub fn build_attached_context(
     }
 }
 
+/// Converts a loaded external conversation into a persistent [`ImportedProjectContextEntry`]
+/// saved per project so every future new chat automatically inherits this context.
+pub fn build_project_context_entry(
+    transcript: &ExternalChatTranscript,
+    include_artifacts: bool,
+    max_chars: usize,
+) -> ImportedProjectContextEntry {
+    let built = build_attached_context(transcript, include_artifacts, max_chars);
+    ImportedProjectContextEntry {
+        id: transcript.summary.id.clone(),
+        source_label: transcript.summary.source.label().to_string(),
+        title: transcript.summary.title.clone(),
+        updated_at_unix: transcript.summary.updated_at_unix,
+        body: built.formatted_body,
+    }
+}
+
 /// Wraps one or more attached external conversations into a structured `<referenced_conversations>`
 /// prefix prepended to a user prompt for seamless cross-app/cross-agent context injection.
 pub fn format_referenced_conversations_prefix(
@@ -955,8 +1061,10 @@ fn scan_antigravity_sessions(home: &Path, limit: usize) -> Vec<ExternalChatSessi
     let brain_root = agy_root.join("brain");
     let db_path = agy_root.join("conversation_summaries.db");
 
+    let mut results = Vec::new();
+    let mut seen_conv_ids: HashSet<String> = HashSet::new();
+
     if let Ok(conn) = open_sqlite_readonly(&db_path) {
-        let mut results = Vec::new();
         let sql = "SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, COALESCE(parent_conversation_id, '') \
                    FROM conversation_summaries \
                    WHERE COALESCE(parent_conversation_id, '') = '' \
@@ -985,7 +1093,7 @@ fn scan_antigravity_sessions(home: &Path, limit: usize) -> Vec<ExternalChatSessi
                 if !has_transcript && artifacts.is_empty() && preview.trim().is_empty() {
                     continue;
                 }
-                let workspace_paths = parse_uri_json_array(&ws_uris);
+                let workspace_paths = expand_workspace_paths(parse_uri_json_array(&ws_uris));
                 let updated_at_unix = parse_iso_timestamp_to_unix(&last_mod)
                     .unwrap_or_else(|| file_mtime_unix(&brain_dir));
                 let clean_title = if !title.trim().is_empty() {
@@ -995,6 +1103,7 @@ fn scan_antigravity_sessions(home: &Path, limit: usize) -> Vec<ExternalChatSessi
                 } else {
                     format!("Antigravity {}", &conv_id[..conv_id.len().min(8)])
                 };
+                seen_conv_ids.insert(conv_id.clone());
                 results.push(ExternalChatSessionSummary {
                     id: format!("{}:{conv_id}", ExternalHistorySource::Antigravity.id()),
                     native_session_id: conv_id.clone(),
@@ -1014,62 +1123,65 @@ fn scan_antigravity_sessions(home: &Path, limit: usize) -> Vec<ExternalChatSessi
                 });
             }
         }
-        if !results.is_empty() {
-            return results;
-        }
     }
 
-    // Fallback: scan brain/<uuid>/.system_generated/logs/transcript.jsonl directly.
-    let mut results = Vec::new();
-    let Ok(entries) = fs::read_dir(&brain_root) else {
-        return results;
-    };
-    let mut dirs_with_mtime: Vec<(u64, PathBuf, String)> = Vec::new();
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if !p.is_dir() {
-            continue;
+    // Merge any `brain/<uuid>` transcripts not yet indexed in `conversation_summaries.db`.
+    if results.len() < limit
+        && let Ok(entries) = fs::read_dir(&brain_root)
+    {
+        let mut dirs_with_mtime: Vec<(u64, PathBuf, String)> = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if seen_conv_ids.contains(&name) {
+                continue;
+            }
+            let tfile = p
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl");
+            if tfile.is_file() {
+                dirs_with_mtime.push((file_mtime_unix(&tfile), p, name));
+            }
         }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let tfile = p
-            .join(".system_generated")
-            .join("logs")
-            .join("transcript.jsonl");
-        if tfile.is_file() {
-            dirs_with_mtime.push((file_mtime_unix(&tfile), p, name));
+        dirs_with_mtime.sort_by(|a, b| b.0.cmp(&a.0));
+        let remaining = limit.saturating_sub(results.len());
+        for (mtime, brain_dir, conv_id) in dirs_with_mtime.into_iter().take(remaining) {
+            let tfile = brain_dir
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl");
+            let first_prompt = peek_first_antigravity_user_prompt(&tfile).unwrap_or_default();
+            let title = if first_prompt.is_empty() {
+                format!("Antigravity {}", &conv_id[..conv_id.len().min(8)])
+            } else {
+                truncate_chars(&first_prompt, 72)
+            };
+            let artifacts = collect_antigravity_brain_artifacts(&brain_dir);
+            results.push(ExternalChatSessionSummary {
+                id: format!("{}:{conv_id}", ExternalHistorySource::Antigravity.id()),
+                native_session_id: conv_id.clone(),
+                source: ExternalHistorySource::Antigravity,
+                title,
+                preview: truncate_chars(&first_prompt, 160),
+                workspace_paths: Vec::new(),
+                git_branch: None,
+                model: None,
+                updated_at_unix: mtime,
+                message_count_hint: 2,
+                artifact_paths: artifacts,
+                locator: ExternalSessionLocator::Antigravity {
+                    brain_dir,
+                    conversation_id: conv_id,
+                },
+            });
         }
     }
-    dirs_with_mtime.sort_by(|a, b| b.0.cmp(&a.0));
-    for (mtime, brain_dir, conv_id) in dirs_with_mtime.into_iter().take(limit) {
-        let tfile = brain_dir
-            .join(".system_generated")
-            .join("logs")
-            .join("transcript.jsonl");
-        let first_prompt = peek_first_antigravity_user_prompt(&tfile).unwrap_or_default();
-        let title = if first_prompt.is_empty() {
-            format!("Antigravity {}", &conv_id[..conv_id.len().min(8)])
-        } else {
-            truncate_chars(&first_prompt, 72)
-        };
-        let artifacts = collect_antigravity_brain_artifacts(&brain_dir);
-        results.push(ExternalChatSessionSummary {
-            id: format!("{}:{conv_id}", ExternalHistorySource::Antigravity.id()),
-            native_session_id: conv_id.clone(),
-            source: ExternalHistorySource::Antigravity,
-            title,
-            preview: truncate_chars(&first_prompt, 160),
-            workspace_paths: Vec::new(),
-            git_branch: None,
-            model: None,
-            updated_at_unix: mtime,
-            message_count_hint: 2,
-            artifact_paths: artifacts,
-            locator: ExternalSessionLocator::Antigravity {
-                brain_dir,
-                conversation_id: conv_id,
-            },
-        });
-    }
+    results.sort_by(|a, b| b.updated_at_unix.cmp(&a.updated_at_unix));
+    results.truncate(limit);
     results
 }
 
@@ -1166,6 +1278,28 @@ pub fn parse_antigravity_transcript_str(raw: &str) -> Vec<PersistedMessage> {
                     .get("content")
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                // Preserve compacted prior session summaries (if present) as a leading System recap
+                // so long Antigravity conversations never lose their earlier context on import.
+                if let Some(ctx_summary) = extract_antigravity_context_summary(raw_content) {
+                    let already_present = messages.iter().any(|m| {
+                        m.role == PersistedMessageRole::System && m.content.contains(&ctx_summary)
+                    });
+                    if !already_present {
+                        seq += 1;
+                        messages.push(PersistedMessage {
+                            id: format!("agy-ctx-{seq}"),
+                            role: PersistedMessageRole::System,
+                            content: format!(
+                                "Prior compacted Antigravity session summary:\n{}",
+                                truncate_chars(&ctx_summary, 4_500)
+                            ),
+                            thinking: None,
+                            tool_calls: Vec::new(),
+                            attachments: Vec::new(),
+                            timestamp_unix: ts,
+                        });
+                    }
+                }
                 let clean = extract_antigravity_user_request(raw_content);
                 if clean.is_empty() {
                     continue;
@@ -1271,6 +1405,18 @@ pub fn parse_antigravity_transcript_str(raw: &str) -> Vec<PersistedMessage> {
     // or keep compact tool-only summary if needed.
     messages.retain(|m| !m.content.trim().is_empty() || !m.tool_calls.is_empty());
     messages
+}
+
+fn extract_antigravity_context_summary(raw: &str) -> Option<String> {
+    let start = raw.find("<CONTEXT_SUMMARY>")?;
+    let rest = &raw[start + "<CONTEXT_SUMMARY>".len()..];
+    let end = rest.find("</CONTEXT_SUMMARY>")?;
+    let inner = rest[..end].trim();
+    // Skip trivial placeholders or tiny stubs (< 32 chars).
+    if inner.chars().count() < 32 {
+        return None;
+    }
+    Some(inner.to_string())
 }
 
 fn extract_antigravity_user_request(raw: &str) -> String {
@@ -1625,12 +1771,174 @@ fn scan_claude_code_sessions(home: &Path, limit: usize) -> Vec<ExternalChatSessi
     files.sort_by(|a, b| b.0.cmp(&a.0));
 
     let mut results = Vec::new();
+    let mut covered_project_dirs: HashSet<PathBuf> = HashSet::new();
     for (mtime, path) in files.into_iter().take(limit) {
         if let Some(summary) = peek_claude_jsonl_summary(&path, mtime) {
+            if let Some(parent) = path.parent() {
+                covered_project_dirs.insert(parent.to_path_buf());
+            }
             results.push(summary);
         }
     }
+
+    // Also discover Claude project `memory/*.md` directories even when older `.jsonl` chat logs were pruned.
+    if let Ok(proj_entries) = fs::read_dir(&projects_dir) {
+        for entry in proj_entries.flatten() {
+            let proj_dir = entry.path();
+            if !proj_dir.is_dir() || covered_project_dirs.contains(&proj_dir) {
+                continue;
+            }
+            let mem_files = collect_claude_memory_files(&proj_dir);
+            if mem_files.is_empty() {
+                continue;
+            }
+            let dir_name = entry.file_name().to_string_lossy().into_owned();
+            let decoded_ws = decode_claude_project_dir_name(&dir_name);
+            let label = decoded_ws
+                .as_ref()
+                .and_then(|p| p.file_name().and_then(|n| n.to_str()))
+                .unwrap_or(&dir_name)
+                .to_string();
+            let latest_mtime = mem_files
+                .iter()
+                .map(|p| file_mtime_unix(p))
+                .max()
+                .unwrap_or_else(|| file_mtime_unix(&proj_dir));
+            let preview = mem_files
+                .first()
+                .and_then(|p| fs::read_to_string(p).ok())
+                .map(|s| truncate_chars(s.trim(), 160))
+                .unwrap_or_default();
+            let native_id = format!("mem-{}", fnv1a_hex(&dir_name));
+            results.push(ExternalChatSessionSummary {
+                id: format!("{}:{native_id}", ExternalHistorySource::ClaudeCode.id()),
+                native_session_id: native_id,
+                source: ExternalHistorySource::ClaudeCode,
+                title: format!("Claude Memory: {label}"),
+                preview,
+                workspace_paths: decoded_ws.into_iter().collect(),
+                git_branch: None,
+                model: None,
+                updated_at_unix: latest_mtime,
+                message_count_hint: mem_files.len(),
+                artifact_paths: mem_files.clone(),
+                locator: ExternalSessionLocator::ClaudeProjectMemory { files: mem_files },
+            });
+        }
+    }
+
+    results.sort_by(|a, b| b.updated_at_unix.cmp(&a.updated_at_unix));
+    results.truncate(limit);
     results
+}
+
+fn collect_claude_memory_files(project_dir: &Path) -> Vec<PathBuf> {
+    let mem_dir = project_dir.join("memory");
+    let Ok(entries) = fs::read_dir(&mem_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+        {
+            out.push(p);
+        }
+    }
+    out.sort_by(|a, b| {
+        let a_is_mem = a
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("MEMORY.md"));
+        let b_is_mem = b
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("MEMORY.md"));
+        b_is_mem.cmp(&a_is_mem).then_with(|| a.cmp(b))
+    });
+    out
+}
+
+fn decode_claude_project_dir_name(encoded: &str) -> Option<PathBuf> {
+    // Claude encodes `D:\VAA\Source\vaa-portal-be` as `d--VAA-Source-vaa-portal-be` on Windows
+    // or `/Users/foo/bar` as `-Users-foo-bar` on Unix. Walk real directory entries greedily to
+    // recover exact folder names containing hyphens.
+    let (mut cur, rest) = if encoded.len() >= 3
+        && encoded.as_bytes()[0].is_ascii_alphabetic()
+        && encoded[1..].starts_with("--")
+    {
+        let drive = (encoded.as_bytes()[0] as char).to_ascii_uppercase();
+        (PathBuf::from(format!("{drive}:\\")), &encoded[3..])
+    } else if let Some(after) = encoded.strip_prefix('-') {
+        (PathBuf::from("/"), after)
+    } else {
+        return None;
+    };
+
+    let mut remaining = rest;
+    while !remaining.is_empty() {
+        let Ok(entries) = fs::read_dir(&cur) else {
+            return None;
+        };
+        let mut best_match: Option<(PathBuf, usize)> = None;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let enc_name: String = name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect();
+            if remaining.len() >= enc_name.len()
+                && remaining[..enc_name.len()].eq_ignore_ascii_case(&enc_name)
+                && (remaining.len() == enc_name.len()
+                    || remaining.as_bytes()[enc_name.len()] == b'-')
+                && best_match
+                    .as_ref()
+                    .is_none_or(|(_, len)| enc_name.len() > *len)
+            {
+                best_match = Some((path, enc_name.len()));
+            }
+        }
+        let Some((next_dir, matched_len)) = best_match else {
+            return None;
+        };
+        cur = next_dir;
+        remaining = remaining[matched_len..].strip_prefix('-').unwrap_or("");
+    }
+    if cur.is_dir() { Some(cur) } else { None }
+}
+
+fn load_claude_memory_files_messages(files: &[PathBuf]) -> Result<Vec<PersistedMessage>> {
+    let mut messages = Vec::new();
+    for (i, path) in files.iter().enumerate() {
+        let Ok(raw) = fs::read_to_string(path) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("MEMORY.md");
+        messages.push(PersistedMessage {
+            id: format!("cld-mem-{i}"),
+            role: PersistedMessageRole::System,
+            content: format!("### Claude Code Memory: {name}\n{}", truncate_chars(trimmed, 8_000)),
+            thinking: None,
+            tool_calls: Vec::new(),
+            attachments: Vec::new(),
+            timestamp_unix: file_mtime_unix(path),
+        });
+    }
+    Ok(messages)
 }
 
 fn peek_claude_jsonl_summary(path: &Path, mtime: u64) -> Option<ExternalChatSessionSummary> {
@@ -1642,7 +1950,7 @@ fn peek_claude_jsonl_summary(path: &Path, mtime: u64) -> Option<ExternalChatSess
     let mut first_user = String::new();
     let mut msg_count = 0usize;
 
-    for line in reader.lines().take(60).flatten() {
+    for line in reader.lines().take(150).flatten() {
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -1690,13 +1998,18 @@ fn peek_claude_jsonl_summary(path: &Path, mtime: u64) -> Option<ExternalChatSess
             .to_string();
     }
 
-    // Discover sibling `memory/MEMORY.md` artifact if present.
-    let mut artifacts = Vec::new();
-    if let Some(parent) = path.parent() {
-        let mem_file = parent.join("memory").join("MEMORY.md");
-        if mem_file.is_file() {
-            artifacts.push(mem_file);
-        }
+    // Discover all sibling `memory/*.md` artifacts if present.
+    let artifacts = path
+        .parent()
+        .map(collect_claude_memory_files)
+        .unwrap_or_default();
+    if cwd.is_none()
+        && let Some(dir_name) = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+    {
+        cwd = decode_claude_project_dir_name(dir_name);
     }
 
     let title = if first_user.is_empty() {
@@ -1804,6 +2117,9 @@ fn scan_cursor_sessions(config_dir: &Path, limit: usize) -> Vec<ExternalChatSess
         return Vec::new();
     };
 
+    // Build authoritative `composerId -> workspace folder(s)` index from Cursor `workspaceStorage`.
+    let ws_index = build_cursor_composer_workspace_index(config_dir);
+
     // Fast B-tree primary-key range scan on `cursorDiskKV` (`composerData:*`) skipping empty stubs.
     let sql = "SELECT key, value FROM cursorDiskKV \
                WHERE key >= 'composerData:' AND key < 'composerData;' AND length(value) > 450";
@@ -1854,7 +2170,16 @@ fn scan_cursor_sessions(config_dir: &Path, limit: usize) -> Vec<ExternalChatSess
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            let ws_paths = extract_cursor_workspace_hints(&v);
+            let mut ws_paths = ws_index.get(&cid).cloned().unwrap_or_default();
+            if ws_paths.is_empty() {
+                ws_paths = extract_cursor_workspace_hints(&v);
+            } else {
+                for hint in extract_cursor_workspace_hints(&v) {
+                    if !ws_paths.contains(&hint) {
+                        ws_paths.push(hint);
+                    }
+                }
+            }
             results.push(ExternalChatSessionSummary {
                 id: format!("{}:{cid}", ExternalHistorySource::Cursor.id()),
                 native_session_id: cid.clone(),
@@ -1881,6 +2206,82 @@ fn scan_cursor_sessions(config_dir: &Path, limit: usize) -> Vec<ExternalChatSess
     results.sort_by(|a, b| b.updated_at_unix.cmp(&a.updated_at_unix));
     results.truncate(limit);
     results
+}
+
+fn build_cursor_composer_workspace_index(config_dir: &Path) -> HashMap<String, Vec<PathBuf>> {
+    let mut index: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let ws_storage = config_dir.join("Cursor").join("User").join("workspaceStorage");
+    let Ok(entries) = fs::read_dir(&ws_storage) else {
+        return index;
+    };
+
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let ws_json_path = dir.join("workspace.json");
+        let state_db_path = dir.join("state.vscdb");
+        if !ws_json_path.is_file() || !state_db_path.is_file() {
+            continue;
+        }
+        let Ok(ws_raw) = fs::read_to_string(&ws_json_path) else {
+            continue;
+        };
+        let Ok(ws_val) = serde_json::from_str::<Value>(&ws_raw) else {
+            continue;
+        };
+        let mut roots = Vec::new();
+        if let Some(folder_uri) = ws_val.get("folder").and_then(Value::as_str) {
+            let p = decode_file_uri_or_path(folder_uri);
+            if !p.as_os_str().is_empty() {
+                roots.push(p);
+            }
+        }
+        if let Some(ws_uri) = ws_val.get("workspace").and_then(Value::as_str) {
+            let p = decode_file_uri_or_path(ws_uri);
+            if !p.as_os_str().is_empty() {
+                roots.push(p);
+            }
+        }
+        let expanded = expand_workspace_paths(roots);
+        if expanded.is_empty() {
+            continue;
+        }
+
+        let Ok(conn) = open_sqlite_readonly(&state_db_path) else {
+            continue;
+        };
+        let raw_comp: Option<String> = conn
+            .query_row(
+                "SELECT value FROM ItemTable WHERE key = 'composer.composerData'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        let Some(raw_comp) = raw_comp else {
+            continue;
+        };
+        let Ok(comp_val) = serde_json::from_str::<Value>(&raw_comp) else {
+            continue;
+        };
+        let Some(composers) = comp_val.get("allComposers").and_then(Value::as_array) else {
+            continue;
+        };
+        for item in composers {
+            if let Some(cid) = item.get("composerId").and_then(Value::as_str)
+                && !cid.is_empty()
+            {
+                let target = index.entry(cid.to_string()).or_default();
+                for root in &expanded {
+                    if !target.contains(root) {
+                        target.push(root.clone());
+                    }
+                }
+            }
+        }
+    }
+    index
 }
 
 fn extract_cursor_workspace_hints(v: &Value) -> Vec<PathBuf> {
@@ -2396,6 +2797,60 @@ fn parse_uri_json_array(raw: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Expands `.code-workspace` / `.tylos-workspace` manifest paths into their constituent folder
+/// roots so sessions opened via a multi-root workspace match both the workspace and its folders.
+fn expand_workspace_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_unique = |p: PathBuf| {
+        let key = normalize_path_key(&p);
+        if !key.is_empty() && seen.insert(key) {
+            out.push(p);
+        }
+    };
+
+    for path in paths {
+        let is_ws_file = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| {
+                e.eq_ignore_ascii_case("code-workspace")
+                    || e.eq_ignore_ascii_case("tylos-workspace")
+            });
+        if is_ws_file && path.is_file() {
+            let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+            let mut expanded_any = false;
+            if let Ok(raw) = fs::read_to_string(&path) {
+                let clean = strip_jsonc_comments_and_trailing_commas(&raw);
+                if let Ok(val) = serde_json::from_str::<Value>(&clean)
+                    && let Some(folders) = val.get("folders").and_then(Value::as_array)
+                {
+                    for f in folders {
+                        if let Some(rel) = f.get("path").and_then(Value::as_str) {
+                            let resolved = {
+                                let candidate = PathBuf::from(rel);
+                                if candidate.is_absolute() {
+                                    candidate
+                                } else {
+                                    base_dir.join(candidate)
+                                }
+                            };
+                            push_unique(resolved);
+                            expanded_any = true;
+                        }
+                    }
+                }
+            }
+            if !expanded_any {
+                push_unique(base_dir.to_path_buf());
+            }
+        } else {
+            push_unique(path);
+        }
+    }
+    out
+}
+
 fn decode_file_uri_or_path(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix("file:///") {
@@ -2444,24 +2899,56 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+/// Pure in-memory lexical path normalization (ZERO filesystem syscalls).
+/// Strips Windows verbatim prefixes (`\\?\`, `\\?\UNC\`), normalizes slashes,
+/// resolves `.` / `..` segments, trims trailing `/`, and lowercases on Windows.
 fn normalize_path_key(path: &Path) -> String {
-    let resolved = if path.exists() {
-        dunce_canonicalize(path)
+    let raw_cow = path.to_string_lossy();
+    let mut raw = raw_cow.as_ref().trim();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        let normalized = format!("//{}", unc.replace('\\', "/"));
+        let trimmed = normalized.trim_end_matches('/');
+        #[cfg(windows)]
+        return trimmed.to_ascii_lowercase();
+        #[cfg(not(windows))]
+        return trimmed.to_string();
+    }
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        raw = stripped;
+    }
+    let replaced = raw.replace('\\', "/");
+    let has_leading_slash = replaced.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if let Some(last) = parts.last()
+                && !last.ends_with(':')
+                && *last != ".."
+            {
+                parts.pop();
+                continue;
+            }
+        }
+        parts.push(seg);
+    }
+    let mut joined = if has_leading_slash {
+        format!("/{}", parts.join("/"))
     } else {
-        path.to_path_buf()
+        parts.join("/")
     };
-    let s = resolved
-        .to_string_lossy()
-        .replace('\\', "/")
-        .trim_end_matches('/')
-        .to_string();
+    while joined.len() > 1 && joined.ends_with('/') {
+        joined.pop();
+    }
     #[cfg(windows)]
     {
-        s.to_ascii_lowercase()
+        joined.to_ascii_lowercase()
     }
     #[cfg(not(windows))]
     {
-        s
+        joined
     }
 }
 
@@ -2585,19 +3072,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_antigravity_transcript_and_strips_user_wrapper() {
-        let sample = r#"{"type":"USER_INPUT","created_at":"2026-12-13T10:00:00Z","content":"<CONTEXT_SUMMARY>old</CONTEXT_SUMMARY>\n<USER_REQUEST>\nFix login timeout bug\n</USER_REQUEST>\n<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>"}
+    fn parses_antigravity_transcript_and_preserves_compacted_context_summary() {
+        let sample = r#"{"type":"USER_INPUT","created_at":"2026-12-13T10:00:00Z","content":"<CONTEXT_SUMMARY>\nPrevious session designed the OAuth2 refresh middleware and added unit tests for token rotation.\n</CONTEXT_SUMMARY>\n<USER_REQUEST>\nFix login timeout bug\n</USER_REQUEST>\n<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>"}
 {"type":"PLANNER_RESPONSE","created_at":"2026-12-13T10:00:05Z","thinking":"Check auth middleware","tool_calls":[{"id":"t1","name":"read_file","arguments":{"Path":"src/auth.rs"}}]}
 {"type":"PLANNER_RESPONSE","created_at":"2026-12-13T10:00:10Z","content":"Fixed the timeout by raising token refresh leeway to 60s."}"#;
         let msgs = parse_antigravity_transcript_str(sample);
-        assert_eq!(msgs.len(), 2);
-        assert_eq!(msgs[0].role, PersistedMessageRole::User);
-        assert_eq!(msgs[0].content, "Fix login timeout bug");
-        assert_eq!(msgs[1].role, PersistedMessageRole::Assistant);
-        assert!(msgs[1].content.contains("Fixed the timeout"));
-        assert_eq!(msgs[1].thinking.as_deref(), Some("Check auth middleware"));
-        assert_eq!(msgs[1].tool_calls.len(), 1);
-        assert_eq!(msgs[1].tool_calls[0].name, "read_file");
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0].role, PersistedMessageRole::System);
+        assert!(msgs[0].content.contains("OAuth2 refresh middleware"));
+        assert_eq!(msgs[1].role, PersistedMessageRole::User);
+        assert_eq!(msgs[1].content, "Fix login timeout bug");
+        assert_eq!(msgs[2].role, PersistedMessageRole::Assistant);
+        assert!(msgs[2].content.contains("Fixed the timeout"));
+        assert_eq!(msgs[2].thinking.as_deref(), Some("Check auth middleware"));
+        assert_eq!(msgs[2].tool_calls.len(), 1);
+        assert_eq!(msgs[2].tool_calls[0].name, "read_file");
+    }
+
+    #[test]
+    fn groups_external_sessions_by_project_and_prioritizes_active_workspace() {
+        let make = |id: &str, src: ExternalHistorySource, ws: &str, ts: u64| ExternalChatSessionSummary {
+            id: id.into(),
+            native_session_id: id.into(),
+            source: src,
+            title: id.into(),
+            preview: String::new(),
+            workspace_paths: vec![PathBuf::from(ws)],
+            git_branch: None,
+            model: None,
+            updated_at_unix: ts,
+            message_count_hint: 2,
+            artifact_paths: Vec::new(),
+            locator: ExternalSessionLocator::MarkdownFile {
+                path: PathBuf::from("x.md"),
+            },
+        };
+        let sessions = vec![
+            make("a1", ExternalHistorySource::Antigravity, "/repo/alpha", 100),
+            make("c1", ExternalHistorySource::Cursor, "/repo/alpha", 200),
+            make("b1", ExternalHistorySource::Codex, "/repo/beta", 500),
+        ];
+        let groups = group_sessions_by_project(&sessions, &[PathBuf::from("/repo/alpha")]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].label, "alpha");
+        assert!(groups[0].matches_active_workspace);
+        assert_eq!(groups[0].session_count, 2);
+        assert_eq!(groups[0].sources.len(), 2);
+        assert_eq!(groups[1].label, "beta");
+        assert!(!groups[1].matches_active_workspace);
+        assert!(sessions[0].matches_project_key(&groups[0].key));
+        assert!(!sessions[2].matches_project_key(&groups[0].key));
     }
 
     #[test]

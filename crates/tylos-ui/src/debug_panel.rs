@@ -61,7 +61,7 @@ impl TylosAppView {
                                             .justify_between()
                                             .child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_size(text_meta())
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(text_muted())
                                                     .child("DEBUGGER (DAP)"),
@@ -69,7 +69,7 @@ impl TylosAppView {
                                             .child(
                                                 Button::new("dbg-cycle-adapter")
                                                     .secondary()
-                                                    .xsmall()
+                                                    .small()
                                                     .label(SharedString::from(
                                                         active_adapter
                                                             .as_ref()
@@ -85,8 +85,8 @@ impl TylosAppView {
                                                     })),
                                             ),
                                     )
-                                    .child(Input::new(&self.debug_program_input).small())
-                                    .child(Input::new(&self.debug_args_input).small())
+                                    .child(Input::new(&self.debug_program_input))
+                                    .child(Input::new(&self.debug_args_input))
                                     .child(
                                         h_flex()
                                             .gap_1()
@@ -94,7 +94,7 @@ impl TylosAppView {
                                             .child(
                                                 Button::new("dbg-start-cont")
                                                     .primary()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(LucideIcon::Play)
                                                     .label(if !dap_running {
                                                         "Start (F5)"
@@ -112,7 +112,7 @@ impl TylosAppView {
                                                 el.child(
                                                     Button::new("dbg-pause")
                                                         .secondary()
-                                                        .xsmall()
+                                                        .small()
                                                         .label("Pause")
                                                         .on_click(cx.listener(|this, _, window, cx| {
                                                             this.debug_pause(window, cx);
@@ -123,7 +123,7 @@ impl TylosAppView {
                                                 el.child(
                                                     Button::new("dbg-step-over")
                                                         .secondary()
-                                                        .xsmall()
+                                                        .small()
                                                         .label("Over (F10)")
                                                         .on_click(cx.listener(|this, _, window, cx| {
                                                             this.debug_step("next", window, cx);
@@ -132,7 +132,7 @@ impl TylosAppView {
                                                 .child(
                                                     Button::new("dbg-step-in")
                                                         .secondary()
-                                                        .xsmall()
+                                                        .small()
                                                         .label("In (F11)")
                                                         .on_click(cx.listener(|this, _, window, cx| {
                                                             this.debug_step("in", window, cx);
@@ -141,7 +141,7 @@ impl TylosAppView {
                                                 .child(
                                                     Button::new("dbg-step-out")
                                                         .secondary()
-                                                        .xsmall()
+                                                        .small()
                                                         .label("Out")
                                                         .on_click(cx.listener(|this, _, window, cx| {
                                                             this.debug_step("out", window, cx);
@@ -152,7 +152,7 @@ impl TylosAppView {
                                                 el.child(
                                                     Button::new("dbg-stop")
                                                         .danger()
-                                                        .xsmall()
+                                                        .small()
                                                         .label("Stop")
                                                         .on_click(cx.listener(|this, _, window, cx| {
                                                             this.debug_stop(window, cx);
@@ -171,7 +171,7 @@ impl TylosAppView {
                                         .border_color(border_subtle())
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(text_meta())
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                 .text_color(text_muted())
                                                 .child("CALL STACK"),
@@ -204,14 +204,14 @@ impl TylosAppView {
                                                     ))
                                                     .child(
                                                         div()
-                                                            .text_xs()
+                                                            .text_size(text_body())
                                                             .text_color(text_primary())
                                                             .truncate()
                                                             .child(SharedString::from(name)),
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_xs()
+                                                            .text_size(text_meta())
                                                             .text_color(text_muted())
                                                             .child(format!("L{line}")),
                                                     )
@@ -229,7 +229,7 @@ impl TylosAppView {
                                         .border_color(border_subtle())
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(text_meta())
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                 .text_color(text_muted())
                                                 .child("VARIABLES"),
@@ -239,7 +239,7 @@ impl TylosAppView {
                                                 h_flex()
                                                     .id(("dbg-var", ix))
                                                     .gap_1p5()
-                                                    .text_xs()
+                                                    .text_size(text_body())
                                                     .child(
                                                         div()
                                                             .text_color(accent())
@@ -275,7 +275,7 @@ impl TylosAppView {
                                             .justify_between()
                                             .child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_size(text_meta())
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(text_muted())
                                                     .child(SharedString::from(format!(
@@ -285,7 +285,7 @@ impl TylosAppView {
                                             .child(
                                                 Button::new("dbg-toggle-bp")
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .label("Toggle F9")
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.toggle_breakpoint_at_cursor(window, cx);
@@ -294,7 +294,7 @@ impl TylosAppView {
                                     )
                                     .children(if flat_bps.is_empty() {
                                         vec![div()
-                                            .text_xs()
+                                            .text_size(text_body())
                                             .text_color(text_muted())
                                             .child("Press F9 in an editor to toggle a breakpoint.")
                                             .into_any_element()]
@@ -329,7 +329,7 @@ impl TylosAppView {
                                                         div()
                                                             .flex_1()
                                                             .min_w_0()
-                                                            .text_xs()
+                                                            .text_size(text_body())
                                                             .text_color(text_primary())
                                                             .truncate()
                                                             .child(SharedString::from(format!(
@@ -339,8 +339,8 @@ impl TylosAppView {
                                                     .child(
                                                         Button::new(("bp-rm", ix))
                                                             .ghost()
-                                                            .xsmall()
-                                                            .icon(Icon::new(LucideIcon::X).size(px(11.)))
+                                                            .small()
+                                                            .icon(Icon::new(LucideIcon::X).size(icon_xs()))
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
                                                                     cx.stop_propagation();
@@ -365,7 +365,7 @@ impl TylosAppView {
                                             .justify_between()
                                             .child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_size(text_meta())
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(text_muted())
                                                     .child(SharedString::from(format!(
@@ -376,7 +376,7 @@ impl TylosAppView {
                                             .child(
                                                 Button::new("tasks-refresh")
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(LucideIcon::RefreshCw)
                                                     .tooltip("Rescan Workspace Tasks")
                                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -386,7 +386,7 @@ impl TylosAppView {
                                     )
                                     .children(if self.discovered_tasks.is_empty() {
                                         vec![div()
-                                            .text_xs()
+                                            .text_size(text_body())
                                             .text_color(text_muted())
                                             .child("No Cargo, npm, Go, .NET, Python, or .tylos/tasks.json tasks found.")
                                             .into_any_element()]
@@ -414,7 +414,7 @@ impl TylosAppView {
                                                             .min_w_0()
                                                             .child(
                                                                 div()
-                                                                    .text_xs()
+                                                                    .text_size(text_body())
                                                                     .font_weight(
                                                                         gpui_kit::FontWeight::MEDIUM,
                                                                     )
@@ -426,7 +426,7 @@ impl TylosAppView {
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .text_size(px(11.))
+                                                                    .text_size(text_meta())
                                                                     .text_color(text_muted())
                                                                     .truncate()
                                                                     .child(SharedString::from(
@@ -441,7 +441,7 @@ impl TylosAppView {
                                                             .child(
                                                                 Button::new(("task-run", ix))
                                                                     .primary()
-                                                                    .xsmall()
+                                                                    .small()
                                                                     .icon(LucideIcon::Play)
                                                                     .tooltip("Run in Output Panel")
                                                                     .on_click(cx.listener(
@@ -462,7 +462,7 @@ impl TylosAppView {
                                                             .child(
                                                                 Button::new(("task-term", ix))
                                                                     .secondary()
-                                                                    .xsmall()
+                                                                    .small()
                                                                     .icon(LucideIcon::Terminal)
                                                                     .tooltip("Run in Integrated Terminal")
                                                                     .on_click(cx.listener(

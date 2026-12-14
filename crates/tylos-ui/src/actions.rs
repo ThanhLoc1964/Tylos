@@ -44,6 +44,7 @@ actions!(
         GenerateAiCommit,
         ToggleAgentHub,
         ToggleAiDrawer,
+        OpenExternalHistory,
         InlineEdit,
         AddSelectionToChat,
         ExplainSelection,
@@ -175,6 +176,11 @@ pub fn register_keybindings_with_overrides(
         KeyBinding::new(
             key_for(custom, "toggle_ai_drawer", "ctrl-shift-i"),
             ToggleAiDrawer,
+            None,
+        ),
+        KeyBinding::new(
+            key_for(custom, "open_external_history", "ctrl-alt-h"),
+            OpenExternalHistory,
             None,
         ),
         KeyBinding::new(

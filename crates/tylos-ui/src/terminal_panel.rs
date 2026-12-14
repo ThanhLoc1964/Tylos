@@ -12,7 +12,7 @@ use gpui_kit::{
     ClipboardItem, Context, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, ScrollDelta, ScrollEvent,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, canvas, div, font,
-    prelude::FluentBuilder as _, px, rgb,
+    prelude::FluentBuilder as _, px, rems, rgb,
 };
 use regex::Regex;
 use std::cell::Cell;
@@ -476,16 +476,21 @@ impl TylosAppView {
         }
     }
 
+    fn terminal_font_px(&self) -> f32 {
+        ((self.settings.font_size - 1.0).clamp(13.0, 24.0) * ui_scale()).round()
+    }
+
     fn measure_term_cell_size(&mut self, window: &Window) -> (f32, f32) {
-        let font_spec = font(self.settings.font_family.clone());
+        let term_px = self.terminal_font_px();
+        let font_spec = font(mono_font_family());
         let font_id = window.text_system().resolve_font(&font_spec);
-        let measured_w = f32::from(window.text_system().layout_width(font_id, px(13.0), 'M'));
-        let cell_w = if measured_w > 4.0 && measured_w < 20.0 {
+        let measured_w = f32::from(window.text_system().layout_width(font_id, px(term_px), 'M'));
+        let cell_w = if measured_w > 4.0 && measured_w < 30.0 {
             measured_w
         } else {
-            7.35
+            (term_px * 0.6).max(7.5)
         };
-        let cell_h = 18.0_f32;
+        let cell_h = (term_px * 1.42).round().max(18.0);
         self.term_cell_size = (cell_w, cell_h);
         (cell_w, cell_h)
     }
@@ -496,13 +501,14 @@ impl TylosAppView {
             .map(|ix| ix.min(self.terminals.len().saturating_sub(1)));
         let active_tab = active_ix.and_then(|ix| self.terminals.get(ix)).cloned();
         let focused = self.terminal_focus.is_focused(window);
+        let term_font_px = self.terminal_font_px();
         let (cell_w, cell_h) = self.measure_term_cell_size(window);
-        let font_family = self.settings.font_family.clone();
+        let font_family = mono_font_family();
 
         let header = h_flex()
-            .h(px(30.))
+            .h(rems(2.25))
             .w_full()
-            .px_2()
+            .px_2p5()
             .bg(bg_surface())
             .border_b_1()
             .border_color(border_subtle())
@@ -547,12 +553,12 @@ impl TylosAppView {
                             }))
                             .child(
                                 Icon::new(LucideIcon::Terminal)
-                                    .size(px(12.))
+                                    .size(icon_sm())
                                     .text_color(if is_active { accent() } else { text_muted() }),
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(text_meta())
                                     .text_color(if is_active {
                                         text_primary()
                                     } else {
@@ -564,8 +570,8 @@ impl TylosAppView {
                             .child(
                                 Button::new(("term-tab-close", ix))
                                     .ghost()
-                                    .xsmall()
-                                    .icon(Icon::new(LucideIcon::X).size(px(11.)))
+                                    .small()
+                                    .icon(Icon::new(LucideIcon::X).size(icon_xs()))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
                                         this.close_terminal_tab(ix, window, cx);
@@ -581,8 +587,8 @@ impl TylosAppView {
                     .child(
                         Button::new("term-fix-ai")
                             .secondary()
-                            .xsmall()
-                            .icon(Icon::new(LucideIcon::Sparkles).size(px(11.)))
+                            .small()
+                            .icon(Icon::new(LucideIcon::Sparkles).size(icon_xs()))
                             .label("Fix with AI")
                             .tooltip("Send recent terminal output to Agent Chat for diagnosis")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -592,7 +598,7 @@ impl TylosAppView {
                     .child(
                         Button::new("term-pick-folder")
                             .secondary()
-                            .xsmall()
+                            .small()
                             .icon(LucideIcon::FolderOpen)
                             .label("Folder ▾")
                             .tooltip("Open Terminal in Another Folder / Repo")
@@ -605,7 +611,7 @@ impl TylosAppView {
                     .child(
                         Button::new("term-new")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .icon(LucideIcon::Plus)
                             .tooltip("New Terminal (Ctrl+Shift+`)")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -615,7 +621,7 @@ impl TylosAppView {
                     .child(
                         Button::new("term-copy")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .icon(LucideIcon::Copy)
                             .tooltip("Copy Selection or Visible Output (Ctrl+Shift+C)")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -625,7 +631,7 @@ impl TylosAppView {
                     .child(
                         Button::new("term-external")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .icon(LucideIcon::ExternalLink)
                             .tooltip("Open External Terminal Window")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -675,14 +681,14 @@ impl TylosAppView {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(text_meta())
                                     .text_color(accent())
                                     .child(format!("Scrollback (+{} lines)", snap.scrollback_offset)),
                             )
                             .child(
                                 Button::new("term-jump-bottom")
                                     .secondary()
-                                    .xsmall()
+                                    .small()
                                     .label("Jump to bottom")
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         session_reset.reset_scrollback();
@@ -820,7 +826,7 @@ impl TylosAppView {
                                         .items_center()
                                         .whitespace_nowrap()
                                         .font_family(ff)
-                                        .text_size(px(13.))
+                                        .text_size(px(term_font_px))
                                         .children(row.spans.into_iter().map(|span| {
                                             let span_chars = span.text.chars().count();
                                             let span_start = col_cursor;
@@ -886,7 +892,7 @@ impl TylosAppView {
                 .bg(bg_canvas())
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(text_body())
                         .text_color(text_muted())
                         .child("No active terminal session"),
                 )
@@ -1032,12 +1038,13 @@ impl TylosAppView {
             self.selected_job_id = active_id.clone();
         }
 
+        let term_font_px = self.terminal_font_px();
         let (cell_w, cell_h) = self.measure_term_cell_size(window);
-        let font_family = self.settings.font_family.clone();
+        let font_family = mono_font_family();
         let focused = self.jobs_focus.is_focused(window);
 
         let left_list = v_flex()
-            .w(px(272.))
+            .w(scaled_px(300.))
             .h_full()
             .flex_shrink_0()
             .bg(bg_rail())
@@ -1045,8 +1052,8 @@ impl TylosAppView {
             .border_color(border_subtle())
             .child(
                 h_flex()
-                    .h(px(30.))
-                    .px_2p5()
+                    .h(rems(2.25))
+                    .px_3()
                     .items_center()
                     .justify_between()
                     .bg(bg_surface())
@@ -1058,7 +1065,7 @@ impl TylosAppView {
                             .items_center()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(text_body())
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                     .text_color(text_primary())
                                     .child(SharedString::from(if running_count > 0 {
@@ -1072,7 +1079,7 @@ impl TylosAppView {
                         el.child(
                             Button::new("jobs-clear-finished")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .label("Clear")
                                 .tooltip("Remove finished jobs from list")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1098,7 +1105,7 @@ impl TylosAppView {
                                     div()
                                         .px_2()
                                         .py_4()
-                                        .text_xs()
+                                        .text_size(text_body())
                                         .text_color(text_muted())
                                         .child("No AI agent commands or background dev servers have run yet. Commands started by ACP or Native AI appear here live."),
                                 )
@@ -1173,8 +1180,8 @@ impl TylosAppView {
                                                         div()
                                                             .flex_1()
                                                             .min_w_0()
-                                                            .font_family("Consolas")
-                                                            .text_size(px(11.))
+                                                            .font_family(mono_font_family())
+                                                            .text_size(text_meta())
                                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                             .text_color(text_primary())
                                                             .truncate()
@@ -1191,10 +1198,10 @@ impl TylosAppView {
                                                         el.child(
                                                             Button::new(("job-row-stop", ix))
                                                                 .ghost()
-                                                                .xsmall()
+                                                                .small()
                                                                 .icon(
                                                                     Icon::new(LucideIcon::Square)
-                                                                        .size(px(10.))
+                                                                        .size(icon_xs())
                                                                         .text_color(danger()),
                                                                 )
                                                                 .tooltip("Stop job")
@@ -1212,10 +1219,10 @@ impl TylosAppView {
                                                     .child(
                                                         Button::new(("job-row-restart", ix))
                                                             .ghost()
-                                                            .xsmall()
+                                                            .small()
                                                             .icon(
                                                                 Icon::new(LucideIcon::RefreshCw)
-                                                                    .size(px(10.)),
+                                                                    .size(icon_xs()),
                                                             )
                                                             .tooltip("Restart job")
                                                             .on_click(cx.listener(
@@ -1241,7 +1248,7 @@ impl TylosAppView {
                                             .items_center()
                                             .justify_between()
                                             .gap_1()
-                                            .text_size(px(10.5))
+                                            .text_size(text_badge())
                                             .text_color(text_muted())
                                             .child(
                                                 div()
@@ -1281,7 +1288,7 @@ impl TylosAppView {
                                                         .bg(accent_bg())
                                                         .cursor_pointer()
                                                         .items_center()
-                                                        .text_size(px(10.))
+                                                        .text_size(text_badge())
                                                         .text_color(accent())
                                                         .hover(|s| s.opacity(0.85))
                                                         .on_click(cx.listener(
@@ -1302,7 +1309,7 @@ impl TylosAppView {
                                                         ))
                                                         .child(
                                                             Icon::new(LucideIcon::ExternalLink)
-                                                                .size(px(9.5)),
+                                                                .size(icon_xs()),
                                                         )
                                                         .child(SharedString::from(short))
                                                 })),
@@ -1341,8 +1348,8 @@ impl TylosAppView {
                 .bg(bg_canvas())
                 .child(
                     h_flex()
-                        .h(px(30.))
-                        .px_2p5()
+                        .h(rems(2.25))
+                        .px_3()
                         .gap_2()
                         .items_center()
                         .justify_between()
@@ -1357,24 +1364,24 @@ impl TylosAppView {
                                 .items_center()
                                 .child(
                                     Icon::new(LucideIcon::Terminal)
-                                        .size(px(12.))
+                                        .size(icon_sm())
                                         .text_color(if is_running { success() } else { text_muted() }),
                                 )
                                 .child(
                                     div()
-                                        .font_family("Consolas")
-                                        .text_xs()
+                                        .font_family(mono_font_family())
+                                        .text_size(text_body())
                                         .text_color(text_primary())
                                         .truncate()
                                         .child(SharedString::from(info.command.clone())),
                                 )
                                 .child(
                                     div()
-                                        .px_1p5()
+                                        .px_2()
                                         .py_0p5()
                                         .rounded(px(4.))
                                         .bg(bg_elevated())
-                                        .text_size(px(10.))
+                                        .text_size(text_badge())
                                         .text_color(if is_running { success() } else { text_secondary() })
                                         .flex_shrink_0()
                                         .child(SharedString::from(info.status.label())),
@@ -1394,8 +1401,8 @@ impl TylosAppView {
                                         let url_open = url.clone();
                                         Button::new(("job-hdr-url", u_ix))
                                             .secondary()
-                                            .xsmall()
-                                            .icon(Icon::new(LucideIcon::ExternalLink).size(px(10.5)))
+                                            .small()
+                                            .icon(Icon::new(LucideIcon::ExternalLink).size(icon_xs()))
                                             .label(short)
                                             .tooltip(format!("Open {url} in browser"))
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1415,7 +1422,7 @@ impl TylosAppView {
                                     el.child(
                                         Button::new("job-hdr-ctrlc")
                                             .ghost()
-                                            .xsmall()
+                                            .small()
                                             .label("Ctrl+C")
                                             .tooltip("Send SIGINT (Ctrl+C) to job stdin")
                                             .on_click(cx.listener(move |_, _, _, cx| {
@@ -1427,10 +1434,10 @@ impl TylosAppView {
                                     .child(
                                         Button::new("job-hdr-stop")
                                             .secondary()
-                                            .xsmall()
+                                            .small()
                                             .icon(
                                                 Icon::new(LucideIcon::Square)
-                                                    .size(px(10.5))
+                                                    .size(icon_xs())
                                                     .text_color(danger()),
                                             )
                                             .label("Stop")
@@ -1452,8 +1459,8 @@ impl TylosAppView {
                                 .child(
                                     Button::new("job-hdr-restart")
                                         .ghost()
-                                        .xsmall()
-                                        .icon(Icon::new(LucideIcon::RefreshCw).size(px(11.)))
+                                        .small()
+                                        .icon(Icon::new(LucideIcon::RefreshCw).size(icon_xs()))
                                         .tooltip("Restart job")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             match tylos_terminal::AgentJobRegistry::global()
@@ -1476,8 +1483,8 @@ impl TylosAppView {
                                 .child(
                                     Button::new("job-hdr-fix")
                                         .secondary()
-                                        .xsmall()
-                                        .icon(Icon::new(LucideIcon::Wrench).size(px(11.)))
+                                        .small()
+                                        .icon(Icon::new(LucideIcon::Wrench).size(icon_xs()))
                                         .label("Fix with AI")
                                         .tooltip("Send job output to Agent Chat for diagnosis")
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1487,8 +1494,8 @@ impl TylosAppView {
                                 .child(
                                     Button::new("job-hdr-copy")
                                         .ghost()
-                                        .xsmall()
-                                        .icon(Icon::new(LucideIcon::Copy).size(px(11.)))
+                                        .small()
+                                        .icon(Icon::new(LucideIcon::Copy).size(icon_xs()))
                                         .tooltip("Copy visible output")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let text = session_copy.visible_plain_text();
@@ -1514,14 +1521,14 @@ impl TylosAppView {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(text_meta())
                                     .text_color(accent())
                                     .child(format!("Scrollback (+{} lines)", snap.scrollback_offset)),
                             )
                             .child(
                                 Button::new("job-jump-bottom")
                                     .secondary()
-                                    .xsmall()
+                                    .small()
                                     .label("Jump to bottom")
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         session_reset.reset_scrollback();
@@ -1626,7 +1633,7 @@ impl TylosAppView {
                                         .items_center()
                                         .whitespace_nowrap()
                                         .font_family(ff)
-                                        .text_size(px(13.))
+                                        .text_size(px(term_font_px))
                                         .children(row.spans.into_iter().map(|span| {
                                             let fg = ansi_to_hsla(span.fg, true);
                                             let bg = ansi_to_hsla(span.bg, false);
@@ -1680,7 +1687,7 @@ impl TylosAppView {
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(text_body())
                         .text_color(text_muted())
                         .child("Select an Agent Job to inspect live output or type into its stdin"),
                 )

@@ -621,8 +621,8 @@ impl AcpSessionHandle {
             );
             if !eff_rules.is_empty() {
                 let mut rules_txt = eff_rules.combined_system_prompt;
-                if rules_txt.len() > 10_000 {
-                    let mut cut = 10_000;
+                if rules_txt.len() > 20_000 {
+                    let mut cut = 20_000;
                     while cut > 0 && !rules_txt.is_char_boundary(cut) {
                         cut -= 1;
                     }
@@ -636,7 +636,7 @@ impl AcpSessionHandle {
             if !skills_txt.is_empty() {
                 prefix_parts.push(format!("<workspace_skills>\n{skills_txt}\n</workspace_skills>"));
             }
-            if let Some(recap) = format_conversation_history_recap(&ctx.initial_history, 24_000) {
+            if let Some(recap) = format_conversation_history_recap(&ctx.initial_history, 28_000) {
                 prefix_parts.push(recap);
             }
         }

@@ -83,7 +83,7 @@ impl TylosAppView {
                 .gap_3()
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(text_body())
                         .text_color(text_secondary())
                         .child(SharedString::from(msg)),
                 )
@@ -155,7 +155,7 @@ impl TylosAppView {
                     .id(("git-repo-item", ix))
                     .relative()
                     .px_3()
-                    .py_1()
+                    .py_1p5()
                     .cursor_pointer()
                     .bg(if is_selected {
                         bg_elevated()
@@ -202,7 +202,7 @@ impl TylosAppView {
                             .items_center()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(text_body())
                                     .font_weight(if is_selected {
                                         gpui_kit::FontWeight::SEMIBOLD
                                     } else {
@@ -218,7 +218,7 @@ impl TylosAppView {
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(text_meta())
                                     .text_color(text_muted())
                                     .truncate()
                                     .child(SharedString::from(format!(
@@ -233,7 +233,7 @@ impl TylosAppView {
                                 .px_1p5()
                                 .rounded(px(99.))
                                 .bg(bg_surface())
-                                .text_xs()
+                                .text_size(text_badge())
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(warning())
                                 .child(total_changes.to_string()),
@@ -285,10 +285,10 @@ impl TylosAppView {
                             .child(
                                 div()
                                     .id("git-filter-dirty")
-                                    .px_2()
-                                    .py(px(2.))
+                                    .px_2p5()
+                                    .py_0p5()
                                     .rounded(px(4.))
-                                    .text_xs()
+                                    .text_size(text_meta())
                                     .cursor_pointer()
                                     .when(show_dirty_only, |el| {
                                         el.bg(bg_elevated())
@@ -310,10 +310,10 @@ impl TylosAppView {
                             .child(
                                 div()
                                     .id("git-filter-all")
-                                    .px_2()
-                                    .py(px(2.))
+                                    .px_2p5()
+                                    .py_0p5()
                                     .rounded(px(4.))
-                                    .text_xs()
+                                    .text_size(text_meta())
                                     .cursor_pointer()
                                     .when(!show_dirty_only, |el| {
                                         el.bg(bg_elevated())
@@ -334,7 +334,7 @@ impl TylosAppView {
                     .child(
                         Button::new("git-refresh-all")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .loading(git_busy)
                             .tooltip("Refresh All Repositories")
                             .icon(LucideIcon::RefreshCw)
@@ -367,7 +367,7 @@ impl TylosAppView {
                                             .justify_between()
                                             .child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_size(text_body())
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(text_primary())
                                                     .truncate()
@@ -382,7 +382,7 @@ impl TylosAppView {
                                                     .flex_shrink_0()
                                                     .child(
                                                         Button::new("git-amend-toggle")
-                                                            .xsmall()
+                                                            .small()
                                                             .with_variant(if git_amend {
                                                                 gpui_kit::component::button::ButtonVariant::Primary
                                                             } else {
@@ -398,11 +398,11 @@ impl TylosAppView {
                                                     .child(
                                                         Button::new("git-ai-gen")
                                                             .ghost()
-                                                            .xsmall()
+                                                            .small()
                                                             .loading(ai_generating)
                                                             .icon(
                                                                 Icon::new(LucideIcon::Sparkles)
-                                                                    .size(px(13.))
+                                                                    .size(icon_sm())
                                                                     .text_color(if ai_generating {
                                                                         accent()
                                                                     } else {
@@ -416,11 +416,11 @@ impl TylosAppView {
                                                     ),
                                             ),
                                     )
-                                    .child(Textarea::new(&self.commit_input).small())
+                                    .child(Textarea::new(&self.commit_input))
                                     .when(ai_generating, |el| {
                                         el.child(
                                             div()
-                                                .text_size(px(11.))
+                                                .text_size(text_meta())
                                                 .text_color(text_muted())
                                                 .truncate()
                                                 .child("Generating commit message..."),
@@ -506,12 +506,12 @@ impl TylosAppView {
                                                     }))
                                                     .child(
                                                         Icon::new(LucideIcon::GitBranch)
-                                                            .size(px(13.))
+                                                            .size(icon_sm())
                                                             .text_color(accent()),
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_xs()
+                                                            .text_size(text_body())
                                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                             .text_color(text_primary())
                                                             .truncate()
@@ -525,7 +525,7 @@ impl TylosAppView {
                                                         } else {
                                                             LucideIcon::ChevronRight
                                                         })
-                                                        .size(px(12.))
+                                                        .size(icon_sm())
                                                         .text_color(text_muted()),
                                                     ),
                                             )
@@ -537,7 +537,7 @@ impl TylosAppView {
                                                     .child(if active_repo.summary.behind > 0 {
                                                         Button::new("git-pull")
                                                             .secondary()
-                                                            .xsmall()
+                                                            .small()
                                                             .disabled(git_busy)
                                                             .icon(LucideIcon::ArrowDown)
                                                             .label(SharedString::from(
@@ -564,7 +564,7 @@ impl TylosAppView {
                                                     } else {
                                                         Button::new("git-pull")
                                                             .ghost()
-                                                            .xsmall()
+                                                            .small()
                                                             .disabled(git_busy)
                                                             .icon(LucideIcon::ArrowDown)
                                                             .tooltip("Pull")
@@ -579,7 +579,7 @@ impl TylosAppView {
                                                     .child(if active_repo.summary.ahead > 0 {
                                                         Button::new("git-push")
                                                             .secondary()
-                                                            .xsmall()
+                                                            .small()
                                                             .disabled(git_busy)
                                                             .icon(LucideIcon::ArrowUp)
                                                             .label(SharedString::from(
@@ -606,7 +606,7 @@ impl TylosAppView {
                                                     } else {
                                                         Button::new("git-push")
                                                             .ghost()
-                                                            .xsmall()
+                                                            .small()
                                                             .disabled(git_busy)
                                                             .icon(LucideIcon::ArrowUp)
                                                             .tooltip("Push")
@@ -621,7 +621,7 @@ impl TylosAppView {
                                                     .child(
                                                         Button::new("git-fetch")
                                                             .ghost()
-                                                            .xsmall()
+                                                            .small()
                                                             .disabled(git_busy)
                                                             .icon(LucideIcon::CloudDownload)
                                                             .tooltip("Fetch --all")
@@ -654,7 +654,7 @@ impl TylosAppView {
                                                                     let bname = br.name.clone();
                                                                     let rroot = repo_root.clone();
                                                                     Button::new(("br-chip", ix))
-                                                                        .xsmall()
+                                                                        .small()
                                                                         .with_variant(if br.is_current {
                                                                             gpui_kit::component::button::ButtonVariant::Primary
                                                                         } else {
@@ -686,13 +686,13 @@ impl TylosAppView {
                                                                 .min_w_0()
                                                                 .child(
                                                                     Input::new(&self.branch_input)
-                                                                        .xsmall(),
+                                                                        .small(),
                                                                 ),
                                                         )
                                                         .child(
                                                             Button::new("git-new-branch")
                                                                 .secondary()
-                                                                .xsmall()
+                                                                .small()
                                                                 .icon(LucideIcon::GitBranchPlus)
                                                                 .label("Create")
                                                                 .on_click(cx.listener(
@@ -726,7 +726,7 @@ impl TylosAppView {
                                             }))
                                             .child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_size(text_meta())
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(text_muted())
                                                     .child(format!(
@@ -740,7 +740,7 @@ impl TylosAppView {
                                                 } else {
                                                     LucideIcon::ChevronRight
                                                 })
-                                                .size(px(13.))
+                                                .size(icon_sm())
                                                 .text_color(text_muted()),
                                             ),
                                     )
@@ -797,7 +797,7 @@ impl TylosAppView {
                                                             .gap(px(2.))
                                                             .child(
                                                                 div()
-                                                                    .text_xs()
+                                                                    .text_size(text_body())
                                                                     .font_weight(if is_merge {
                                                                         gpui_kit::FontWeight::NORMAL
                                                                     } else {
@@ -820,7 +820,7 @@ impl TylosAppView {
                                                                     .min_w_0()
                                                                     .child(
                                                                         div()
-                                                                            .text_size(px(11.))
+                                                                            .text_size(text_meta())
                                                                             .text_color(text_muted())
                                                                             .truncate()
                                                                             .child(SharedString::from(
@@ -830,7 +830,7 @@ impl TylosAppView {
                                                                     .when(!rel_time.is_empty(), |el| {
                                                                         el.child(
                                                                             div()
-                                                                                .text_size(px(11.))
+                                                                                .text_size(text_meta())
                                                                                 .text_color(text_muted())
                                                                                 .flex_shrink_0()
                                                                                 .child(SharedString::from(
@@ -840,15 +840,15 @@ impl TylosAppView {
                                                                     })
                                                                     .child(
                                                                         div()
-                                                                            .text_size(px(11.))
+                                                                            .text_size(text_meta())
                                                                             .text_color(text_muted())
                                                                             .flex_shrink_0()
                                                                             .child("·"),
                                                                     )
                                                                     .child(
                                                                         div()
-                                                                            .font_family("Consolas")
-                                                                            .text_size(px(11.))
+                                                                            .font_family(mono_font_family())
+                                                                            .text_size(text_meta())
                                                                             .text_color(text_muted())
                                                                             .flex_shrink_0()
                                                                             .child(SharedString::from(
@@ -860,7 +860,7 @@ impl TylosAppView {
                                                     .child(
                                                         Button::new(("git-copy-sha", c_ix))
                                                             .ghost()
-                                                            .xsmall()
+                                                            .small()
                                                             .icon(LucideIcon::Copy)
                                                             .tooltip("Copy Commit Hash")
                                                             .on_click(cx.listener(
@@ -904,7 +904,7 @@ impl TylosAppView {
                                             }))
                                             .child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_size(text_meta())
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(text_muted())
                                                     .child(format!(
@@ -918,7 +918,7 @@ impl TylosAppView {
                                                 } else {
                                                     LucideIcon::ChevronRight
                                                 })
-                                                .size(px(13.))
+                                                .size(icon_sm())
                                                 .text_color(text_muted()),
                                             ),
                                     )
@@ -939,13 +939,13 @@ impl TylosAppView {
                                                                     Input::new(
                                                                         &self.stash_message_input,
                                                                     )
-                                                                    .xsmall(),
+                                                                    .small(),
                                                                 ),
                                                         )
                                                         .child(
                                                             Button::new("git-stash-push")
                                                                 .secondary()
-                                                                .xsmall()
+                                                                .small()
                                                                 .disabled(git_busy)
                                                                 .label("Stash")
                                                                 .on_click(cx.listener(
@@ -978,7 +978,7 @@ impl TylosAppView {
                                                                 div()
                                                                     .flex_1()
                                                                     .min_w_0()
-                                                                    .text_xs()
+                                                                    .text_size(text_body())
                                                                     .text_color(text_primary())
                                                                     .truncate()
                                                                     .child(SharedString::from(
@@ -999,7 +999,7 @@ impl TylosAppView {
                                                                             six,
                                                                         ))
                                                                         .secondary()
-                                                                        .xsmall()
+                                                                        .small()
                                                                         .label("Pop")
                                                                         .on_click(cx.listener(
                                                                             move |this, _, window, cx| {
@@ -1019,7 +1019,7 @@ impl TylosAppView {
                                                                             six,
                                                                         ))
                                                                         .ghost()
-                                                                        .xsmall()
+                                                                        .small()
                                                                         .label("Apply")
                                                                         .on_click(cx.listener(
                                                                             move |this, _, window, cx| {
@@ -1039,7 +1039,7 @@ impl TylosAppView {
                                                                             six,
                                                                         ))
                                                                         .ghost()
-                                                                        .xsmall()
+                                                                        .small()
                                                                         .icon(
                                                                             Icon::new(
                                                                                 LucideIcon::Trash,
@@ -1088,7 +1088,7 @@ impl TylosAppView {
                     .justify_between()
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(text_meta())
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(text_muted())
                             .child(format!("{title} ({count})")),
@@ -1097,7 +1097,7 @@ impl TylosAppView {
                         el.child(
                             Button::new(if staged { "git-unstage-all" } else { "git-stage-all" })
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .icon(if staged {
                                     LucideIcon::Minus
                                 } else {
@@ -1112,7 +1112,7 @@ impl TylosAppView {
             )
             .children(if files.is_empty() {
                 vec![div()
-                    .text_xs()
+                    .text_size(text_body())
                     .text_color(text_muted())
                     .px_1()
                     .child("Clean")
@@ -1160,10 +1160,10 @@ impl TylosAppView {
 
                         h_flex()
                             .id(row_id)
-                            .px_1p5()
-                            .py_1()
-                            .rounded(px(4.))
-                            .gap_1p5()
+                            .px_2()
+                            .py_1p5()
+                            .rounded(px(5.))
+                            .gap_2()
                             .items_center()
                             .cursor_pointer()
                             .hover(|s| s.bg(bg_elevated()))
@@ -1179,9 +1179,9 @@ impl TylosAppView {
                             }))
                             .child(
                                 div()
-                                    .w(px(13.))
+                                    .w(px(16.))
                                     .flex_shrink_0()
-                                    .text_xs()
+                                    .text_size(text_badge())
                                     .font_weight(gpui_kit::FontWeight::BOLD)
                                     .text_color(badge_color)
                                     .child(badge),
@@ -1195,7 +1195,7 @@ impl TylosAppView {
                                     .child(
                                         div()
                                             .flex_shrink_0()
-                                            .text_xs()
+                                            .text_size(text_body())
                                             .text_color(text_primary())
                                             .child(SharedString::from(file_name_owned)),
                                     )
@@ -1204,7 +1204,7 @@ impl TylosAppView {
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .text_xs()
+                                                .text_size(text_meta())
                                                 .text_color(text_muted())
                                                 .truncate()
                                                 .child(SharedString::from(dir_owned)),
@@ -1214,7 +1214,7 @@ impl TylosAppView {
                             .child(
                                 Button::new(open_id)
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .tooltip("Open File")
                                     .icon(LucideIcon::FileCode)
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1230,7 +1230,7 @@ impl TylosAppView {
                                 el.child(
                                     Button::new(("ours-btn", ix))
                                         .secondary()
-                                        .xsmall()
+                                        .small()
                                         .label("Ours")
                                         .tooltip("Resolve conflict using current branch (--ours)")
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1247,7 +1247,7 @@ impl TylosAppView {
                                 .child(
                                     Button::new(("theirs-btn", ix))
                                         .secondary()
-                                        .xsmall()
+                                        .small()
                                         .label("Theirs")
                                         .tooltip("Resolve conflict using incoming branch (--theirs)")
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -1266,7 +1266,7 @@ impl TylosAppView {
                                 el.child(
                                     Button::new(("discard-btn", ix))
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .tooltip("Discard Changes")
                                         .icon(LucideIcon::RotateCcw)
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1284,7 +1284,7 @@ impl TylosAppView {
                             .child(
                                 Button::new(act_id)
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .tooltip(if staged { "Unstage File" } else { "Stage File" })
                                     .icon(if staged {
                                         LucideIcon::Minus

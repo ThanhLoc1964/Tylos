@@ -24,7 +24,7 @@ pub mod vscode_editing;
 
 pub use actions::{register_keybindings, register_keybindings_with_overrides};
 pub use state::{BottomTab, EditorPane, OpenTab, OverlayMode, PendingConfirm, SidebarPanel, TylosAppView};
-pub use theme::{apply_obsidian_theme, apply_theme};
+pub use theme::{apply_obsidian_theme, apply_theme, apply_theme_and_typography, apply_typography};
 
 use crate::actions::*;
 use crate::agent_hub::{AgentHubView, DualWorkspaceModeState};
@@ -50,6 +50,7 @@ use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
     MouseButton, ParentElement as _, PathPromptOptions, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    rems,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -324,6 +325,7 @@ impl TylosAppView {
             |this, entity, ev: &InputEvent, _, cx| {
                 if let InputEvent::Change = ev {
                     this.ext_history_query = entity.read(cx).value().to_string();
+                    this.ext_history_cache.dirty = true;
                     cx.notify();
                 }
             },
@@ -497,6 +499,13 @@ impl TylosAppView {
             ext_history_query: String::new(),
             ext_history_source_filter: None,
             ext_history_workspace_only: true,
+            ext_history_project_filter: None,
+            ext_history_checked_ids: std::collections::HashSet::new(),
+            ext_history_bulk_importing: false,
+            ext_history_cache: crate::state::ExternalHistoryCache {
+                dirty: true,
+                ..Default::default()
+            },
             ext_history_selected_id: None,
             ext_history_preview: None,
             ext_history_preview_loading: false,
@@ -1755,14 +1764,42 @@ impl TylosAppView {
         cx.notify();
     }
 
+    pub fn set_ui_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
+        let clamped = (scale * 20.0).round() / 20.0;
+        let next = clamped.clamp(
+            tylos_workspace::MIN_UI_SCALE,
+            tylos_workspace::MAX_UI_SCALE,
+        );
+        if (next - self.settings.ui_scale).abs() > 0.001 {
+            self.settings.ui_scale = next;
+            let _ = save_settings(&self.settings);
+            self.sync_shared_settings();
+            apply_typography(&self.settings, cx);
+            self.set_notice(format!("UI Scale: {:.0}%", next * 100.0), false, cx);
+        } else {
+            apply_typography(&self.settings, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn adjust_ui_scale(&mut self, delta: Option<f32>, cx: &mut Context<Self>) {
+        let next = match delta {
+            Some(d) => self.settings.clamped_ui_scale() + d,
+            None => tylos_workspace::DEFAULT_UI_SCALE,
+        };
+        self.set_ui_scale(next, cx);
+    }
+
     pub fn adjust_editor_zoom(&mut self, delta: Option<f32>, cx: &mut Context<Self>) {
         let next = match delta {
             Some(d) => (self.settings.font_size + d).clamp(11.0, 26.0),
-            None => 14.0,
+            None => 15.0,
         };
         if (next - self.settings.font_size).abs() > f32::EPSILON {
             self.settings.font_size = next;
             let _ = save_settings(&self.settings);
+            self.sync_shared_settings();
+            apply_typography(&self.settings, cx);
             self.set_notice(format!("Editor font size: {next:.0} px"), false, cx);
         }
         cx.notify();
@@ -3216,9 +3253,12 @@ impl TylosAppView {
             "toggle_debug_console" => {
                 self.toggle_bottom_tab_panel(BottomTab::DebugConsole, window, cx);
             }
-            "zoom_in" => self.adjust_editor_zoom(Some(1.0), cx),
-            "zoom_out" => self.adjust_editor_zoom(Some(-1.0), cx),
-            "zoom_reset" => self.adjust_editor_zoom(None, cx),
+            "zoom_in" => self.adjust_ui_scale(Some(0.10), cx),
+            "zoom_out" => self.adjust_ui_scale(Some(-0.10), cx),
+            "zoom_reset" => self.adjust_ui_scale(None, cx),
+            "editor_font_in" => self.adjust_editor_zoom(Some(1.0), cx),
+            "editor_font_out" => self.adjust_editor_zoom(Some(-1.0), cx),
+            "editor_font_reset" => self.adjust_editor_zoom(None, cx),
             "toggle_comment" => self.editor_toggle_line_comment(window, cx),
             "delete_line" => self.editor_delete_line(window, cx),
             "duplicate_line_down" => self.editor_duplicate_line(true, window, cx),
@@ -3342,20 +3382,19 @@ impl TylosAppView {
         div()
             .relative()
             .w_full()
-            .h(px(38.))
+            .h(rems(2.75))
             .flex()
             .items_center()
             .justify_center()
             .child(
                 div()
-                    .rounded(px(6.))
+                    .rounded(px(7.))
                     .bg(if is_active { bg_elevated() } else { bg_rail() })
                     .child(
                         Button::new(id)
                             .ghost()
-                            .small()
                             .tooltip(tooltip)
-                            .icon(Icon::new(icon).text_color(icon_color))
+                            .icon(Icon::new(icon).size(icon_md()).text_color(icon_color))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if this.sidebar_visible && this.active_panel == panel {
                                     this.sidebar_visible = false;
@@ -3371,15 +3410,15 @@ impl TylosAppView {
                 el.child(
                     div()
                         .absolute()
-                        .right(px(4.))
-                        .bottom(px(4.))
-                        .px_1()
+                        .right(px(3.))
+                        .bottom(px(3.))
+                        .px_1p5()
                         .rounded(px(99.))
                         .bg(bg_elevated())
                         .border_1()
                         .border_color(border_strong())
-                        .text_size(px(9.5))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_size(text_badge())
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(text_primary())
                         .child(badge_count.to_string()),
                 )
@@ -3398,6 +3437,7 @@ impl TylosAppView {
         let ai_on = !hub_active && self.dual_mode.ai_drawer_visible;
 
         TitleBar::new()
+            .h(rems(2.5))
             .bg(bg_rail())
             .border_b_1()
             .border_color(border_subtle())
@@ -3417,13 +3457,13 @@ impl TylosAppView {
                             .min_w_0()
                             .child(
                                 gpui_kit::img(tylos_logo_image())
-                                    .w(px(16.))
-                                    .h(px(16.))
-                                    .rounded(px(3.)),
+                                    .w(rems(1.25))
+                                    .h(rems(1.25))
+                                    .rounded(px(4.)),
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(text_body())
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(text_primary())
                                     .child("Tylos"),
@@ -3431,16 +3471,16 @@ impl TylosAppView {
                             .when_some(ws_name, |el, name| {
                                 el.child(
                                     div()
-                                        .text_xs()
+                                        .text_size(text_meta())
                                         .text_color(text_muted())
                                         .child("/"),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(text_body())
                                         .text_color(text_secondary())
                                         .truncate()
-                                        .max_w(px(200.))
+                                        .max_w(rems(15.))
                                         .child(SharedString::from(name)),
                                 )
                             })
@@ -3449,9 +3489,9 @@ impl TylosAppView {
                                     h_flex()
                                         .id("titlebar-branch-pill")
                                         .occlude()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .gap_1()
+                                        .px_2()
+                                        .py_1()
+                                        .gap_1p5()
                                         .rounded(px(5.))
                                         .hover(|s| s.bg(bg_surface()))
                                         .items_center()
@@ -3468,15 +3508,15 @@ impl TylosAppView {
                                         }))
                                         .child(
                                             Icon::new(LucideIcon::GitBranch)
-                                                .size(px(11.))
+                                                .size(icon_sm())
                                                 .text_color(text_muted()),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(11.))
+                                                .text_size(text_meta())
                                                 .text_color(text_secondary())
                                                 .truncate()
-                                                .max_w(px(160.))
+                                                .max_w(rems(12.))
                                                 .child(SharedString::from(branch)),
                                         ),
                                 )
@@ -3487,11 +3527,11 @@ impl TylosAppView {
                         h_flex()
                             .id("titlebar-cmd-center")
                             .occlude()
-                            .w(px(320.))
-                            .max_w(px(420.))
-                            .h(px(24.))
-                            .px_2p5()
-                            .rounded(px(6.))
+                            .w(rems(24.))
+                            .max_w(rems(30.))
+                            .h(rems(1.875))
+                            .px_3()
+                            .rounded(px(7.))
                             .bg(bg_canvas())
                             .border_1()
                             .border_color(border_subtle())
@@ -3509,25 +3549,25 @@ impl TylosAppView {
                             }))
                             .child(
                                 h_flex()
-                                    .gap_1p5()
+                                    .gap_2()
                                     .items_center()
                                     .min_w_0()
                                     .child(
                                         Icon::new(LucideIcon::Search)
-                                            .size(px(12.))
+                                            .size(icon_sm())
                                             .text_color(text_muted()),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.))
-                                            .text_color(text_muted())
+                                            .text_size(text_meta())
+                                            .text_color(text_secondary())
                                             .truncate()
                                             .child("Search files or commands..."),
                                     ),
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(text_badge())
                                     .text_color(text_muted())
                                     .flex_shrink_0()
                                     .child("Ctrl+P"),
@@ -3537,19 +3577,19 @@ impl TylosAppView {
                     .child(
                         h_flex()
                             .items_center()
-                            .gap_1p5()
+                            .gap_2()
                             .flex_shrink_0()
                             .child(
                                 h_flex()
                                     .items_center()
-                                    .gap_0p5()
+                                    .gap_1()
                                     .child(
                                         div()
                                             .id("titlebar-toggle-sidebar")
                                             .occlude()
-                                            .w(px(26.))
-                                            .h(px(24.))
-                                            .rounded(px(5.))
+                                            .w(rems(2.))
+                                            .h(rems(1.75))
+                                            .rounded(px(6.))
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -3575,7 +3615,7 @@ impl TylosAppView {
                                             }))
                                             .child(
                                                 Icon::new(LucideIcon::PanelLeft)
-                                                    .size(px(14.))
+                                                    .size(icon_md())
                                                     .text_color(if sidebar_on {
                                                         text_primary()
                                                     } else {
@@ -3587,9 +3627,9 @@ impl TylosAppView {
                                         div()
                                             .id("titlebar-toggle-bottom")
                                             .occlude()
-                                            .w(px(26.))
-                                            .h(px(24.))
-                                            .rounded(px(5.))
+                                            .w(rems(2.))
+                                            .h(rems(1.75))
+                                            .rounded(px(6.))
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -3614,7 +3654,7 @@ impl TylosAppView {
                                             }))
                                             .child(
                                                 Icon::new(LucideIcon::PanelBottom)
-                                                    .size(px(14.))
+                                                    .size(icon_md())
                                                     .text_color(if bottom_on {
                                                         text_primary()
                                                     } else {
@@ -3626,9 +3666,9 @@ impl TylosAppView {
                                         div()
                                             .id("titlebar-toggle-ai")
                                             .occlude()
-                                            .w(px(26.))
-                                            .h(px(24.))
-                                            .rounded(px(5.))
+                                            .w(rems(2.))
+                                            .h(rems(1.75))
+                                            .rounded(px(6.))
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -3653,7 +3693,7 @@ impl TylosAppView {
                                             }))
                                             .child(
                                                 Icon::new(LucideIcon::PanelRight)
-                                                    .size(px(14.))
+                                                    .size(icon_md())
                                                     .text_color(if ai_on {
                                                         text_primary()
                                                     } else {
@@ -3662,15 +3702,15 @@ impl TylosAppView {
                                             ),
                                     ),
                             )
-                            .child(div().w(px(1.)).h(px(14.)).bg(border_subtle()))
+                            .child(div().w(px(1.)).h(rems(1.)).bg(border_subtle()))
                             .child(
                                 h_flex()
                                     .id("titlebar-mission-control")
                                     .occlude()
-                                    .h(px(24.))
-                                    .px_2()
+                                    .h(rems(1.75))
+                                    .px_2p5()
                                     .gap_1p5()
-                                    .rounded(px(5.))
+                                    .rounded(px(6.))
                                     .bg(if hub_active {
                                         bg_elevated()
                                     } else {
@@ -3688,7 +3728,7 @@ impl TylosAppView {
                                     }))
                                     .child(
                                         Icon::new(LucideIcon::Bot)
-                                            .size(px(13.))
+                                            .size(icon_sm())
                                             .text_color(if hub_active {
                                                 text_primary()
                                             } else if self.agent_attention_count > 0 {
@@ -3701,7 +3741,7 @@ impl TylosAppView {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(text_meta())
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(if hub_active {
                                                 text_primary()
@@ -3717,8 +3757,8 @@ impl TylosAppView {
                                     .when(self.agent_attention_count > 0 || self.agent_running_count > 0, |el| {
                                         el.child(
                                             div()
-                                                .w(px(6.))
-                                                .h(px(6.))
+                                                .w(px(7.))
+                                                .h(px(7.))
                                                 .rounded(px(99.))
                                                 .bg(if self.agent_attention_count > 0 {
                                                     warning()
@@ -3737,7 +3777,7 @@ impl TylosAppView {
         let is_split = self.split_tab.is_some();
 
         h_flex()
-            .h(px(36.))
+            .h(rems(2.5))
             .w_full()
             .bg(bg_rail())
             .border_b_1()
@@ -3804,12 +3844,12 @@ impl TylosAppView {
                                     }))
                                     .child(
                                         Icon::new(tab_icon)
-                                            .size(px(13.))
+                                            .size(icon_sm())
                                             .text_color(tab_icon_color),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(text_body())
                                             .whitespace_nowrap()
                                             .text_color(if is_active {
                                                 text_primary()
@@ -3830,8 +3870,8 @@ impl TylosAppView {
                                     .child(
                                         Button::new(("tab-close", ix))
                                             .ghost()
-                                            .xsmall()
-                                            .icon(Icon::new(LucideIcon::X).size(px(11.)))
+                                            .small()
+                                            .icon(Icon::new(LucideIcon::X).size(icon_xs()))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 this.request_close_tab(ix, EditorPane::Primary, cx);
@@ -3850,7 +3890,7 @@ impl TylosAppView {
                         el.child(
                             Button::new("tabs-save-all")
                                 .secondary()
-                                .xsmall()
+                                .small()
                                 .label(SharedString::from(format!("Save All ({dirty_count})")))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.save_all_tabs(window, cx);
@@ -3860,7 +3900,7 @@ impl TylosAppView {
                     .child(
                         Button::new("tabs-new-file")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .icon(LucideIcon::FilePlus)
                             .tooltip("New File (Ctrl+N)")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -3869,7 +3909,7 @@ impl TylosAppView {
                     )
                     .child(
                         Button::new("tabs-split")
-                            .xsmall()
+                            .small()
                             .with_variant(if is_split {
                                 gpui_kit::component::button::ButtonVariant::Secondary
                             } else {
@@ -3942,7 +3982,7 @@ impl TylosAppView {
                     // Breadcrumbs + Git Blame strip
                     .child(
                         h_flex()
-                            .h(px(24.))
+                            .h(rems(1.875))
                             .px_3()
                             .bg(bg_canvas())
                             .border_b_1()
@@ -3952,7 +3992,7 @@ impl TylosAppView {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(text_meta())
                                     .text_color(if pane_focused {
                                         text_secondary()
                                     } else {
@@ -3964,7 +4004,7 @@ impl TylosAppView {
                             .when_some(blame_text, |el, bt| {
                                 el.child(
                                     div()
-                                        .text_size(px(11.))
+                                        .text_size(text_meta())
                                         .text_color(text_muted())
                                         .truncate()
                                         .child(SharedString::from(bt)),
@@ -3976,7 +4016,7 @@ impl TylosAppView {
                         el.child(
                             h_flex()
                                 .px_3()
-                                .py_1()
+                                .py_1p5()
                                 .bg(accent_bg())
                                 .border_b_1()
                                 .border_color(border_subtle())
@@ -3984,7 +4024,7 @@ impl TylosAppView {
                                 .justify_between()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(text_body())
                                         .text_color(warning())
                                         .child("File changed on disk while you have unsaved edits."),
                                 )
@@ -3995,7 +4035,7 @@ impl TylosAppView {
                                             r.child(
                                                 Button::new(("ext-compare", active_ix))
                                                     .secondary()
-                                                    .xsmall()
+                                                    .small()
                                                     .label("Compare Diff")
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
@@ -4039,7 +4079,7 @@ impl TylosAppView {
                                         .child(
                                             Button::new(("ext-reload", active_ix))
                                                 .primary()
-                                                .xsmall()
+                                                .small()
                                                 .label("Reload from Disk")
                                                 .on_click(cx.listener(move |this, _, window, cx| {
                                                     this.reload_tab_from_disk(active_ix, window, cx);
@@ -4048,7 +4088,7 @@ impl TylosAppView {
                                         .child(
                                             Button::new(("ext-keep", active_ix))
                                                 .secondary()
-                                                .xsmall()
+                                                .small()
                                                 .label("Keep Mine")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     if let Some(OpenTab::Editor {
@@ -4071,8 +4111,8 @@ impl TylosAppView {
                             .w_full()
                             .bordered(false)
                             .appearance(false)
-                            .font_family(self.settings.font_family.clone())
-                            .text_size(px(self.settings.font_size))
+                            .font_family(mono_font_family())
+                            .text_size(rems(self.settings.font_size / 16.0))
                             .context_menu(move |menu, _, cx| {
                                 let caps = st_for_menu.read(cx).context_menu_capabilities();
                                 let menu = menu
@@ -4132,18 +4172,18 @@ impl TylosAppView {
                                     .flex_shrink_0()
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(text_body())
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(text_primary())
                                             .child(SharedString::from(rel_path.clone())),
                                     )
                                     .child(
                                         div()
-                                            .px_1p5()
+                                            .px_2()
                                             .py_0p5()
                                             .rounded(px(4.))
                                             .bg(accent_bg())
-                                            .text_xs()
+                                            .text_size(text_badge())
                                             .text_color(accent())
                                             .child(if staged { "Staged Index" } else { "Working Tree" }),
                                     ),
@@ -4179,7 +4219,7 @@ impl TylosAppView {
                                                                         hix,
                                                                     ))
                                                                     .secondary()
-                                                                    .xsmall()
+                                                                    .small()
                                                                     .label(SharedString::from(
                                                                         format!(
                                                                             "{} #{} (L{})",
@@ -4209,12 +4249,12 @@ impl TylosAppView {
                                                                             hix,
                                                                         ))
                                                                         .ghost()
-                                                                        .xsmall()
+                                                                        .small()
                                                                         .icon(
                                                                             Icon::new(
                                                                                 LucideIcon::RotateCcw,
                                                                             )
-                                                                            .size(px(10.5))
+                                                                            .size(icon_xs())
                                                                             .text_color(danger()),
                                                                         )
                                                                         .tooltip(format!(
@@ -4245,7 +4285,7 @@ impl TylosAppView {
                                                 active_ix,
                                             ))
                                             .primary()
-                                            .xsmall()
+                                            .small()
                                             .label("Save Resolved & Stage")
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.save_resolved_conflict_tab(active_ix, window, cx);
@@ -4257,8 +4297,8 @@ impl TylosAppView {
                                                 active_ix,
                                             ))
                                             .secondary()
-                                            .xsmall()
-                                            .icon(Icon::new(LucideIcon::Sparkles).size(px(11.)))
+                                            .small()
+                                            .icon(Icon::new(LucideIcon::Sparkles).size(icon_sm()))
                                             .label("Resolve with AI")
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.resolve_conflict_with_ai(
@@ -4273,7 +4313,7 @@ impl TylosAppView {
                                     .child(
                                         Button::new((SharedString::from(format!("diff-mode-{id_tag}")), active_ix))
                                             .secondary()
-                                            .xsmall()
+                                            .small()
                                             .label(SharedString::from(format!("View: {mode_label}")))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.toggle_diff_mode(cx);
@@ -4327,19 +4367,19 @@ impl TylosAppView {
                                     .flex_1()
                                     .child(
                                         div()
-                                            .px_1p5()
+                                            .px_2()
                                             .py_0p5()
                                             .rounded(px(4.))
                                             .bg(accent_bg())
-                                            .font_family("Consolas")
-                                            .text_xs()
+                                            .font_family(mono_font_family())
+                                            .text_size(text_meta())
                                             .text_color(accent())
                                             .flex_shrink_0()
                                             .child(SharedString::from(commit.short_id.clone())),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(text_body())
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(text_primary())
                                             .truncate()
@@ -4347,7 +4387,7 @@ impl TylosAppView {
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(text_meta())
                                             .text_color(text_muted())
                                             .flex_shrink_0()
                                             .child(SharedString::from(commit.author.clone())),
@@ -4361,7 +4401,7 @@ impl TylosAppView {
                                     .child(
                                         Button::new((SharedString::from(format!("cdiff-copy-{id_tag}")), active_ix))
                                             .secondary()
-                                            .xsmall()
+                                            .small()
                                             .icon(LucideIcon::Copy)
                                             .label("Copy Hash")
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -4378,7 +4418,7 @@ impl TylosAppView {
                                     .child(
                                         Button::new((SharedString::from(format!("cdiff-mode-{id_tag}")), active_ix))
                                             .secondary()
-                                            .xsmall()
+                                            .small()
                                             .label(SharedString::from(format!("View: {mode_label}")))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.toggle_diff_mode(cx);
@@ -4435,10 +4475,10 @@ impl TylosAppView {
                            on_click: Box<dyn Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static>| {
             h_flex()
                 .id(id)
-                .h(px(30.))
-                .px_2p5()
+                .h(rems(2.375))
+                .px_3()
                 .gap_2()
-                .rounded(px(6.))
+                .rounded(px(7.))
                 .bg(bg_surface())
                 .border_1()
                 .border_color(border_subtle())
@@ -4446,10 +4486,10 @@ impl TylosAppView {
                 .items_center()
                 .cursor_pointer()
                 .on_click(on_click)
-                .child(Icon::new(icon).size(px(13.)).text_color(text_secondary()))
+                .child(Icon::new(icon).size(icon_sm()).text_color(text_secondary()))
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(text_body())
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(text_primary())
                         .child(label),
@@ -4457,7 +4497,7 @@ impl TylosAppView {
                 .when(!shortcut.is_empty(), |el| {
                     el.child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(text_badge())
                             .text_color(text_muted())
                             .child(shortcut),
                     )
@@ -4487,22 +4527,22 @@ impl TylosAppView {
             .child(
                 v_flex()
                     .w_full()
-                    .max_w(px(580.))
-                    .gap_5()
+                    .max_w(rems(42.))
+                    .gap_6()
                     // Quiet Brand Wordmark (Zed / Cursor style)
                     .child(
                         h_flex()
                             .items_center()
-                            .gap_2p5()
+                            .gap_3()
                             .child(
                                 gpui_kit::img(tylos_logo_image())
-                                    .w(px(26.))
-                                    .h(px(26.))
-                                    .rounded(px(6.)),
+                                    .w(rems(2.))
+                                    .h(rems(2.))
+                                    .rounded(px(7.)),
                             )
                             .child(
                                 div()
-                                    .text_size(px(18.))
+                                    .text_size(text_display())
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(text_primary())
                                     .child("Tylos"),
@@ -4560,15 +4600,15 @@ impl TylosAppView {
                                     .child(
                                         div()
                                             .pb_1()
-                                            .text_size(px(12.))
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_size(text_meta())
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(text_muted())
                                             .child("Recent"),
                                     )
                                     .children(if recents.is_empty() {
                                         vec![div()
                                             .py_1()
-                                            .text_xs()
+                                            .text_size(text_body())
                                             .text_color(text_muted())
                                             .child("No recent workspaces.")
                                             .into_any_element()]
@@ -4585,10 +4625,10 @@ impl TylosAppView {
                                                 let full = path.to_string_lossy().to_string();
                                                 h_flex()
                                                     .id(("welcome-recent", ix))
-                                                    .px_2()
-                                                    .py_1p5()
-                                                    .rounded(px(6.))
-                                                    .gap_2()
+                                                    .px_2p5()
+                                                    .py_2()
+                                                    .rounded(px(7.))
+                                                    .gap_2p5()
                                                     .items_center()
                                                     .cursor_pointer()
                                                     .hover(|s| s.bg(bg_surface()))
@@ -4597,23 +4637,24 @@ impl TylosAppView {
                                                     }))
                                                     .child(
                                                         Icon::new(LucideIcon::Folder)
-                                                            .size(px(13.))
+                                                            .size(icon_sm())
                                                             .text_color(text_muted()),
                                                     )
                                                     .child(
                                                         v_flex()
                                                             .min_w_0()
                                                             .flex_1()
+                                                            .gap_0p5()
                                                             .child(
                                                                 div()
-                                                                    .text_xs()
+                                                                    .text_size(text_body())
                                                                     .text_color(text_primary())
                                                                     .truncate()
                                                                     .child(SharedString::from(name)),
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .text_size(px(10.5))
+                                                                    .text_size(text_meta())
                                                                     .text_color(text_muted())
                                                                     .truncate()
                                                                     .child(SharedString::from(full)),
@@ -4626,14 +4667,14 @@ impl TylosAppView {
                             )
                             .child(
                                 v_flex()
-                                    .w(px(210.))
+                                    .w(rems(16.))
                                     .flex_shrink_0()
-                                    .gap_1p5()
+                                    .gap_2()
                                     .child(
                                         div()
                                             .pb_1()
-                                            .text_size(px(12.))
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_size(text_meta())
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(text_muted())
                                             .child("Shortcuts"),
                                     )
@@ -4642,6 +4683,7 @@ impl TylosAppView {
                                     .child(self.shortcut_row("Search workspace", "Ctrl+Shift+F"))
                                     .child(self.shortcut_row("Agent panel", "Ctrl+Shift+I"))
                                     .child(self.shortcut_row("Terminal", "Ctrl+`"))
+                                    .child(self.shortcut_row("Zoom UI", "Ctrl+= / - / 0"))
                                     .child(self.shortcut_row("Split editor", "Ctrl+\\")),
                             ),
                     ),
@@ -4654,14 +4696,14 @@ impl TylosAppView {
             .py_0p5()
             .items_center()
             .justify_between()
-            .child(div().text_xs().text_color(text_secondary()).child(label))
+            .child(div().text_size(text_body()).text_color(text_secondary()).child(label))
             .child(
                 div()
-                    .px_1p5()
+                    .px_2()
                     .py_0p5()
-                    .rounded(px(4.))
+                    .rounded(px(5.))
                     .bg(bg_surface())
-                    .text_size(px(10.5))
+                    .text_size(text_badge())
                     .text_color(text_muted())
                     .child(keys),
             )
@@ -4722,15 +4764,15 @@ impl TylosAppView {
         };
 
         h_flex()
-            .h(px(24.))
+            .h(rems(1.875))
             .w_full()
-            .px_2p5()
+            .px_3()
             .bg(bg_rail())
             .border_t_1()
             .border_color(border_subtle())
             .items_center()
             .justify_between()
-            .text_size(px(11.))
+            .text_size(text_meta())
             .text_color(text_secondary())
             .child(
                 h_flex()
@@ -4764,7 +4806,7 @@ impl TylosAppView {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.toggle_agent_hub_mode(window, cx);
                             }))
-                            .child(Icon::new(LucideIcon::Bot).size(px(12.)))
+                            .child(Icon::new(LucideIcon::Bot).size(icon_sm()))
                             .child(SharedString::from(if self.dual_mode.agent_hub_active {
                                 "Agents".to_string()
                             } else if self.agent_attention_count > 0 {
@@ -4781,7 +4823,7 @@ impl TylosAppView {
                             .items_center()
                             .px_1p5()
                             .py_0p5()
-                            .child(Icon::new(LucideIcon::Folder).size(px(12.)).text_color(text_muted()))
+                            .child(Icon::new(LucideIcon::Folder).size(icon_sm()).text_color(text_muted()))
                             .child(SharedString::from(ws_label)),
                     )
                     .child(
@@ -4800,7 +4842,7 @@ impl TylosAppView {
                                 this.sidebar_visible = true;
                                 cx.notify();
                             }))
-                            .child(Icon::new(LucideIcon::GitBranch).size(px(12.)))
+                            .child(Icon::new(LucideIcon::GitBranch).size(icon_sm()))
                             .child(SharedString::from(branch_label)),
                     )
                     .child(
@@ -4819,7 +4861,7 @@ impl TylosAppView {
                             }))
                             .child(
                                 Icon::new(LucideIcon::CircleAlert)
-                                    .size(px(12.))
+                                    .size(icon_sm())
                                     .text_color(if err_count > 0 {
                                         danger()
                                     } else if warn_count > 0 {
@@ -4848,7 +4890,7 @@ impl TylosAppView {
                                     this.toggle_terminal(window, cx);
                                 }
                             }))
-                            .child(Icon::new(LucideIcon::Terminal).size(px(12.)))
+                            .child(Icon::new(LucideIcon::Terminal).size(icon_sm()))
                             .child(SharedString::from(if self.terminals.is_empty() {
                                 "Terminal".to_string()
                             } else {
@@ -5038,9 +5080,29 @@ impl TylosAppView {
                                         LucideIcon::Gauge
                                     },
                                 )
-                                .size(px(12.)),
+                                .size(icon_sm()),
                             )
                             .child(SharedString::from(quota_label)),
+                    )
+                    .child(
+                        h_flex()
+                            .id("status-ui-scale-pill")
+                            .gap_1()
+                            .items_center()
+                            .cursor_pointer()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(4.))
+                            .hover(|s| s.bg(bg_elevated()).text_color(text_primary()))
+                            .text_color(text_secondary())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.settings_tab = crate::state::SettingsTab::General;
+                                this.open_settings_modal(window, cx);
+                            }))
+                            .child(SharedString::from(format!(
+                                "{:.0}%",
+                                self.settings.clamped_ui_scale() * 100.0
+                            ))),
                     )
                     .when(!cursor_label.is_empty(), |el| {
                         el.child(SharedString::from(cursor_label))
@@ -5226,10 +5288,10 @@ impl Render for TylosAppView {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                // Slim Activity Bar (44px, non-shrinking)
+                // Activity Bar (52px scaled, non-shrinking)
                 .child(
                     v_flex()
-                        .w(px(44.))
+                        .w(rems(3.25))
                         .flex_shrink_0()
                         .h_full()
                         .bg(bg_rail())
@@ -5288,10 +5350,10 @@ impl Render for TylosAppView {
                                 .child(
                                     Button::new("nav-palette")
                                         .ghost()
-                                        .small()
                                         .tooltip("Command Palette (Ctrl+Shift+P)")
                                         .icon(
                                             Icon::new(LucideIcon::Command)
+                                                .size(icon_md())
                                                 .text_color(text_muted()),
                                         )
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -5301,10 +5363,10 @@ impl Render for TylosAppView {
                                 .child(
                                     Button::new("nav-settings")
                                         .ghost()
-                                        .small()
                                         .tooltip("Settings (Ctrl+,)")
                                         .icon(
                                             Icon::new(LucideIcon::Settings)
+                                                .size(icon_md())
                                                 .text_color(text_muted()),
                                         )
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -5325,8 +5387,8 @@ impl Render for TylosAppView {
                                 .child(
                                     resizable_panel()
                                         .visible(self.sidebar_visible)
-                                        .size(px(260.))
-                                        .size_range(px(190.)..px(480.))
+                                        .size(scaled_px(300.))
+                                        .size_range(scaled_px(220.)..scaled_px(560.))
                                         .fixed()
                                         .child(
                                             v_flex()
@@ -5336,7 +5398,7 @@ impl Render for TylosAppView {
                                                 .border_color(border_subtle())
                                                 .child(
                                                     h_flex()
-                                                        .h(px(36.))
+                                                        .h(rems(2.5))
                                                         .px_3()
                                                         .gap_2()
                                                         .items_center()
@@ -5351,12 +5413,12 @@ impl Render for TylosAppView {
                                                                 .items_center()
                                                                 .child(
                                                                     div()
-                                                                        .text_xs()
+                                                                        .text_size(text_body())
                                                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                                         .text_color(if is_explorer_ws {
                                                                             text_primary()
                                                                         } else {
-                                                                            text_muted()
+                                                                            text_secondary()
                                                                         })
                                                                         .truncate()
                                                                         .child(SharedString::from(sidebar_title)),
@@ -5368,7 +5430,7 @@ impl Render for TylosAppView {
                                                                             .py_0p5()
                                                                             .rounded(px(4.))
                                                                             .bg(bg_surface())
-                                                                            .text_size(px(10.))
+                                                                            .text_size(text_badge())
                                                                             .text_color(text_muted())
                                                                             .flex_shrink_0()
                                                                             .child(format!("{explorer_root_count}")),
@@ -5384,7 +5446,7 @@ impl Render for TylosAppView {
                                                                     .child(
                                                                         Button::new("exp-toggle-ignored")
                                                                             .ghost()
-                                                                            .xsmall()
+                                                                            .small()
                                                                             .tooltip(if show_ignored {
                                                                                 "Hide node_modules / .next / target"
                                                                             } else {
@@ -5409,7 +5471,7 @@ impl Render for TylosAppView {
                                                                     .child(
                                                                         Button::new("exp-refresh")
                                                                             .ghost()
-                                                                            .xsmall()
+                                                                            .small()
                                                                             .tooltip("Refresh Explorer")
                                                                             .icon(LucideIcon::RefreshCw)
                                                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -5421,7 +5483,7 @@ impl Render for TylosAppView {
                                                                     .child(
                                                                         Button::new("exp-open")
                                                                             .ghost()
-                                                                            .xsmall()
+                                                                            .small()
                                                                             .tooltip("Open Workspace File...")
                                                                             .icon(LucideIcon::FolderOpen)
                                                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -5436,12 +5498,12 @@ impl Render for TylosAppView {
                                 )
                                 .child(
                                     resizable_panel()
-                                        .size_range(px(280.)..gpui_kit::Pixels::MAX)
+                                        .size_range(scaled_px(300.)..gpui_kit::Pixels::MAX)
                                         .child(
                                             v_resizable("tylos-editor-terminal-split")
                                                 .child(
                                                     resizable_panel()
-                                                        .size_range(px(160.)..gpui_kit::Pixels::MAX)
+                                                        .size_range(scaled_px(180.)..gpui_kit::Pixels::MAX)
                                                         .child(
                                                             v_flex()
                                                                 .size_full()
@@ -5455,8 +5517,8 @@ impl Render for TylosAppView {
                                                 .child(
                                                     resizable_panel()
                                                         .visible(self.terminal_visible)
-                                                        .size(px(260.))
-                                                        .size_range(px(120.)..px(650.))
+                                                        .size(scaled_px(300.))
+                                                        .size_range(scaled_px(150.)..scaled_px(720.))
                                                         .fixed()
                                                         .child(self.render_bottom_panel(window, cx)),
                                                 ),
@@ -5465,8 +5527,8 @@ impl Render for TylosAppView {
                                 .child(
                                     resizable_panel()
                                         .visible(ai_drawer_elem.is_some())
-                                        .size(px(370.))
-                                        .size_range(px(300.)..px(600.))
+                                        .size(scaled_px(440.))
+                                        .size_range(scaled_px(340.)..scaled_px(720.))
                                         .fixed()
                                         .when_some(ai_drawer_elem, |p, el| p.child(el)),
                                 ),
@@ -5569,6 +5631,9 @@ impl Render for TylosAppView {
             .on_action(cx.listener(|this, _: &ToggleAiDrawer, window, cx| {
                 this.toggle_ai_drawer_panel(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &OpenExternalHistory, window, cx| {
+                this.open_external_history_modal(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &InlineEdit, window, cx| {
                 this.open_inline_edit(window, cx);
             }))
@@ -5613,13 +5678,13 @@ impl Render for TylosAppView {
                 this.toggle_soft_wrap(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
-                this.adjust_editor_zoom(Some(1.0), cx);
+                this.adjust_ui_scale(Some(0.10), cx);
             }))
             .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
-                this.adjust_editor_zoom(Some(-1.0), cx);
+                this.adjust_ui_scale(Some(-0.10), cx);
             }))
             .on_action(cx.listener(|this, _: &ZoomReset, _, cx| {
-                this.adjust_editor_zoom(None, cx);
+                this.adjust_ui_scale(None, cx);
             }))
             .on_action(cx.listener(|this, _: &NewTerminal, window, cx| {
                 this.spawn_terminal_tab(None, window, cx);

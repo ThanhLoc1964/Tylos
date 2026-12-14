@@ -17,7 +17,7 @@ use gpui_kit::{
     ImageFormat as GpuiImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent,
     MouseButton, ObjectFit, ParentElement as _, PathPromptOptions, Render, ScrollEvent,
     ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    Subscription, Window, div, img, point, prelude::FluentBuilder as _, px,
+    Subscription, Window, div, img, point, prelude::FluentBuilder as _, px, relative, rems,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -353,18 +353,59 @@ fn format_compact_tokens(n: u64) -> String {
     }
 }
 
+fn is_shell_tool_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("run_command")
+        || lower.contains("terminal")
+        || lower.contains("bash")
+        || lower.contains("shell")
+        || lower.contains("exec")
+        || lower.contains("job")
+}
+
 /// Single tool call displayed inside an assistant chat message.
 #[derive(Debug, Clone)]
 pub struct ChatToolCallItem {
     pub id: String,
     pub name: String,
     pub arguments_json: String,
+    pub summary: Option<String>,
+    pub raw_file_path: Option<String>,
+    pub is_shell: bool,
     pub status: ToolCallStatus,
     pub output: Option<String>,
     pub expanded: bool,
 }
 
 impl ChatToolCallItem {
+    fn new(
+        id: String,
+        name: String,
+        arguments_json: String,
+        status: ToolCallStatus,
+        output: Option<String>,
+    ) -> Self {
+        let (summary, raw_file_path) = summarize_tool_call(&name, &arguments_json);
+        let is_shell = is_shell_tool_name(&name);
+        Self {
+            id,
+            name,
+            arguments_json,
+            summary,
+            raw_file_path,
+            is_shell,
+            status,
+            output,
+            expanded: false,
+        }
+    }
+
+    fn refresh_summary(&mut self) {
+        let (summary, raw_file_path) = summarize_tool_call(&self.name, &self.arguments_json);
+        self.summary = summary;
+        self.raw_file_path = raw_file_path;
+    }
+
     fn from_persisted(tc: &PersistedToolCall) -> Self {
         let status = match tc.status.as_str() {
             "running" => ToolCallStatus::Running,
@@ -372,14 +413,13 @@ impl ChatToolCallItem {
             "failed" => ToolCallStatus::Failed,
             _ => ToolCallStatus::Pending,
         };
-        Self {
-            id: tc.id.clone(),
-            name: tc.name.clone(),
-            arguments_json: tc.arguments_json.clone(),
+        Self::new(
+            tc.id.clone(),
+            tc.name.clone(),
+            tc.arguments_json.clone(),
             status,
-            output: tc.output.clone(),
-            expanded: false,
-        }
+            tc.output.clone(),
+        )
     }
 }
 
@@ -402,7 +442,22 @@ pub struct ChatMessageItem {
     pub thinking: String,
     pub thinking_expanded: bool,
     pub tool_calls: Vec<ChatToolCallItem>,
+    pub tool_calls_expanded: bool,
     pub attachments: Vec<PersistedAttachment>,
+}
+
+const DEFAULT_VISIBLE_CHAT_MESSAGES: usize = 24;
+const MAX_HISTORICAL_MARKDOWN_CHARS: usize = 24_000;
+
+fn create_bounded_markdown_state(content: &str, cx: &mut Context<AgentChatView>) -> Entity<TextViewState> {
+    let display = if content.chars().count() > MAX_HISTORICAL_MARKDOWN_CHARS {
+        let mut s: String = content.chars().take(MAX_HISTORICAL_MARKDOWN_CHARS).collect();
+        s.push_str("\n\n*(Long message truncated for smooth display — full context is preserved for the agent.)*");
+        s
+    } else {
+        content.to_string()
+    };
+    cx.new(|cx| TextViewState::markdown(&display, cx))
 }
 
 /// Profile entry rendered in the agent selector bar.
@@ -843,6 +898,7 @@ pub struct AgentChatView {
     pub active_status_note: Option<String>,
     pub view_mode: AgentThreadMode,
     pub messages: Vec<ChatMessageItem>,
+    pub visible_message_limit: usize,
     pub pending_permissions: Vec<PendingPermissionPrompt>,
     pub pty_session: Option<Arc<TerminalSession>>,
     pub pty_log_tail: Vec<String>,
@@ -906,6 +962,7 @@ pub struct AgentChatView {
     pub attached_files: Vec<String>,
     pub attached_images: Vec<PersistedAttachment>,
     pub attached_contexts: Vec<AttachedConversationContext>,
+    pub project_context_count: usize,
     pub is_drawer_compact: bool,
 
     on_send_prompt: Option<SendPromptCallback>,
@@ -1012,6 +1069,7 @@ impl AgentChatView {
             active_status_note: None,
             view_mode: AgentThreadMode::Chat,
             messages: Vec::new(),
+            visible_message_limit: DEFAULT_VISIBLE_CHAT_MESSAGES,
             pending_permissions: Vec::new(),
             pty_session: None,
             pty_log_tail: Vec::new(),
@@ -1061,6 +1119,7 @@ impl AgentChatView {
             attached_files: Vec::new(),
             attached_images: Vec::new(),
             attached_contexts: Vec::new(),
+            project_context_count: 0,
             is_drawer_compact: compact,
             on_send_prompt: None,
             on_permission: None,
@@ -1292,6 +1351,13 @@ impl AgentChatView {
 
     pub fn has_attached_context(&self, id: &str) -> bool {
         self.attached_contexts.iter().any(|c| c.id == id)
+    }
+
+    pub fn set_project_context_count(&mut self, count: usize, cx: &mut Context<Self>) {
+        if self.project_context_count != count {
+            self.project_context_count = count;
+            cx.notify();
+        }
     }
 
     pub fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1722,17 +1788,22 @@ impl AgentChatView {
         self.pty_log_tail = pty_log_tail;
         self.pending_permissions = pending_permissions;
 
+        self.visible_message_limit = DEFAULT_VISIBLE_CHAT_MESSAGES;
         if let Some(thread) = task.threads.last() {
             self.active_thread_id = Some(thread.id.clone());
             self.view_mode = thread.mode;
+            let total = thread.messages.len();
+            let md_start = total.saturating_sub(self.visible_message_limit);
             self.messages = thread
                 .messages
                 .iter()
-                .map(|m| {
-                    let md_state = if m.role != PersistedMessageRole::User && !m.content.is_empty()
+                .enumerate()
+                .map(|(ix, m)| {
+                    let md_state = if ix >= md_start
+                        && m.role != PersistedMessageRole::User
+                        && !m.content.is_empty()
                     {
-                        let text = m.content.clone();
-                        Some(cx.new(|cx| TextViewState::markdown(&text, cx)))
+                        Some(create_bounded_markdown_state(&m.content, cx))
                     } else {
                         None
                     };
@@ -1748,6 +1819,7 @@ impl AgentChatView {
                             .iter()
                             .map(ChatToolCallItem::from_persisted)
                             .collect(),
+                        tool_calls_expanded: false,
                         attachments: m.attachments.clone(),
                     }
                 })
@@ -1864,19 +1936,19 @@ impl AgentChatView {
                     existing.status = *status;
                     if !arguments_json.is_empty() {
                         existing.arguments_json = arguments_json.clone();
+                        existing.refresh_summary();
                     }
                     if output.is_some() {
                         existing.output = output.clone();
                     }
                 } else {
-                    msg.tool_calls.push(ChatToolCallItem {
-                        id: tool_call_id.clone(),
-                        name: name.clone(),
-                        arguments_json: arguments_json.clone(),
-                        status: *status,
-                        output: output.clone(),
-                        expanded: false,
-                    });
+                    msg.tool_calls.push(ChatToolCallItem::new(
+                        tool_call_id.clone(),
+                        name.clone(),
+                        arguments_json.clone(),
+                        *status,
+                        output.clone(),
+                    ));
                 }
                 self.request_scroll_to_bottom(false);
                 cx.notify();
@@ -1994,6 +2066,7 @@ impl AgentChatView {
             thinking: String::new(),
             thinking_expanded: false,
             tool_calls: Vec::new(),
+            tool_calls_expanded: false,
             attachments,
         });
         self.request_scroll_to_bottom(true);
@@ -2015,6 +2088,7 @@ impl AgentChatView {
                 thinking: String::new(),
                 thinking_expanded: false,
                 tool_calls: Vec::new(),
+                tool_calls_expanded: false,
                 attachments: Vec::new(),
             });
         }
@@ -2255,10 +2329,10 @@ impl AgentChatView {
             let is_copied = self.copied_message_id.as_deref() == Some(user_msg_id.as_str());
             return v_flex()
                 .w_full()
-                .px_3()
-                .py_2()
-                .gap_1p5()
-                .rounded(px(7.))
+                .px_3p5()
+                .py_2p5()
+                .gap_2()
+                .rounded(px(8.))
                 .bg(bg_surface())
                 .border_1()
                 .border_color(border_subtle())
@@ -2277,12 +2351,12 @@ impl AgentChatView {
                                     .items_center()
                                     .child(
                                         Icon::new(LucideIcon::Clock)
-                                            .size(px(10.))
+                                            .size(icon_xs())
                                             .text_color(text_muted()),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(10.))
+                                            .text_size(text_badge())
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(text_secondary())
                                             .child(SharedString::from(src)),
@@ -2290,7 +2364,7 @@ impl AgentChatView {
                                     .child(
                                         div()
                                             .max_w(px(180.))
-                                            .text_size(px(10.))
+                                            .text_size(text_badge())
                                             .text_color(text_muted())
                                             .truncate()
                                             .child(SharedString::from(title)),
@@ -2324,7 +2398,7 @@ impl AgentChatView {
                                                 .px_1p5()
                                                 .py_0p5()
                                                 .max_w(px(112.))
-                                                .text_size(px(9.5))
+                                                .text_size(text_badge())
                                                 .text_color(text_muted())
                                                 .truncate()
                                                 .child(SharedString::from(label)),
@@ -2340,12 +2414,12 @@ impl AgentChatView {
                                         .items_center()
                                         .child(
                                             Icon::new(LucideIcon::Image)
-                                                .size(px(11.))
+                                                .size(icon_xs())
                                                 .text_color(text_secondary()),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(10.5))
+                                                .text_size(text_meta())
                                                 .text_color(text_secondary())
                                                 .child(SharedString::from(label)),
                                         )
@@ -2366,7 +2440,8 @@ impl AgentChatView {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_xs()
+                                    .text_size(text_body())
+                                    .line_height(relative(1.5))
                                     .text_color(text_primary())
                                     .child(SharedString::from(clean_body)),
                             )
@@ -2377,10 +2452,10 @@ impl AgentChatView {
                                     .child(
                                         Button::new(("usr-edit", msg_ix))
                                             .ghost()
-                                            .xsmall()
+                                            .small()
                                             .icon(
                                                 Icon::new(LucideIcon::Pencil)
-                                                    .size(px(10.5))
+                                                    .size(icon_xs())
                                                     .text_color(text_muted()),
                                             )
                                             .tooltip("Load into input to edit & resend")
@@ -2400,14 +2475,14 @@ impl AgentChatView {
                                     .child(
                                         Button::new(("usr-copy", msg_ix))
                                             .ghost()
-                                            .xsmall()
+                                            .small()
                                             .icon(
                                                 Icon::new(if is_copied {
                                                     LucideIcon::Check
                                                 } else {
                                                     LucideIcon::Copy
                                                 })
-                                                .size(px(10.5))
+                                                .size(icon_xs())
                                                 .text_color(if is_copied {
                                                     success()
                                                 } else {
@@ -2430,11 +2505,11 @@ impl AgentChatView {
         }
 
         let has_thinking = !msg.thinking.trim().is_empty();
-        let thinking_preview = msg.thinking.clone();
+        let thinking_len = msg.thinking.len();
         let thinking_expanded = msg.thinking_expanded;
-        let is_actively_thinking = self.active_status == AgentStatus::Working
-            && msg_ix + 1 == self.messages.len()
-            && msg.content.trim().is_empty();
+        let is_actively_streaming =
+            self.active_status == AgentStatus::Working && msg_ix + 1 == self.messages.len();
+        let is_actively_thinking = is_actively_streaming && msg.content.trim().is_empty();
 
         // Open, borderless assistant prose directly on the canvas (Cursor / Zed / Claude style).
         v_flex()
@@ -2443,93 +2518,163 @@ impl AgentChatView {
             .py_1()
             .gap_2()
             .when(has_thinking, |el| {
-                el.child(
-                    Collapsible::new()
-                        .open(thinking_expanded)
+                let mut col = Collapsible::new().open(thinking_expanded).child(
+                    h_flex()
+                        .id(("think-toggle", msg_ix))
+                        .px_1p5()
+                        .py_1()
+                        .rounded(px(5.))
+                        .gap_1p5()
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(bg_elevated()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(m) = this.messages.get_mut(msg_ix) {
+                                m.thinking_expanded = !m.thinking_expanded;
+                                cx.notify();
+                            }
+                        }))
                         .child(
-                            h_flex()
-                                .id(("think-toggle", msg_ix))
-                                .px_1p5()
-                                .py_1()
-                                .rounded(px(5.))
-                                .gap_1p5()
-                                .items_center()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(bg_elevated()))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(m) = this.messages.get_mut(msg_ix) {
-                                        m.thinking_expanded = !m.thinking_expanded;
-                                        cx.notify();
-                                    }
-                                }))
-                                .child(
-                                    Icon::new(if thinking_expanded {
-                                        LucideIcon::ChevronDown
-                                    } else {
-                                        LucideIcon::ChevronRight
-                                    })
-                                    .size(px(12.))
-                                    .text_color(text_muted()),
-                                )
-                                .child(if is_actively_thinking {
-                                    div()
-                                        .id(("think-spin", msg_ix))
-                                        .child(Spinner::new().xsmall().color(accent()))
-                                        .into_any_element()
-                                } else {
-                                    Icon::new(LucideIcon::Brain)
-                                        .size(px(12.))
-                                        .text_color(text_muted())
-                                        .into_any_element()
-                                })
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(if is_actively_thinking {
-                                            accent()
-                                        } else {
-                                            text_muted()
-                                        })
-                                        .child(if is_actively_thinking {
-                                            format!(
-                                                "Thinking... ({} chars)",
-                                                thinking_preview.chars().count()
-                                            )
-                                        } else {
-                                            format!(
-                                                "Thought process · {} chars",
-                                                thinking_preview.chars().count()
-                                            )
-                                        }),
-                                ),
+                            Icon::new(if thinking_expanded {
+                                LucideIcon::ChevronDown
+                            } else {
+                                LucideIcon::ChevronRight
+                            })
+                            .size(icon_sm())
+                            .text_color(text_muted()),
                         )
-                        .content(
+                        .child(if is_actively_thinking {
                             div()
-                                .mt_1()
-                                .ml_2()
-                                .pl_2p5()
-                                .pr_2()
-                                .py_1p5()
-                                .border_l_2()
-                                .border_color(border_strong())
-                                .max_h(px(220.))
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .id(("think-scroll", msg_ix))
-                                        .max_h(px(208.))
-                                        .overflow_y_scrollbar()
-                                        .text_size(px(11.))
-                                        .text_color(text_muted())
-                                        .child(SharedString::from(thinking_preview)),
-                                ),
+                                .id(("think-spin", msg_ix))
+                                .child(Spinner::new().small().color(accent()))
+                                .into_any_element()
+                        } else {
+                            Icon::new(LucideIcon::Brain)
+                                .size(icon_sm())
+                                .text_color(text_muted())
+                                .into_any_element()
+                        })
+                        .child(
+                            div()
+                                .text_size(text_meta())
+                                .text_color(if is_actively_thinking {
+                                    accent()
+                                } else {
+                                    text_muted()
+                                })
+                                .child(if is_actively_thinking {
+                                    format!("Thinking... ({thinking_len} B)")
+                                } else {
+                                    format!("Thought process · {thinking_len} B")
+                                }),
                         ),
-                )
+                );
+                if thinking_expanded {
+                    col = col.content(
+                        div()
+                            .mt_1()
+                            .ml_2()
+                            .pl_2p5()
+                            .pr_2()
+                            .py_1p5()
+                            .border_l_2()
+                            .border_color(border_strong())
+                            .max_h(px(220.))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id(("think-scroll", msg_ix))
+                                    .max_h(px(240.))
+                                    .overflow_y_scrollbar()
+                                    .text_size(text_meta())
+                                    .line_height(relative(1.5))
+                                    .text_color(text_secondary())
+                                    .child(SharedString::from(msg.thinking.clone())),
+                            ),
+                    );
+                }
+                el.child(col)
             })
             .when(!msg.tool_calls.is_empty(), |el| {
+                const COLLAPSE_TOOL_THRESHOLD: usize = 6;
+                let total_tcs = msg.tool_calls.len();
+                if total_tcs > COLLAPSE_TOOL_THRESHOLD && !msg.tool_calls_expanded {
+                    return el.child(
+                        h_flex()
+                            .id(("tc-group-expand", msg_ix))
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(6.))
+                            .bg(bg_rail())
+                            .border_1()
+                            .border_color(border_subtle())
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(bg_elevated()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(m) = this.messages.get_mut(msg_ix) {
+                                    m.tool_calls_expanded = true;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        Icon::new(LucideIcon::ChevronRight)
+                                            .size(icon_sm())
+                                            .text_color(text_muted()),
+                                    )
+                                    .child(
+                                        Icon::new(LucideIcon::Wrench)
+                                            .size(icon_sm())
+                                            .text_color(text_muted()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(text_meta())
+                                            .text_color(text_secondary())
+                                            .child(format!("{total_tcs} tool calls (click to inspect)")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(text_badge())
+                                    .text_color(accent())
+                                    .child("Show"),
+                            ),
+                    );
+                }
+
                 el.child(
-                    v_flex().gap_1p5().children(msg.tool_calls.iter().enumerate().map(
-                        |(tc_ix, tc)| {
+                    v_flex()
+                        .gap_1p5()
+                        .when(total_tcs > COLLAPSE_TOOL_THRESHOLD, |v| {
+                            v.child(
+                                h_flex()
+                                    .id(("tc-group-collapse", msg_ix))
+                                    .px_2()
+                                    .py_1()
+                                    .gap_1()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_size(text_meta())
+                                    .text_color(text_muted())
+                                    .hover(|s| s.text_color(text_primary()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(m) = this.messages.get_mut(msg_ix) {
+                                            m.tool_calls_expanded = false;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(Icon::new(LucideIcon::ChevronDown).size(icon_xs()))
+                                    .child(format!("Hide {total_tcs} tool calls")),
+                            )
+                        })
+                        .children(msg.tool_calls.iter().enumerate().map(|(tc_ix, tc)| {
                             let (status_color, status_label) = match tc.status {
                                 ToolCallStatus::Pending => (text_muted(), "Pending"),
                                 ToolCallStatus::Running => (info(), "Running"),
@@ -2537,154 +2682,154 @@ impl AgentChatView {
                                 ToolCallStatus::Failed => (danger(), "Failed"),
                             };
                             let tc_expanded = tc.expanded;
-                            let args_text = tc.arguments_json.clone();
-                            let out_text = tc.output.clone().unwrap_or_default();
                             let elem_id = format!("tc-{msg_ix}-{tc_ix}");
-                            let (summary_opt, raw_file_opt) =
-                                summarize_tool_call(&tc.name, &tc.arguments_json);
-                            let open_path_opt = raw_file_opt
-                                .as_deref()
-                                .and_then(|p| self.resolve_tool_file_path(p));
-                            let open_file_cb = self.on_open_file.clone();
-                            let lower_tc = tc.name.to_ascii_lowercase();
-                            let is_shell_tool = lower_tc.contains("run_command")
-                                || lower_tc.contains("terminal")
-                                || lower_tc.contains("bash")
-                                || lower_tc.contains("shell")
-                                || lower_tc.contains("exec")
-                                || lower_tc.contains("job");
+                            let summary_opt = tc.summary.clone();
+                            let raw_file_opt = tc.raw_file_path.clone();
+                            let is_shell_tool = tc.is_shell;
+                            let has_open_file =
+                                raw_file_opt.is_some() && self.on_open_file.is_some();
                             let open_jobs_cb = if is_shell_tool {
                                 self.on_open_jobs.clone()
                             } else {
                                 None
                             };
 
-                            Collapsible::new()
-                                .open(tc_expanded)
-                                .child(
-                                    h_flex()
-                                        .id(SharedString::from(elem_id))
-                                        .px_2p5()
-                                        .py_1p5()
-                                        .rounded(px(6.))
-                                        .bg(bg_rail())
-                                        .border_1()
-                                        .border_color(border_subtle())
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(bg_elevated()))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(m) = this.messages.get_mut(msg_ix)
-                                                && let Some(t) = m.tool_calls.get_mut(tc_ix)
-                                            {
-                                                t.expanded = !t.expanded;
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .child(
-                                            h_flex()
-                                                .gap_1p5()
-                                                .items_center()
-                                                .min_w_0()
-                                                .flex_1()
-                                                .child(
-                                                    Icon::new(if open_path_opt.is_some() {
-                                                        LucideIcon::FileCode
-                                                    } else if is_shell_tool {
-                                                        LucideIcon::Terminal
-                                                    } else {
-                                                        LucideIcon::Wrench
-                                                    })
-                                                    .size(px(12.))
-                                                    .text_color(text_muted()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .font_family("Consolas")
-                                                        .text_size(px(11.))
-                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                        .text_color(text_primary())
-                                                        .flex_shrink_0()
-                                                        .child(SharedString::from(tc.name.clone())),
-                                                )
-                                                .when_some(summary_opt, |el2, sum| {
-                                                    el2.child(
-                                                        div()
-                                                            .min_w_0()
-                                                            .flex_1()
-                                                            .text_size(px(11.))
-                                                            .text_color(text_muted())
-                                                            .truncate()
-                                                            .child(SharedString::from(sum)),
-                                                    )
-                                                }),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .gap_1()
-                                                .items_center()
-                                                .flex_shrink_0()
-                                                .when_some(open_jobs_cb, |el2, cb| {
-                                                    el2.child(
-                                                        Button::new((
-                                                            "tc-open-jobs",
-                                                            msg_ix * 1000 + tc_ix,
-                                                        ))
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .icon(
-                                                            Icon::new(LucideIcon::Terminal)
-                                                                .size(px(10.5))
-                                                                .text_color(text_muted()),
-                                                        )
-                                                        .tooltip("View in Agent Jobs")
-                                                        .on_click(move |_, window, cx| {
-                                                            cx.stop_propagation();
-                                                            cb(window, cx);
-                                                        }),
-                                                    )
+                            let mut col = Collapsible::new().open(tc_expanded).child(
+                                h_flex()
+                                    .id(SharedString::from(elem_id))
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded(px(6.))
+                                    .bg(bg_rail())
+                                    .border_1()
+                                    .border_color(border_subtle())
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(bg_elevated()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(m) = this.messages.get_mut(msg_ix)
+                                            && let Some(t) = m.tool_calls.get_mut(tc_ix)
+                                        {
+                                            t.expanded = !t.expanded;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(
+                                                Icon::new(if raw_file_opt.is_some() {
+                                                    LucideIcon::FileCode
+                                                } else if is_shell_tool {
+                                                    LucideIcon::Terminal
+                                                } else {
+                                                    LucideIcon::Wrench
                                                 })
-                                                .when_some(
-                                                    open_path_opt.zip(open_file_cb),
-                                                    |el2, (path, cb)| {
-                                                        el2.child(
-                                                            Button::new((
-                                                                "tc-open-file",
-                                                                msg_ix * 1000 + tc_ix,
-                                                            ))
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .icon(
-                                                                Icon::new(LucideIcon::ExternalLink)
-                                                                    .size(px(10.5))
-                                                                    .text_color(text_muted()),
-                                                            )
-                                                            .tooltip("Open file in editor")
-                                                            .on_click(move |_, window, cx| {
-                                                                cx.stop_propagation();
-                                                                cb(path.clone(), window, cx);
-                                                            }),
-                                                        )
-                                                    },
-                                                )
-                                                .child(
+                                                .size(icon_sm())
+                                                .text_color(text_muted()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(mono_font_family())
+                                                    .text_size(text_meta())
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(text_primary())
+                                                    .flex_shrink_0()
+                                                    .child(SharedString::from(tc.name.clone())),
+                                            )
+                                            .when_some(summary_opt, |el2, sum| {
+                                                el2.child(
                                                     div()
-                                                        .w(px(6.))
-                                                        .h(px(6.))
-                                                        .rounded(px(99.))
-                                                        .bg(status_color),
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .text_size(text_meta())
+                                                        .text_color(text_muted())
+                                                        .truncate()
+                                                        .child(SharedString::from(sum)),
                                                 )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(10.))
-                                                        .text_color(status_color)
-                                                        .child(status_label),
-                                                ),
-                                        ),
-                                )
-                                .content(
+                                            }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .flex_shrink_0()
+                                            .when_some(open_jobs_cb, |el2, cb| {
+                                                el2.child(
+                                                    Button::new((
+                                                        "tc-open-jobs",
+                                                        msg_ix * 1000 + tc_ix,
+                                                    ))
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(
+                                                        Icon::new(LucideIcon::Terminal)
+                                                            .size(icon_xs())
+                                                            .text_color(text_muted()),
+                                                    )
+                                                    .tooltip("View in Agent Jobs")
+                                                    .on_click(move |_, window, cx| {
+                                                        cx.stop_propagation();
+                                                        cb(window, cx);
+                                                    }),
+                                                )
+                                            })
+                                            .when(has_open_file, |el2| {
+                                                let raw_for_click =
+                                                    raw_file_opt.clone().unwrap_or_default();
+                                                el2.child(
+                                                    Button::new((
+                                                        "tc-open-file",
+                                                        msg_ix * 1000 + tc_ix,
+                                                    ))
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(
+                                                        Icon::new(LucideIcon::ExternalLink)
+                                                            .size(icon_xs())
+                                                            .text_color(text_muted()),
+                                                    )
+                                                    .tooltip("Open file in editor")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            if let (Some(path), Some(cb)) = (
+                                                                this.resolve_tool_file_path(
+                                                                    &raw_for_click,
+                                                                ),
+                                                                this.on_open_file.clone(),
+                                                            ) {
+                                                                cb(path, window, cx);
+                                                            }
+                                                        },
+                                                    )),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .w(px(6.))
+                                                    .h(px(6.))
+                                                    .rounded(px(99.))
+                                                    .bg(status_color),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(text_badge())
+                                                    .text_color(status_color)
+                                                    .child(status_label),
+                                            ),
+                                    ),
+                            );
+
+                            if tc_expanded {
+                                let args_text = tc.arguments_json.clone();
+                                let out_text = tc.output.clone().unwrap_or_default();
+                                col = col.content(
                                     div()
                                         .mt_1()
                                         .rounded(px(6.))
@@ -2703,8 +2848,9 @@ impl AgentChatView {
                                                 .when(!args_text.is_empty(), |el| {
                                                     el.child(
                                                         div()
-                                                            .text_size(px(11.))
-                                                            .font_family("Consolas")
+                                                            .text_size(text_meta())
+                                                            .line_height(relative(1.45))
+                                                            .font_family(mono_font_family())
                                                             .text_color(text_secondary())
                                                             .child(SharedString::from(format!(
                                                                 "args: {args_text}"
@@ -2714,26 +2860,33 @@ impl AgentChatView {
                                                 .when(!out_text.is_empty(), |el| {
                                                     el.child(
                                                         div()
-                                                            .text_size(px(11.))
-                                                            .font_family("Consolas")
-                                                            .text_color(text_muted())
+                                                            .text_size(text_meta())
+                                                            .line_height(relative(1.45))
+                                                            .font_family(mono_font_family())
+                                                            .text_color(text_secondary())
                                                             .child(SharedString::from(out_text)),
                                                     )
                                                 }),
                                         ),
-                                )
-                        },
-                    )),
+                                );
+                            }
+                            col
+                        })),
                 )
             })
             .when_some(msg.markdown_state.as_ref(), |el, md_state| {
                 let weak_cb = cx.entity().downgrade();
                 let weak_lnk = weak_cb.clone();
                 el.child(
-                    TextView::new(md_state)
-                        .stream_fade(true)
-                        .selectable(true)
-                        .code_block_actions(move |cb, _window, _cx| {
+                    div()
+                        .w_full()
+                        .text_size(text_prose())
+                        .line_height(relative(1.55))
+                        .child(
+                            TextView::new(md_state)
+                                .stream_fade(is_actively_streaming)
+                                .selectable(true)
+                                .code_block_actions(move |cb, _window, _cx| {
                             let code = cb.code().to_string();
                             let lang = cb
                                 .lang()
@@ -2769,8 +2922,8 @@ impl AgentChatView {
                                 .child(
                                     Button::new(("cb-copy", hash_id))
                                         .ghost()
-                                        .xsmall()
-                                        .icon(Icon::new(LucideIcon::Copy).size(px(10.5)))
+                                        .small()
+                                        .icon(Icon::new(LucideIcon::Copy).size(icon_xs()))
                                         .tooltip("Copy code")
                                         .on_click(move |_, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
@@ -2781,8 +2934,8 @@ impl AgentChatView {
                                 .child(
                                     Button::new(("cb-insert", hash_id))
                                         .ghost()
-                                        .xsmall()
-                                        .icon(Icon::new(LucideIcon::FileCode).size(px(10.5)))
+                                        .small()
+                                        .icon(Icon::new(LucideIcon::FileCode).size(icon_xs()))
                                         .tooltip("Insert into active editor")
                                         .on_click(move |_, window, cx| {
                                             let w = weak_ins.clone();
@@ -2798,8 +2951,8 @@ impl AgentChatView {
                                     r.child(
                                         Button::new(("cb-run", hash_id))
                                             .ghost()
-                                            .xsmall()
-                                            .icon(Icon::new(LucideIcon::Play).size(px(10.5)))
+                                            .small()
+                                            .icon(Icon::new(LucideIcon::Play).size(icon_xs()))
                                             .tooltip("Run in Agent Jobs")
                                             .on_click(move |_, window, cx| {
                                                 let w = weak_run.clone();
@@ -2823,6 +2976,7 @@ impl AgentChatView {
                             });
                         })
                         .w_full(),
+                        ),
                 )
             })
             // Quiet post-turn utility actions (Copy + Retry on latest response)
@@ -2847,14 +3001,14 @@ impl AgentChatView {
                             .child(
                                 Button::new(("asst-copy", msg_ix))
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(
                                         Icon::new(if is_copied {
                                             LucideIcon::Check
                                         } else {
                                             LucideIcon::Copy
                                         })
-                                        .size(px(11.))
+                                        .size(icon_xs())
                                         .text_color(if is_copied {
                                             success()
                                         } else {
@@ -2874,10 +3028,10 @@ impl AgentChatView {
                                 el2.child(
                                     Button::new(("asst-retry", msg_ix))
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .icon(
                                             Icon::new(LucideIcon::RotateCcw)
-                                                .size(px(11.))
+                                                .size(icon_xs())
                                                 .text_color(text_muted()),
                                         )
                                         .label("Retry")
@@ -2928,7 +3082,7 @@ impl AgentChatView {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(text_meta())
                             .text_color(text_muted())
                             .child(if self.pty_session.is_some() {
                                 "Raw ConPTY View — click here and type to send raw keystrokes"
@@ -2948,8 +3102,8 @@ impl AgentChatView {
                     .bg(bg_rail())
                     .border_1()
                     .border_color(border_subtle())
-                    .font_family("Consolas")
-                    .text_size(px(12.))
+                    .font_family(mono_font_family())
+                    .text_size(text_body())
                     .text_color(text_primary())
                     .children(if lines.is_empty() {
                         vec![div()
@@ -2961,7 +3115,7 @@ impl AgentChatView {
                             .into_iter()
                             .map(|l| {
                                 div()
-                                    .min_h(px(16.))
+                                    .min_h(rems(1.25))
                                     .child(SharedString::from(l))
                                     .into_any_element()
                             })
@@ -3080,9 +3234,61 @@ impl Render for AgentChatView {
             AgentStatus::Failed => (danger(), "Failed"),
         };
 
-        let mut rendered_messages: Vec<gpui_kit::AnyElement> = Vec::with_capacity(self.messages.len());
-        for (ix, msg) in self.messages.iter().enumerate() {
-            rendered_messages.push(self.render_message_card(ix, msg, cx));
+        let hidden_msg_count = self
+            .messages
+            .len()
+            .saturating_sub(self.visible_message_limit);
+        let mut rendered_messages: Vec<gpui_kit::AnyElement> = Vec::with_capacity(
+            self.messages.len().saturating_sub(hidden_msg_count) + usize::from(hidden_msg_count > 0),
+        );
+        if hidden_msg_count > 0 {
+            rendered_messages.push(
+                h_flex()
+                    .w_full()
+                    .justify_center()
+                    .py_1()
+                    .child(
+                        Button::new("chat-load-earlier-msgs")
+                            .secondary()
+                            .small()
+                            .icon(LucideIcon::ChevronUp)
+                            .label(SharedString::from(format!(
+                                "Load earlier messages ({hidden_msg_count} hidden)"
+                            )))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let prev_start = this
+                                    .messages
+                                    .len()
+                                    .saturating_sub(this.visible_message_limit);
+                                this.visible_message_limit =
+                                    this.visible_message_limit.saturating_add(DEFAULT_VISIBLE_CHAT_MESSAGES);
+                                let new_start = this
+                                    .messages
+                                    .len()
+                                    .saturating_sub(this.visible_message_limit);
+                                for ix in new_start..prev_start {
+                                    let needs_md = this
+                                        .messages
+                                        .get(ix)
+                                        .is_some_and(|m| {
+                                            m.role != PersistedMessageRole::User
+                                                && !m.content.is_empty()
+                                                && m.markdown_state.is_none()
+                                        });
+                                    if needs_md {
+                                        let content = this.messages[ix].content.clone();
+                                        let md = create_bounded_markdown_state(&content, cx);
+                                        this.messages[ix].markdown_state = Some(md);
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+        for ix in hidden_msg_count..self.messages.len() {
+            rendered_messages.push(self.render_message_card(ix, &self.messages[ix], cx));
         }
 
         let on_new_task_cb = self.on_new_task.clone();
@@ -3107,10 +3313,10 @@ impl Render for AgentChatView {
             .size_full()
             .min_h_0()
             .bg(bg_canvas())
-            // Single 36px Header Bar
+            // Single 40px Header Bar
             .child(
                 h_flex()
-                    .h(px(36.))
+                    .h(rems(2.5))
                     .px_3()
                     .bg(bg_rail())
                     .border_b_1()
@@ -3129,7 +3335,7 @@ impl Render for AgentChatView {
                                     div()
                                         .id("chat-hdr-spinner")
                                         .flex_shrink_0()
-                                        .child(Spinner::new().xsmall().color(status_color))
+                                        .child(Spinner::new().small().color(status_color))
                                         .into_any_element()
                                 } else {
                                     div()
@@ -3143,7 +3349,7 @@ impl Render for AgentChatView {
                             })
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(text_body())
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(text_primary())
                                     .truncate()
@@ -3158,7 +3364,7 @@ impl Render for AgentChatView {
                                         .bg(bg_surface())
                                         .border_1()
                                         .border_color(border_subtle())
-                                        .text_size(px(10.))
+                                        .text_size(text_badge())
                                         .text_color(status_color)
                                         .flex_shrink_0()
                                         .child(status_text),
@@ -3203,8 +3409,8 @@ impl Render for AgentChatView {
                                         .bg(bg_surface())
                                         .border_1()
                                         .border_color(border_subtle())
-                                        .font_family("Consolas")
-                                        .text_size(px(10.))
+                                        .font_family(mono_font_family())
+                                        .text_size(text_badge())
                                         .text_color(pct_color)
                                         .child(SharedString::from(label)),
                                 )
@@ -3229,7 +3435,7 @@ impl Render for AgentChatView {
                                     el.child(
                                         Button::new("chat-rewind-latest")
                                             .ghost()
-                                            .xsmall()
+                                            .small()
                                             .icon(LucideIcon::RotateCcw)
                                             .label(if self.is_drawer_compact { "" } else { "Rewind" })
                                             .tooltip(SharedString::from(cp_tip))
@@ -3251,7 +3457,7 @@ impl Render for AgentChatView {
                                 if self.is_drawer_compact {
                                     el.child(
                                         Button::new("compact-pty-toggle")
-                                            .xsmall()
+                                            .small()
                                             .with_variant(if is_pty_mode {
                                                 gpui_kit::component::button::ButtonVariant::Secondary
                                             } else {
@@ -3289,7 +3495,7 @@ impl Render for AgentChatView {
                                                     .py_0p5()
                                                     .rounded(px(4.))
                                                     .cursor_pointer()
-                                                    .text_size(px(11.))
+                                                    .text_size(text_meta())
                                                     .font_weight(if !is_pty_mode {
                                                         gpui_kit::FontWeight::MEDIUM
                                                     } else {
@@ -3319,7 +3525,7 @@ impl Render for AgentChatView {
                                                     .py_0p5()
                                                     .rounded(px(4.))
                                                     .cursor_pointer()
-                                                    .text_size(px(11.))
+                                                    .text_size(text_meta())
                                                     .font_weight(if is_pty_mode {
                                                         gpui_kit::FontWeight::MEDIUM
                                                     } else {
@@ -3359,14 +3565,14 @@ impl Render for AgentChatView {
                                 el.child(
                                     Button::new("chat-hdr-accounts-quota")
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .icon(
                                             Icon::new(if all_exh {
                                                 LucideIcon::ShieldAlert
                                             } else {
                                                 LucideIcon::Gauge
                                             })
-                                            .size(px(12.))
+                                            .size(icon_sm())
                                             .text_color(if all_exh {
                                                 danger()
                                             } else {
@@ -3379,11 +3585,38 @@ impl Render for AgentChatView {
                                         }),
                                 )
                             })
+                            // Quick External History & Project Context Import button (always visible, even on fresh projects)
+                            .when_some(self.on_open_external_history.clone(), |el, ext_cb| {
+                                let pctx = self.project_context_count;
+                                el.child(
+                                    Button::new("drawer-import-external-history")
+                                        .small()
+                                        .with_variant(if pctx > 0 {
+                                            gpui_kit::component::button::ButtonVariant::Secondary
+                                        } else {
+                                            gpui_kit::component::button::ButtonVariant::Ghost
+                                        })
+                                        .icon(
+                                            Icon::new(LucideIcon::Clock)
+                                                .size(icon_sm())
+                                                .text_color(if pctx > 0 {
+                                                    accent()
+                                                } else {
+                                                    text_muted()
+                                                }),
+                                        )
+                                        .when(pctx > 0, |b| b.label(format!("{pctx} ctx")))
+                                        .tooltip("Import chat history & project context from Antigravity, Cursor, Codex, Claude… (Ctrl+Alt+H)")
+                                        .on_click(move |_, window, cx| {
+                                            ext_cb(window, cx);
+                                        }),
+                                )
+                            })
                             // Quick Recent Conversations Switcher (Sidebar)
                             .when(!self.recent_tasks.is_empty(), |el| {
                                 el.child(
                                     Button::new("drawer-task-history")
-                                        .xsmall()
+                                        .small()
                                         .with_variant(if self.history_picker_open {
                                             gpui_kit::component::button::ButtonVariant::Secondary
                                         } else {
@@ -3404,7 +3637,7 @@ impl Render for AgentChatView {
                             .child(
                                 Button::new("drawer-new-task")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(LucideIcon::Plus)
                                     .tooltip("New Conversation")
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -3421,7 +3654,7 @@ impl Render for AgentChatView {
                                 el.child(
                                     Button::new("drawer-expand-hub")
                                         .ghost()
-                                        .xsmall()
+                                        .small()
                                         .icon(LucideIcon::Maximize2)
                                         .tooltip("Open Mission Control (Ctrl+Shift+A)")
                                         .on_click(move |_, window, cx| {
@@ -3458,7 +3691,7 @@ impl Render for AgentChatView {
                                 .justify_between()
                                 .child(
                                     div()
-                                        .text_size(px(11.))
+                                        .text_size(text_meta())
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(text_muted())
                                         .child("Recent conversations"),
@@ -3466,8 +3699,8 @@ impl Render for AgentChatView {
                                 .child(
                                     Button::new("hist-close")
                                         .ghost()
-                                        .xsmall()
-                                        .icon(Icon::new(LucideIcon::X).size(px(11.)))
+                                        .small()
+                                        .icon(Icon::new(LucideIcon::X).size(icon_xs()))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.history_picker_open = false;
                                             cx.notify();
@@ -3533,7 +3766,7 @@ impl Render for AgentChatView {
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_size(text_body())
                                                         .text_color(text_primary())
                                                         .truncate()
                                                         .child(SharedString::from(item.title.clone())),
@@ -3546,14 +3779,14 @@ impl Render for AgentChatView {
                                                 .flex_shrink_0()
                                                 .child(
                                                     div()
-                                                        .text_size(px(10.))
+                                                        .text_size(text_badge())
                                                         .text_color(text_muted())
                                                         .child(SharedString::from(meta)),
                                                 )
                                                 .when(is_cur, |el| {
                                                     el.child(
                                                         Icon::new(LucideIcon::Check)
-                                                            .size(px(11.))
+                                                            .size(icon_xs())
                                                             .text_color(accent()),
                                                     )
                                                 })
@@ -3561,10 +3794,10 @@ impl Render for AgentChatView {
                                                     el.child(
                                                         Button::new(("hist-del", ix))
                                                             .ghost()
-                                                            .xsmall()
+                                                            .small()
                                                             .icon(
                                                                 Icon::new(LucideIcon::Trash)
-                                                                    .size(px(10.5))
+                                                                    .size(icon_xs())
                                                                     .text_color(text_muted()),
                                                             )
                                                             .tooltip("Delete conversation")
@@ -3602,19 +3835,19 @@ impl Render for AgentChatView {
                                             .items_center()
                                             .child(
                                                 Icon::new(LucideIcon::Clock)
-                                                    .size(px(11.))
+                                                    .size(icon_xs())
                                                     .text_color(text_muted()),
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(11.))
+                                                    .text_size(text_meta())
                                                     .text_color(text_secondary())
                                                     .child("Import from Antigravity, Codex, Cursor, ChatGPT…"),
                                             ),
                                     )
                                     .child(
                                         Icon::new(LucideIcon::ChevronRight)
-                                            .size(px(11.))
+                                            .size(icon_xs())
                                             .text_color(text_muted()),
                                     ),
                             )
@@ -3681,7 +3914,7 @@ impl Render for AgentChatView {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(text_meta())
                                             .text_color(text_muted())
                                             .truncate()
                                             .child(SharedString::from(empty_subtitle)),
@@ -3697,7 +3930,7 @@ impl Render for AgentChatView {
                                             div()
                                                 .px_1p5()
                                                 .pb_0p5()
-                                                .text_size(px(11.))
+                                                .text_size(text_meta())
                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                 .text_color(text_muted())
                                                 .child("Recent"),
@@ -3753,7 +3986,7 @@ impl Render for AgentChatView {
                                                                 div()
                                                                     .flex_1()
                                                                     .min_w_0()
-                                                                    .text_xs()
+                                                                    .text_size(text_body())
                                                                     .text_color(text_secondary())
                                                                     .truncate()
                                                                     .child(SharedString::from(
@@ -3768,7 +4001,7 @@ impl Render for AgentChatView {
                                                             .flex_shrink_0()
                                                             .child(
                                                                 div()
-                                                                    .text_size(px(10.))
+                                                                    .text_size(text_badge())
                                                                     .text_color(text_muted())
                                                                     .child(SharedString::from(age)),
                                                             )
@@ -3779,10 +4012,10 @@ impl Render for AgentChatView {
                                                                         ix,
                                                                     ))
                                                                     .ghost()
-                                                                    .xsmall()
+                                                                    .small()
                                                                     .icon(
                                                                         Icon::new(LucideIcon::Trash)
-                                                                            .size(px(10.))
+                                                                            .size(icon_xs())
                                                                             .text_color(
                                                                                 text_muted(),
                                                                             ),
@@ -3820,7 +4053,7 @@ impl Render for AgentChatView {
                                             div()
                                                 .px_1p5()
                                                 .pb_0p5()
-                                                .text_size(px(11.))
+                                                .text_size(text_meta())
                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                 .text_color(text_muted())
                                                 .child("Suggestions"),
@@ -3851,12 +4084,12 @@ impl Render for AgentChatView {
                                                     }))
                                                     .child(
                                                         Icon::new(icon)
-                                                            .size(px(12.))
+                                                            .size(icon_sm())
                                                             .text_color(text_muted()),
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_xs()
+                                                            .text_size(text_body())
                                                             .text_color(text_secondary())
                                                             .truncate()
                                                             .child(prompt),
@@ -3894,12 +4127,12 @@ impl Render for AgentChatView {
                                                     .flex_1()
                                                     .child(
                                                         Icon::new(LucideIcon::Clock)
-                                                            .size(px(12.))
+                                                            .size(icon_sm())
                                                             .text_color(text_muted()),
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_xs()
+                                                            .text_size(text_body())
                                                             .text_color(text_secondary())
                                                             .truncate()
                                                             .child("Import chat history from Antigravity, ChatGPT, Cursor…"),
@@ -3907,7 +4140,7 @@ impl Render for AgentChatView {
                                             )
                                             .child(
                                                 Icon::new(LucideIcon::ChevronRight)
-                                                    .size(px(11.))
+                                                    .size(icon_xs())
                                                     .text_color(text_muted()),
                                             ),
                                     )
@@ -3999,7 +4232,7 @@ impl Render for AgentChatView {
                                                         .id("stream-activity-spinner")
                                                         .flex_shrink_0()
                                                         .child(
-                                                            Spinner::new().xsmall().color(accent()),
+                                                            Spinner::new().small().color(accent()),
                                                         )
                                                         .into_any_element()
                                                 })
@@ -4007,7 +4240,7 @@ impl Render for AgentChatView {
                                                     div()
                                                         .flex_1()
                                                         .min_w_0()
-                                                        .text_xs()
+                                                        .text_size(text_body())
                                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                         .text_color(if is_waiting_perm {
                                                             warning()
@@ -4031,9 +4264,9 @@ impl Render for AgentChatView {
                                 .child(
                                     h_flex()
                                         .id("chat-jump-bottom-btn")
-                                        .h(px(26.))
-                                        .px_2p5()
-                                        .gap_1()
+                                        .h(rems(2.))
+                                        .px_3()
+                                        .gap_1p5()
                                         .rounded(px(99.))
                                         .bg(bg_elevated())
                                         .border_1()
@@ -4053,12 +4286,12 @@ impl Render for AgentChatView {
                                         }))
                                         .child(
                                             Icon::new(LucideIcon::ArrowDown)
-                                                .size(px(11.))
+                                                .size(icon_xs())
                                                 .text_color(text_primary()),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(10.5))
+                                                .text_size(text_meta())
                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                 .text_color(text_primary())
                                                 .child("Latest"),
@@ -4113,7 +4346,7 @@ impl Render for AgentChatView {
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_size(text_body())
                                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                         .text_color(warning())
                                                         .truncate()
@@ -4126,7 +4359,7 @@ impl Render for AgentChatView {
                                         .when(!perm.description.trim().is_empty(), |el| {
                                             el.child(
                                                 div()
-                                                    .text_size(px(11.))
+                                                    .text_size(text_meta())
                                                     .text_color(text_secondary())
                                                     .child(SharedString::from(
                                                         perm.description.clone(),
@@ -4142,8 +4375,8 @@ impl Render for AgentChatView {
                                                     .p_1p5()
                                                     .rounded(px(4.))
                                                     .bg(bg_canvas())
-                                                    .font_family("Consolas")
-                                                    .text_size(px(10.5))
+                                                    .font_family(mono_font_family())
+                                                    .text_size(text_meta())
                                                     .text_color(text_muted())
                                                     .child(SharedString::from(
                                                         perm.arguments_json.clone(),
@@ -4157,7 +4390,7 @@ impl Render for AgentChatView {
                                                 .child(
                                                     Button::new(("perm-reject", ix))
                                                         .danger()
-                                                        .xsmall()
+                                                        .small()
                                                         .label("Reject")
                                                         .on_click(cx.listener(
                                                             move |this, _, window, cx| {
@@ -4183,7 +4416,7 @@ impl Render for AgentChatView {
                                                 .child(
                                                     Button::new(("perm-always", ix))
                                                         .secondary()
-                                                        .xsmall()
+                                                        .small()
                                                         .label("Always")
                                                         .on_click(cx.listener(
                                                             move |this, _, window, cx| {
@@ -4209,7 +4442,7 @@ impl Render for AgentChatView {
                                                 .child(
                                                     Button::new(("perm-once", ix))
                                                         .primary()
-                                                        .xsmall()
+                                                        .small()
                                                         .label("Approve")
                                                         .on_click(cx.listener(
                                                             move |this, _, window, cx| {
@@ -4257,7 +4490,7 @@ impl Render for AgentChatView {
                                     .justify_between()
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(text_meta())
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(text_secondary())
                                             .child(format!(
@@ -4268,8 +4501,8 @@ impl Render for AgentChatView {
                                     .child(
                                         Button::new("chat-cp-close")
                                             .ghost()
-                                            .xsmall()
-                                            .icon(Icon::new(LucideIcon::X).size(px(11.)))
+                                            .small()
+                                            .icon(Icon::new(LucideIcon::X).size(icon_xs()))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.checkpoints_picker_open = false;
                                                 cx.notify();
@@ -4311,14 +4544,14 @@ impl Render for AgentChatView {
                                                         .flex_1()
                                                         .child(
                                                             div()
-                                                                .font_family("Consolas")
-                                                                .text_size(px(10.))
+                                                                .font_family(mono_font_family())
+                                                                .text_size(text_badge())
                                                                 .text_color(accent())
                                                                 .child(format!("T{}", cp.turn_index)),
                                                         )
                                                         .child(
                                                             div()
-                                                                .text_size(px(11.))
+                                                                .text_size(text_meta())
                                                                 .text_color(text_primary())
                                                                 .truncate()
                                                                 .child(SharedString::from(cp.label)),
@@ -4326,7 +4559,7 @@ impl Render for AgentChatView {
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(10.))
+                                                        .text_size(text_badge())
                                                         .text_color(text_muted())
                                                         .child("Restore"),
                                                 )
@@ -4376,12 +4609,12 @@ impl Render for AgentChatView {
                                             } else {
                                                 LucideIcon::ChevronRight
                                             })
-                                            .size(px(11.))
+                                            .size(icon_xs())
                                             .text_color(text_muted()),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(11.))
+                                                .text_size(text_meta())
                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                 .text_color(text_primary())
                                                 .child(SharedString::from(format!(
@@ -4422,7 +4655,7 @@ impl Render for AgentChatView {
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(11.))
+                                                        .text_size(text_meta())
                                                         .text_color(text_col)
                                                         .truncate()
                                                         .child(SharedString::from(st.title)),
@@ -4464,12 +4697,12 @@ impl Render for AgentChatView {
                                     } else {
                                         LucideIcon::ChevronRight
                                     })
-                                    .size(px(11.))
+                                    .size(icon_xs())
                                     .text_color(text_muted()),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.))
+                                        .text_size(text_meta())
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(text_primary())
                                         .child(SharedString::from(format!(
@@ -4517,7 +4750,7 @@ impl Render for AgentChatView {
                                                         }))
                                                         .child(
                                                             div()
-                                                                .text_size(px(11.))
+                                                                .text_size(text_meta())
                                                                 .font_weight(
                                                                     gpui_kit::FontWeight::MEDIUM,
                                                                 )
@@ -4529,7 +4762,7 @@ impl Render for AgentChatView {
                                                         )
                                                         .child(
                                                             div()
-                                                                .text_size(px(10.))
+                                                                .text_size(text_badge())
                                                                 .text_color(text_muted())
                                                                 .child(if is_open {
                                                                     "Hide"
@@ -4546,7 +4779,7 @@ impl Render for AgentChatView {
                                                             .pt_1()
                                                             .border_t_1()
                                                             .border_color(border_subtle())
-                                                            .text_size(px(11.))
+                                                            .text_size(text_meta())
                                                             .text_color(text_secondary())
                                                             .child(SharedString::from(art_content)),
                                                     )
@@ -4603,7 +4836,7 @@ impl Render for AgentChatView {
                                             } else {
                                                 LucideIcon::ChevronRight
                                             })
-                                            .size(px(11.))
+                                            .size(icon_xs())
                                             .text_color(text_muted()),
                                         )
                                         .child(
@@ -4613,7 +4846,7 @@ impl Render for AgentChatView {
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(11.))
+                                                .text_size(text_meta())
                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                 .text_color(text_primary())
                                                 .child(SharedString::from(format!(
@@ -4624,8 +4857,8 @@ impl Render for AgentChatView {
                                         .when(adds > 0, |r| {
                                             r.child(
                                                 div()
-                                                    .font_family("Consolas")
-                                                    .text_size(px(10.5))
+                                                    .font_family(mono_font_family())
+                                                    .text_size(text_meta())
                                                     .text_color(success())
                                                     .child(format!("+{adds}")),
                                             )
@@ -4633,8 +4866,8 @@ impl Render for AgentChatView {
                                         .when(dels > 0, |r| {
                                             r.child(
                                                 div()
-                                                    .font_family("Consolas")
-                                                    .text_size(px(10.5))
+                                                    .font_family(mono_font_family())
+                                                    .text_size(text_meta())
                                                     .text_color(danger())
                                                     .child(format!("-{dels}")),
                                             )
@@ -4649,10 +4882,10 @@ impl Render for AgentChatView {
                                             r.child(
                                                 Button::new("chat-changed-rewind")
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .icon(
                                                         Icon::new(LucideIcon::RotateCcw)
-                                                            .size(px(10.5)),
+                                                            .size(icon_xs()),
                                                     )
                                                     .label("Undo")
                                                     .tooltip("Rewind to checkpoint")
@@ -4673,7 +4906,7 @@ impl Render for AgentChatView {
                                             r.child(
                                                 Button::new("chat-changed-diff")
                                                     .ghost()
-                                                    .xsmall()
+                                                    .small()
                                                     .label("Diff")
                                                     .tooltip("Open Source Control diff view")
                                                     .on_click(move |_, window, cx| {
@@ -4730,7 +4963,7 @@ impl Render for AgentChatView {
                                                         )
                                                         .child(
                                                             div()
-                                                                .text_size(px(11.))
+                                                                .text_size(text_meta())
                                                                 .text_color(text_primary())
                                                                 .flex_shrink_0()
                                                                 .child(SharedString::from(
@@ -4740,7 +4973,7 @@ impl Render for AgentChatView {
                                                         .when(!dir.is_empty(), |d| {
                                                             d.child(
                                                                 div()
-                                                                    .text_size(px(10.))
+                                                                    .text_size(text_badge())
                                                                     .text_color(text_muted())
                                                                     .truncate()
                                                                     .child(SharedString::from(
@@ -4761,12 +4994,12 @@ impl Render for AgentChatView {
                                                                     fix,
                                                                 ))
                                                                 .ghost()
-                                                                .xsmall()
+                                                                .small()
                                                                 .icon(
                                                                     Icon::new(
                                                                         LucideIcon::RotateCcw,
                                                                     )
-                                                                    .size(px(10.))
+                                                                    .size(icon_xs())
                                                                     .text_color(text_muted()),
                                                                 )
                                                                 .tooltip("Undo changes to this file")
@@ -4784,8 +5017,8 @@ impl Render for AgentChatView {
                                                         })
                                                         .child(
                                                             div()
-                                                                .font_family("Consolas")
-                                                                .text_size(px(10.))
+                                                                .font_family(mono_font_family())
+                                                                .text_size(text_badge())
                                                                 .font_weight(
                                                                     gpui_kit::FontWeight::SEMIBOLD,
                                                                 )
@@ -4821,7 +5054,7 @@ impl Render for AgentChatView {
                                 .border_color(border_strong())
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(text_meta())
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(text_secondary())
                                         .child(format!(
@@ -4849,7 +5082,7 @@ impl Render for AgentChatView {
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .text_size(px(11.))
+                                                .text_size(text_meta())
                                                 .text_color(text_primary())
                                                 .truncate()
                                                 .child(SharedString::from(preview)),
@@ -4861,7 +5094,7 @@ impl Render for AgentChatView {
                                                 .child(
                                                     Button::new(("queue-steer", ix))
                                                         .secondary()
-                                                        .xsmall()
+                                                        .small()
                                                         .label("Steer Now")
                                                         .on_click(cx.listener(move |this, _, window, cx| {
                                                             this.steer_queued_prompt(ix, window, cx);
@@ -4870,8 +5103,8 @@ impl Render for AgentChatView {
                                                 .child(
                                                     Button::new(("queue-rm", ix))
                                                         .ghost()
-                                                        .xsmall()
-                                                        .icon(Icon::new(LucideIcon::X).size(px(10.)))
+                                                        .small()
+                                                        .icon(Icon::new(LucideIcon::X).size(icon_xs()))
                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                             if ix < this.queued_prompts.len() {
                                                                 this.queued_prompts.remove(ix);
@@ -4902,8 +5135,8 @@ impl Render for AgentChatView {
                                         let label_desc = spec.description.clone();
                                         h_flex()
                                             .id(("slash-cmd-item", ix))
-                                            .h(px(28.))
-                                            .px_2()
+                                            .h(rems(2.125))
+                                            .px_2p5()
                                             .rounded(px(5.))
                                             .gap_2()
                                             .items_center()
@@ -4915,8 +5148,8 @@ impl Render for AgentChatView {
                                             }))
                                             .child(
                                                 div()
-                                                    .font_family("Consolas")
-                                                    .text_xs()
+                                                    .font_family(mono_font_family())
+                                                    .text_size(text_body())
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(accent())
                                                     .flex_shrink_0()
@@ -4926,7 +5159,7 @@ impl Render for AgentChatView {
                                                 div()
                                                     .flex_1()
                                                     .min_w_0()
-                                                    .text_size(px(11.))
+                                                    .text_size(text_meta())
                                                     .text_color(text_muted())
                                                     .truncate()
                                                     .child(SharedString::from(label_desc)),
@@ -4983,8 +5216,8 @@ impl Render for AgentChatView {
                                                 h_flex()
                                                     .id(("at-mention-item", ix))
                                                     .relative()
-                                                    .h(px(28.))
-                                                    .px_2()
+                                                    .h(rems(2.125))
+                                                    .px_2p5()
                                                     .rounded(px(5.))
                                                     .gap_2()
                                                     .items_center()
@@ -5013,7 +5246,7 @@ impl Render for AgentChatView {
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_xs()
+                                                            .text_size(text_body())
                                                             .font_weight(if is_sel {
                                                                 gpui_kit::FontWeight::MEDIUM
                                                             } else {
@@ -5028,7 +5261,7 @@ impl Render for AgentChatView {
                                                             div()
                                                                 .flex_1()
                                                                 .min_w_0()
-                                                                .text_size(px(11.))
+                                                                .text_size(text_meta())
                                                                 .text_color(text_muted())
                                                                 .truncate()
                                                                 .child(SharedString::from(dir)),
@@ -5048,7 +5281,7 @@ impl Render for AgentChatView {
                                         .justify_between()
                                         .child(
                                             div()
-                                                .text_size(px(10.))
+                                                .text_size(text_badge())
                                                 .text_color(text_muted())
                                                 .child("↑↓ navigate · Enter/Tab attach · Esc dismiss"),
                                         ),
@@ -5084,7 +5317,7 @@ impl Render for AgentChatView {
                                                         div()
                                                             .px_2()
                                                             .py_2()
-                                                            .text_size(px(11.))
+                                                            .text_size(text_meta())
                                                             .text_color(text_muted())
                                                             .child("No coding agents ready. Install a CLI (agy, claude, codex) or add an API provider in Settings."),
                                                     )
@@ -5145,7 +5378,7 @@ impl Render for AgentChatView {
                                                                 )
                                                                 .child(
                                                                     div()
-                                                                        .text_xs()
+                                                                        .text_size(text_body())
                                                                         .font_weight(if is_sel {
                                                                             gpui_kit::FontWeight::MEDIUM
                                                                         } else {
@@ -5175,8 +5408,8 @@ impl Render for AgentChatView {
                                                                             .py_0p5()
                                                                             .rounded(px(4.))
                                                                             .bg(bg_rail())
-                                                                            .font_family("Consolas")
-                                                                            .text_size(px(9.5))
+                                                                            .font_family(mono_font_family())
+                                                                            .text_size(text_badge())
                                                                             .text_color(qc)
                                                                             .child(format!("{pct}%")),
                                                                     )
@@ -5188,7 +5421,7 @@ impl Render for AgentChatView {
                                                                             .py_0p5()
                                                                             .rounded(px(4.))
                                                                             .bg(bg_rail())
-                                                                            .text_size(px(9.5))
+                                                                            .text_size(text_badge())
                                                                             .text_color(text_muted())
                                                                             .child(tier),
                                                                     )
@@ -5196,7 +5429,7 @@ impl Render for AgentChatView {
                                                                 .when(is_sel, |el| {
                                                                     el.child(
                                                                         Icon::new(LucideIcon::Check)
-                                                                            .size(px(12.))
+                                                                            .size(icon_sm())
                                                                             .text_color(accent()),
                                                                     )
                                                                 }),
@@ -5223,7 +5456,7 @@ impl Render for AgentChatView {
                                                             }))
                                                             .child(
                                                                 div()
-                                                                    .text_size(px(10.5))
+                                                                    .text_size(text_meta())
                                                                     .text_color(text_muted())
                                                                     .child(format!("Unavailable ({unavail_count})")),
                                                             )
@@ -5233,7 +5466,7 @@ impl Render for AgentChatView {
                                                                 } else {
                                                                     LucideIcon::ChevronRight
                                                                 })
-                                                                .size(px(11.))
+                                                                .size(icon_xs())
                                                                 .text_color(text_muted()),
                                                             ),
                                                     )
@@ -5270,7 +5503,7 @@ impl Render for AgentChatView {
                                                                         )
                                                                         .child(
                                                                             div()
-                                                                                .text_xs()
+                                                                                .text_size(text_body())
                                                                                 .text_color(text_muted())
                                                                                 .truncate()
                                                                                 .child(SharedString::from(clean_name)),
@@ -5278,7 +5511,7 @@ impl Render for AgentChatView {
                                                                 )
                                                                 .child(
                                                                     div()
-                                                                        .text_size(px(10.))
+                                                                        .text_size(text_badge())
                                                                         .text_color(text_muted())
                                                                         .flex_shrink_0()
                                                                         .child(hint),
@@ -5336,7 +5569,7 @@ impl Render for AgentChatView {
                                                             let lbl = snap.account_label.clone();
                                                             let cb = sw_cb.clone();
                                                             Button::new(("picker-sw-acc", aix))
-                                                                .xsmall()
+                                                                .small()
                                                                 .with_variant(if is_act {
                                                                     gpui_kit::component::button::ButtonVariant::Primary
                                                                 } else {
@@ -5375,12 +5608,12 @@ impl Render for AgentChatView {
                                                         .flex_1()
                                                         .child(
                                                             Icon::new(LucideIcon::User)
-                                                                .size(px(11.))
+                                                                .size(icon_xs())
                                                                 .text_color(text_muted()),
                                                         )
                                                         .child(
                                                             div()
-                                                                .text_size(px(10.5))
+                                                                .text_size(text_meta())
                                                                 .text_color(text_secondary())
                                                                 .truncate()
                                                                 .child(SharedString::from(
@@ -5392,7 +5625,7 @@ impl Render for AgentChatView {
                                                     el.child(
                                                         Button::new("picker-open-accounts")
                                                             .ghost()
-                                                            .xsmall()
+                                                            .small()
                                                             .icon(LucideIcon::Gauge)
                                                             .label("Accounts & Quota")
                                                             .on_click(cx.listener(
@@ -5444,14 +5677,14 @@ impl Render for AgentChatView {
                                         .justify_between()
                                         .child(
                                             div()
-                                                .text_size(px(11.))
+                                                .text_size(text_meta())
                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                 .text_color(text_muted())
                                                 .child("Model"),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(10.))
+                                                .text_size(text_badge())
                                                 .text_color(text_muted())
                                                 .child(SharedString::from(format!(
                                                     "{} available",
@@ -5499,7 +5732,7 @@ impl Render for AgentChatView {
                                                         ))
                                                         .child(
                                                             div()
-                                                                .text_xs()
+                                                                .text_size(text_body())
                                                                 .font_weight(if auto_selected {
                                                                     gpui_kit::FontWeight::SEMIBOLD
                                                                 } else {
@@ -5511,7 +5744,7 @@ impl Render for AgentChatView {
                                                         .when(auto_selected, |row| {
                                                             row.child(
                                                                 Icon::new(LucideIcon::Check)
-                                                                    .size(px(12.))
+                                                                    .size(icon_sm())
                                                                     .text_color(accent()),
                                                             )
                                                         }),
@@ -5565,7 +5798,7 @@ impl Render for AgentChatView {
                                                                 div()
                                                                     .min_w_0()
                                                                     .flex_1()
-                                                                    .text_xs()
+                                                                    .text_size(text_body())
                                                                     .font_weight(if is_sel {
                                                                         gpui_kit::FontWeight::SEMIBOLD
                                                                     } else {
@@ -5598,8 +5831,8 @@ impl Render for AgentChatView {
                                                                                 .py_0p5()
                                                                                 .rounded(px(4.))
                                                                                 .bg(bg_rail())
-                                                                                .font_family("Consolas")
-                                                                                .text_size(px(9.5))
+                                                                                .font_family(mono_font_family())
+                                                                                .text_size(text_badge())
                                                                                 .text_color(col)
                                                                                 .child(format!("{pct}%")),
                                                                         )
@@ -5607,7 +5840,7 @@ impl Render for AgentChatView {
                                                                     .when(is_sel, |r| {
                                                                         r.child(
                                                                             Icon::new(LucideIcon::Check)
-                                                                                .size(px(12.))
+                                                                                .size(icon_sm())
                                                                                 .text_color(accent()),
                                                                         )
                                                                     }),
@@ -5669,12 +5902,12 @@ impl Render for AgentChatView {
                                             .flex_1()
                                             .child(
                                                 Icon::new(LucideIcon::ShieldAlert)
-                                                    .size(px(12.))
+                                                    .size(icon_sm())
                                                     .text_color(danger()),
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(10.5))
+                                                    .text_size(text_meta())
                                                     .text_color(danger())
                                                     .truncate()
                                                     .child(SharedString::from(banner_text)),
@@ -5684,7 +5917,7 @@ impl Render for AgentChatView {
                                         el2.child(
                                             Button::new("chat-quota-switch-btn")
                                                 .secondary()
-                                                .xsmall()
+                                                .small()
                                                 .label("Switch")
                                                 .on_click(move |_, window, cx| {
                                                     cb(Some(prov), window, cx);
@@ -5705,6 +5938,58 @@ impl Render for AgentChatView {
                             .pt_2()
                             .pb_1p5()
                             .gap_1p5()
+                            // Active persistent project imported context pill (auto-injected into every new chat)
+                            .when(self.project_context_count > 0, |el| {
+                                let cnt = self.project_context_count;
+                                let ext_cb = self.on_open_external_history.clone();
+                                el.child(
+                                    h_flex()
+                                        .id("composer-proj-ctx-pill")
+                                        .px_2()
+                                        .py_1()
+                                        .gap_1p5()
+                                        .rounded(px(5.))
+                                        .bg(accent_bg())
+                                        .border_1()
+                                        .border_color(border_strong())
+                                        .items_center()
+                                        .justify_between()
+                                        .cursor_pointer()
+                                        .on_click(move |_, window, cx| {
+                                            if let Some(ref cb) = ext_cb {
+                                                cb(window, cx);
+                                            }
+                                        })
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .min_w_0()
+                                                .child(
+                                                    Icon::new(LucideIcon::BookOpen)
+                                                        .size(icon_xs())
+                                                        .text_color(accent()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(text_meta())
+                                                        .text_color(text_primary())
+                                                        .truncate()
+                                                        .child(format!(
+                                                            "Project Context active: {cnt} imported chat{} (auto-loaded)",
+                                                            if cnt == 1 { "" } else { "s" }
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(text_badge())
+                                                .text_color(accent())
+                                                .flex_shrink_0()
+                                                .child("Manage"),
+                                        ),
+                                )
+                            })
                             // Attached external conversation context chips inside composer card
                             .when(!self.attached_contexts.is_empty(), |el| {
                                 el.child(
@@ -5730,12 +6015,12 @@ impl Render for AgentChatView {
                                                 .items_center()
                                                 .child(
                                                     Icon::new(LucideIcon::Clock)
-                                                        .size(px(10.5))
+                                                        .size(icon_xs())
                                                         .text_color(accent()),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(9.5))
+                                                        .text_size(text_badge())
                                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                         .text_color(text_secondary())
                                                         .child(badge),
@@ -5743,22 +6028,22 @@ impl Render for AgentChatView {
                                                 .child(
                                                     div()
                                                         .max_w(px(145.))
-                                                        .text_size(px(10.5))
+                                                        .text_size(text_meta())
                                                         .text_color(text_primary())
                                                         .truncate()
                                                         .child(SharedString::from(title)),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(9.5))
+                                                        .text_size(text_badge())
                                                         .text_color(text_muted())
                                                         .child(SharedString::from(meta)),
                                                 )
                                                 .child(
                                                     Button::new(("rm-ctx-att", ix))
                                                         .ghost()
-                                                        .xsmall()
-                                                        .icon(Icon::new(LucideIcon::X).size(px(10.)))
+                                                        .small()
+                                                        .icon(Icon::new(LucideIcon::X).size(icon_xs()))
                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                             this.remove_external_context(&cid, cx);
                                                         })),
@@ -5799,7 +6084,7 @@ impl Render for AgentChatView {
                                                 .child(
                                                     div()
                                                         .max_w(px(120.))
-                                                        .text_size(px(10.5))
+                                                        .text_size(text_meta())
                                                         .text_color(text_primary())
                                                         .truncate()
                                                         .child(SharedString::from(label)),
@@ -5807,8 +6092,8 @@ impl Render for AgentChatView {
                                                 .child(
                                                     Button::new(("rm-img-att", ix))
                                                         .ghost()
-                                                        .xsmall()
-                                                        .icon(Icon::new(LucideIcon::X).size(px(10.)))
+                                                        .small()
+                                                        .icon(Icon::new(LucideIcon::X).size(icon_xs()))
                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                             if ix < this.attached_images.len() {
                                                                 this.attached_images.remove(ix);
@@ -5863,17 +6148,17 @@ impl Render for AgentChatView {
                                                 }))
                                                 .child(
                                                     Icon::new(LucideIcon::Plus)
-                                                        .size(px(10.))
+                                                        .size(icon_xs())
                                                         .text_color(text_muted()),
                                                 )
                                                 .child(
                                                     Icon::new(ficon)
-                                                        .size(px(11.))
+                                                        .size(icon_xs())
                                                         .text_color(fcolor),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(10.5))
+                                                        .text_size(text_meta())
                                                         .text_color(text_secondary())
                                                         .max_w(px(160.))
                                                         .truncate()
@@ -5902,20 +6187,20 @@ impl Render for AgentChatView {
                                                 .items_center()
                                                 .child(
                                                     Icon::new(ficon)
-                                                        .size(px(11.))
+                                                        .size(icon_xs())
                                                         .text_color(fcolor),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(11.))
+                                                        .text_size(text_meta())
                                                         .text_color(text_primary())
                                                         .child(SharedString::from(label)),
                                                 )
                                                 .child(
                                                     Button::new(("rm-att", ix))
                                                         .ghost()
-                                                        .xsmall()
-                                                        .icon(Icon::new(LucideIcon::X).size(px(10.)))
+                                                        .small()
+                                                        .icon(Icon::new(LucideIcon::X).size(icon_xs()))
                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                             if ix < this.attached_files.len() {
                                                                 this.attached_files.remove(ix);
@@ -6045,10 +6330,10 @@ impl Render for AgentChatView {
                                             .child(
                                                 h_flex()
                                                     .id("agent-mode-pill")
-                                                    .h(px(24.))
-                                                    .px_2()
-                                                    .gap_1()
-                                                    .rounded(px(5.))
+                                                    .h(rems(1.875))
+                                                    .px_2p5()
+                                                    .gap_1p5()
+                                                    .rounded(px(6.))
                                                     .bg(if self.interaction_mode == AgentInteractionMode::Agent {
                                                         bg_surface()
                                                     } else {
@@ -6064,7 +6349,7 @@ impl Render for AgentChatView {
                                                     }))
                                                     .child(
                                                         div()
-                                                            .text_size(px(11.))
+                                                            .text_size(text_meta())
                                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                             .text_color(match self.interaction_mode {
                                                                 AgentInteractionMode::Agent => text_secondary(),
@@ -6078,15 +6363,15 @@ impl Render for AgentChatView {
                                             .child(
                                                 h_flex()
                                                     .id("agent-profile-btn")
-                                                    .h(px(24.))
+                                                    .h(rems(1.875))
                                                     .max_w(if self.is_drawer_compact {
-                                                        px(136.)
+                                                        rems(11.)
                                                     } else {
-                                                        px(210.)
+                                                        rems(15.)
                                                     })
-                                                    .px_2()
+                                                    .px_2p5()
                                                     .gap_1p5()
-                                                    .rounded(px(5.))
+                                                    .rounded(px(6.))
                                                     .bg(if self.profile_picker_open {
                                                         bg_elevated()
                                                     } else {
@@ -6119,7 +6404,7 @@ impl Render for AgentChatView {
                                                         div()
                                                             .min_w_0()
                                                             .flex_1()
-                                                            .text_size(px(11.))
+                                                            .text_size(text_meta())
                                                             .text_color(text_primary())
                                                             .truncate()
                                                             .child(SharedString::from(profile_name)),
@@ -6128,7 +6413,7 @@ impl Render for AgentChatView {
                                                         el.when_some(profile_tier, |el, tier| {
                                                             el.child(
                                                                 div()
-                                                                    .text_size(px(10.))
+                                                                    .text_size(text_badge())
                                                                     .text_color(text_muted())
                                                                     .flex_shrink_0()
                                                                     .child(tier),
@@ -6137,7 +6422,7 @@ impl Render for AgentChatView {
                                                     })
                                                     .child(
                                                         Icon::new(LucideIcon::ChevronDown)
-                                                            .size(px(11.))
+                                                            .size(icon_xs())
                                                             .text_color(text_muted()),
                                                     ),
                                             )
@@ -6147,15 +6432,15 @@ impl Render for AgentChatView {
                                                 el.child(
                                                     h_flex()
                                                         .id("agent-model-btn")
-                                                        .h(px(24.))
+                                                        .h(rems(1.875))
                                                         .max_w(if self.is_drawer_compact {
-                                                            px(140.)
+                                                            rems(11.)
                                                         } else {
-                                                            px(195.)
+                                                            rems(14.)
                                                         })
-                                                        .px_2()
-                                                        .gap_1()
-                                                        .rounded(px(5.))
+                                                        .px_2p5()
+                                                        .gap_1p5()
+                                                        .rounded(px(6.))
                                                         .bg(if self.model_picker_open {
                                                             bg_elevated()
                                                         } else {
@@ -6177,14 +6462,14 @@ impl Render for AgentChatView {
                                                             div()
                                                                 .min_w_0()
                                                                 .flex_1()
-                                                                .text_size(px(11.))
+                                                                .text_size(text_meta())
                                                                 .text_color(text_secondary())
                                                                 .truncate()
                                                                 .child(SharedString::from(model_label)),
                                                         )
                                                         .child(
                                                             Icon::new(LucideIcon::ChevronDown)
-                                                                .size(px(11.))
+                                                                .size(icon_xs())
                                                                 .text_color(text_muted()),
                                                         ),
                                                 )
@@ -6203,7 +6488,7 @@ impl Render for AgentChatView {
                                                 };
                                                 el.child(
                                                     Button::new("mode-worktree-toggle")
-                                                        .xsmall()
+                                                        .small()
                                                         .with_variant(if wt_on {
                                                             gpui_kit::component::button::ButtonVariant::Secondary
                                                         } else {
@@ -6215,7 +6500,7 @@ impl Render for AgentChatView {
                                                             } else {
                                                                 LucideIcon::Folder
                                                             })
-                                                            .size(px(11.))
+                                                            .size(icon_xs())
                                                             .text_color(if wt_on {
                                                                 accent()
                                                             } else {
@@ -6238,8 +6523,8 @@ impl Render for AgentChatView {
                                             .child(
                                                 Button::new("composer-at-btn")
                                                     .ghost()
-                                                    .xsmall()
-                                                    .icon(Icon::new(LucideIcon::AtSign).size(px(12.)).text_color(text_muted()))
+                                                    .small()
+                                                    .icon(Icon::new(LucideIcon::AtSign).size(icon_sm()).text_color(text_muted()))
                                                     .tooltip("Reference workspace file (@)")
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         let cur = this.composer_input.read(cx).value().to_string();
@@ -6266,8 +6551,8 @@ impl Render for AgentChatView {
                                             .child(
                                                 Button::new("composer-image-btn")
                                                     .ghost()
-                                                    .xsmall()
-                                                    .icon(Icon::new(LucideIcon::ImagePlus).size(px(12.)).text_color(text_muted()))
+                                                    .small()
+                                                    .icon(Icon::new(LucideIcon::ImagePlus).size(icon_sm()).text_color(text_muted()))
                                                     .tooltip("Attach image (or Ctrl+V screenshot)")
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.pick_image_attachments(window, cx);
@@ -6275,10 +6560,13 @@ impl Render for AgentChatView {
                                             )
                                             // External Chat History & Context Browser Trigger
                                             .when_some(self.on_open_external_history.clone(), |el, ext_cb| {
-                                                let has_ctx = !self.attached_contexts.is_empty();
+                                                let has_ctx = !self.attached_contexts.is_empty()
+                                                    || self.project_context_count > 0;
+                                                let total_ctx = self.attached_contexts.len()
+                                                    + self.project_context_count;
                                                 el.child(
                                                     Button::new("composer-ext-history-btn")
-                                                        .xsmall()
+                                                        .small()
                                                         .with_variant(if has_ctx {
                                                             gpui_kit::component::button::ButtonVariant::Secondary
                                                         } else {
@@ -6286,14 +6574,21 @@ impl Render for AgentChatView {
                                                         })
                                                         .icon(
                                                             Icon::new(LucideIcon::Clock)
-                                                                .size(px(12.))
+                                                                .size(icon_sm())
                                                                 .text_color(if has_ctx {
                                                                     accent()
                                                                 } else {
                                                                     text_muted()
                                                                 }),
                                                         )
-                                                        .tooltip("Import or attach chat history (Antigravity, Codex/ChatGPT, Cursor, Claude…)")
+                                                        .when(!self.is_drawer_compact, |b| {
+                                                            if total_ctx > 0 {
+                                                                b.label(format!("History ({total_ctx})"))
+                                                            } else {
+                                                                b.label("Import History")
+                                                            }
+                                                        })
+                                                        .tooltip("Import project chat history & context from Antigravity, Cursor, Codex, Claude… (Ctrl+Alt+H)")
                                                         .on_click(move |_, window, cx| {
                                                             ext_cb(window, cx);
                                                         }),
@@ -6311,7 +6606,7 @@ impl Render for AgentChatView {
                                                 el.child(
                                                     Button::new("agent-stop-btn")
                                                         .danger()
-                                                        .xsmall()
+                                                        .small()
                                                         .icon(LucideIcon::Square)
                                                         .when(!self.is_drawer_compact, |b| b.label("Stop"))
                                                         .tooltip("Stop task")
@@ -6324,7 +6619,7 @@ impl Render for AgentChatView {
                                             })
                                             .child({
                                                 let send_btn = Button::new("agent-send-btn")
-                                                    .xsmall()
+                                                    .small()
                                                     .with_variant(if has_composer_text {
                                                         gpui_kit::component::button::ButtonVariant::Primary
                                                     } else {

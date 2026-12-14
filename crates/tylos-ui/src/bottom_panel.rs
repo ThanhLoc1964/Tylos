@@ -11,6 +11,7 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    rems,
 };
 use lsp_types::DiagnosticSeverity;
 
@@ -91,7 +92,7 @@ impl TylosAppView {
                 }))
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(text_body())
                         .font_weight(if is_active {
                             gpui_kit::FontWeight::MEDIUM
                         } else {
@@ -110,7 +111,7 @@ impl TylosAppView {
                             .px_1p5()
                             .rounded(px(99.))
                             .bg(bg_surface())
-                            .text_size(px(10.))
+                            .text_size(text_badge())
                             .text_color(if tab == BottomTab::Problems && errors > 0 {
                                 danger()
                             } else if tab == BottomTab::Jobs && running_jobs > 0 {
@@ -124,9 +125,9 @@ impl TylosAppView {
         };
 
         let switcher = h_flex()
-            .h(px(32.))
+            .h(rems(2.375))
             .w_full()
-            .px_2()
+            .px_2p5()
             .bg(bg_rail())
             .border_b_1()
             .border_color(border_subtle())
@@ -188,8 +189,8 @@ impl TylosAppView {
             .child(
                 Button::new("bottom-panel-hide")
                     .ghost()
-                    .xsmall()
-                    .icon(Icon::new(LucideIcon::X).size(px(12.)))
+                    .small()
+                    .icon(Icon::new(LucideIcon::X).size(icon_sm()))
                     .tooltip("Hide Bottom Panel (Ctrl+`)")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.terminal_visible = false;
@@ -261,11 +262,11 @@ impl TylosAppView {
                             .child(
                                 div()
                                     .id("prob-filter-err")
-                                    .px_2()
-                                    .py_0p5()
+                                    .px_2p5()
+                                    .py_1()
                                     .rounded(px(5.))
                                     .cursor_pointer()
-                                    .text_size(px(11.))
+                                    .text_size(text_meta())
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                     .bg(if errors_only {
                                         bg_elevated()
@@ -292,7 +293,7 @@ impl TylosAppView {
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(text_meta())
                                     .text_color(text_muted())
                                     .child(SharedString::from(format!(
                                         "{} diagnostic(s), {} reference(s)",
@@ -305,7 +306,7 @@ impl TylosAppView {
                         el.child(
                             Button::new("prob-clear-refs")
                                 .ghost()
-                                .xsmall()
+                                .small()
                                 .label("Clear References")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.references_results.clear();
@@ -324,7 +325,7 @@ impl TylosAppView {
                     .children(if items.is_empty() && self.references_results.is_empty() {
                         vec![div()
                             .p_2()
-                            .text_xs()
+                            .text_size(text_body())
                             .text_color(text_muted())
                             .child("No workspace problems reported by active language servers.")
                             .into_any_element()]
@@ -365,21 +366,21 @@ impl TylosAppView {
                                     }))
                                     .child(
                                         Icon::new(LucideIcon::CircleAlert)
-                                            .size(px(13.))
+                                            .size(icon_sm())
                                             .text_color(sev_color),
                                     )
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_xs()
+                                            .text_size(text_body())
                                             .text_color(text_primary())
                                             .truncate()
                                             .child(SharedString::from(msg)),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(text_meta())
                                             .text_color(text_muted())
                                             .flex_shrink_0()
                                             .child(SharedString::from(format!(
@@ -389,8 +390,8 @@ impl TylosAppView {
                                     .child(
                                         Button::new(("prob-fix-ai", ix))
                                             .ghost()
-                                            .xsmall()
-                                            .icon(Icon::new(LucideIcon::Sparkles).size(px(11.)))
+                                            .small()
+                                            .icon(Icon::new(LucideIcon::Sparkles).size(icon_xs()))
                                             .label("Fix with AI")
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 cx.stop_propagation();
@@ -433,12 +434,12 @@ impl TylosAppView {
                                     }))
                                     .child(
                                         Icon::new(LucideIcon::Search)
-                                            .size(px(12.))
+                                            .size(icon_sm())
                                             .text_color(accent()),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(text_meta())
                                             .text_color(accent())
                                             .flex_shrink_0()
                                             .child(SharedString::from(format!(
@@ -449,7 +450,7 @@ impl TylosAppView {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_xs()
+                                            .text_size(text_body())
                                             .text_color(text_secondary())
                                             .truncate()
                                             .child(SharedString::from(preview)),
@@ -482,7 +483,7 @@ impl TylosAppView {
                     .border_color(border_subtle())
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(text_body())
                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                             .text_color(text_secondary())
                             .child(SharedString::from(label)),
@@ -494,7 +495,7 @@ impl TylosAppView {
                                 el.child(
                                     Button::new("task-stop-btn")
                                         .danger()
-                                        .xsmall()
+                                        .small()
                                         .label("Stop")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.stop_active_task(cx);
@@ -505,8 +506,8 @@ impl TylosAppView {
                                 el.child(
                                     Button::new("task-fix-ai-btn")
                                         .secondary()
-                                        .xsmall()
-                                        .icon(Icon::new(LucideIcon::Sparkles).size(px(11.)))
+                                        .small()
+                                        .icon(Icon::new(LucideIcon::Sparkles).size(icon_xs()))
                                         .label("Fix with Agent")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.fix_output_with_ai(window, cx);
@@ -516,7 +517,7 @@ impl TylosAppView {
                             .child(
                                 Button::new("task-clear-btn")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .label("Clear")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.task_output_lines.clear();
@@ -531,12 +532,12 @@ impl TylosAppView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
-                    .p_2p5()
-                    .font_family(self.settings.font_family.clone())
-                    .text_size(px(12.5))
+                    .p_3()
+                    .font_family(mono_font_family())
+                    .text_size(text_body())
                     .children(if self.task_output_lines.is_empty() {
                         vec![div()
-                            .text_xs()
+                            .text_size(text_body())
                             .text_color(text_muted())
                             .child("Run a build or test task from the Run & Debug sidebar.")
                             .into_any_element()]
@@ -566,12 +567,12 @@ impl TylosAppView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
-                    .p_2p5()
-                    .font_family(self.settings.font_family.clone())
-                    .text_size(px(12.5))
+                    .p_3()
+                    .font_family(mono_font_family())
+                    .text_size(text_body())
                     .children(if self.debug_console_lines.is_empty() {
                         vec![div()
-                            .text_xs()
+                            .text_size(text_body())
                             .text_color(text_muted())
                             .child("Start a debug session (F5) to view output and evaluate expressions.")
                             .into_any_element()]
@@ -599,7 +600,7 @@ impl TylosAppView {
                     .items_center()
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(text_body())
                             .text_color(accent())
                             .child(">"),
                     )
@@ -611,7 +612,7 @@ impl TylosAppView {
                     .child(
                         Button::new("dbg-eval-btn")
                             .secondary()
-                            .xsmall()
+                            .small()
                             .label("Eval")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.evaluate_debug_console_expr(window, cx);
@@ -621,8 +622,8 @@ impl TylosAppView {
                         el.child(
                             Button::new("dbg-fix-ai-btn")
                                 .secondary()
-                                .xsmall()
-                                .icon(Icon::new(LucideIcon::Wrench).size(px(11.)))
+                                .small()
+                                .icon(Icon::new(LucideIcon::Wrench).size(icon_xs()))
                                 .label("Fix with AI")
                                 .tooltip("Send recent Debug Console output to Agent Chat")
                                 .on_click(cx.listener(|this, _, window, cx| {

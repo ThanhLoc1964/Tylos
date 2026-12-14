@@ -328,7 +328,7 @@ impl AgentInboxView {
                             .child(Icon::new(icon).size(px(13.)).text_color(badge_color))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(text_body())
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(text_secondary())
                                     .child(bucket.label()),
@@ -340,7 +340,7 @@ impl AgentInboxView {
                             .py_0p5()
                             .rounded(px(99.))
                             .bg(bg_elevated())
-                            .text_size(px(10.))
+                            .text_size(text_badge())
                             .text_color(badge_color)
                             .child(rows.len().to_string()),
                     ),
@@ -389,14 +389,14 @@ impl AgentInboxView {
                                             .py_0p5()
                                             .rounded(px(4.))
                                             .bg(bg_elevated())
-                                            .text_size(px(10.))
+                                            .text_size(text_badge())
                                             .text_color(accent())
                                             .flex_shrink_0()
                                             .child(SharedString::from(item.project_name.clone())),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(text_body())
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(text_primary())
                                             .truncate()
@@ -406,7 +406,7 @@ impl AgentInboxView {
                             .when(!rel_time.is_empty(), |el| {
                                 el.child(
                                     div()
-                                        .text_size(px(10.))
+                                        .text_size(text_badge())
                                         .text_color(text_muted())
                                         .flex_shrink_0()
                                         .child(SharedString::from(rel_time)),
@@ -440,7 +440,7 @@ impl AgentInboxView {
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(11.))
+                                                    .text_size(text_meta())
                                                     .text_color(text_secondary())
                                                     .truncate()
                                                     .child(SharedString::from(item.branch_label.clone())),
@@ -452,7 +452,7 @@ impl AgentInboxView {
                                             .py_0p5()
                                             .rounded(px(4.))
                                             .bg(bg_rail())
-                                            .text_size(px(10.))
+                                            .text_size(text_badge())
                                             .text_color(text_muted())
                                             .flex_shrink_0()
                                             .child(SharedString::from(item.agent_profile_id.clone())),
@@ -470,7 +470,7 @@ impl AgentInboxView {
                                                 .py_0p5()
                                                 .rounded(px(4.))
                                                 .bg(accent_bg())
-                                                .text_size(px(10.))
+                                                .text_size(text_badge())
                                                 .text_color(warning())
                                                 .child(format!("{} note(s)", item.unresolved_annotations)),
                                         )
@@ -479,7 +479,7 @@ impl AgentInboxView {
                                         el.child(
                                             h_flex()
                                                 .gap_1()
-                                                .text_size(px(11.))
+                                                .text_size(text_meta())
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                 .child(
                                                     div()
@@ -498,7 +498,7 @@ impl AgentInboxView {
                     .when_some(item.status_note.as_ref().filter(|s| !s.trim().is_empty()), |el, note| {
                         el.child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(text_meta())
                                 .text_color(if bucket == InboxBucket::FailedOrExited
                                     && item.status == PersistedTaskStatus::Failed
                                 {
@@ -541,7 +541,7 @@ impl Render for AgentInboxView {
                                     .child(Icon::new(LucideIcon::Inbox).size(px(15.)).text_color(accent()))
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(text_body())
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(text_primary())
                                             .child("UNIFIED AGENT INBOX"),
@@ -550,7 +550,7 @@ impl Render for AgentInboxView {
                             .child(
                                 Button::new("inbox-refresh")
                                     .ghost()
-                                    .xsmall()
+                                    .small()
                                     .icon(LucideIcon::RefreshCw)
                                     .tooltip("Refresh all project task stores")
                                     .on_click(move |_, window, cx| {
@@ -567,7 +567,7 @@ impl Render for AgentInboxView {
                             .flex_wrap()
                             .child(
                                 Button::new("inbox-filter-all")
-                                    .xsmall()
+                                    .small()
                                     .with_variant(if self.bucket_filter.is_none() {
                                         gpui_kit::component::button::ButtonVariant::Primary
                                     } else {
@@ -597,7 +597,7 @@ impl Render for AgentInboxView {
                                 .map(|(ix, (bucket, count, short_label))| {
                                     let active = self.bucket_filter == Some(bucket);
                                     Button::new(("inbox-filter-bucket", ix))
-                                        .xsmall()
+                                        .small()
                                         .with_variant(if active {
                                             gpui_kit::component::button::ButtonVariant::Primary
                                         } else {
@@ -635,7 +635,7 @@ impl Render for AgentInboxView {
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(text_body())
                                     .text_color(text_muted())
                                     .child("No agent tasks match the active filter. Launch a task to get started."),
                             )

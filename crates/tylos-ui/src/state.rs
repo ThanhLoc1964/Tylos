@@ -369,21 +369,39 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
     },
     PaletteCommand {
         id: "zoom_in",
-        title: "View: Zoom In Editor Font",
+        title: "View: Zoom In UI & Editor",
         shortcut: "Ctrl+=",
         category: "View",
     },
     PaletteCommand {
         id: "zoom_out",
-        title: "View: Zoom Out Editor Font",
+        title: "View: Zoom Out UI & Editor",
         shortcut: "Ctrl+-",
         category: "View",
     },
     PaletteCommand {
         id: "zoom_reset",
-        title: "View: Reset Editor Font Size",
+        title: "View: Reset UI Zoom (100%)",
         shortcut: "Ctrl+0",
         category: "View",
+    },
+    PaletteCommand {
+        id: "editor_font_in",
+        title: "Editor: Increase Font Size",
+        shortcut: "",
+        category: "Editor",
+    },
+    PaletteCommand {
+        id: "editor_font_out",
+        title: "Editor: Decrease Font Size",
+        shortcut: "",
+        category: "Editor",
+    },
+    PaletteCommand {
+        id: "editor_font_reset",
+        title: "Editor: Reset Font Size (15 px)",
+        shortcut: "",
+        category: "Editor",
     },
     PaletteCommand {
         id: "toggle_comment",
@@ -544,7 +562,7 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         id: "open_external_history",
         title: "AI: Import External Chat History & Context (Antigravity, ChatGPT, Cursor...)",
-        shortcut: "",
+        shortcut: "Ctrl+Alt+H",
         category: "AI",
     },
     PaletteCommand {
@@ -620,6 +638,20 @@ pub struct ReferenceHit {
 }
 
 /// Primary application state entity rendered by [`crate::TylosAppView`].
+/// Cached derived views for `OverlayMode::ExternalHistory` so GPUI hover/scroll
+/// frames never re-group, re-filter, or re-sort hundreds of external chat sessions.
+#[derive(Default)]
+pub struct ExternalHistoryCache {
+    pub dirty: bool,
+    pub last_roots: Vec<PathBuf>,
+    pub total_count: usize,
+    pub ws_match_count: usize,
+    pub project_groups: Vec<tylos_agent::ExternalProjectGroup>,
+    pub source_counts: HashMap<tylos_agent::ExternalHistorySource, usize>,
+    pub filtered: Vec<tylos_agent::ExternalChatSessionSummary>,
+    pub matching_ws_ids: HashSet<String>,
+}
+
 pub struct TylosAppView {
     pub root_focus: FocusHandle,
     pub tokio_rt: Arc<Runtime>,
@@ -791,6 +823,10 @@ pub struct TylosAppView {
     pub ext_history_query: String,
     pub ext_history_source_filter: Option<tylos_agent::ExternalHistorySource>,
     pub ext_history_workspace_only: bool,
+    pub ext_history_project_filter: Option<String>,
+    pub ext_history_checked_ids: std::collections::HashSet<String>,
+    pub ext_history_bulk_importing: bool,
+    pub ext_history_cache: ExternalHistoryCache,
     pub ext_history_selected_id: Option<String>,
     pub ext_history_preview: Option<tylos_agent::ExternalChatTranscript>,
     pub ext_history_preview_loading: bool,

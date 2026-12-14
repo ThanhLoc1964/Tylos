@@ -6,6 +6,9 @@
 //! capped at 64 KB total. Also supports global `~/.tylos/rules.md` and
 //! recursive monorepo `AGENTS.md` discovery via [`load_effective_rules`].
 
+use crate::agent_store::{ProjectRegistry, atomic_write_bytes};
+use crate::tylos_config_dir;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -140,6 +143,14 @@ pub fn load_effective_rules(
         project_root.join(".tylos").join("MEMORY.md"),
     ));
 
+    let imported_ctx_path = project_imported_context_path(project_root);
+    if imported_ctx_path.is_file() {
+        candidates.push((
+            "Imported Project Chat Context".to_string(),
+            imported_ctx_path,
+        ));
+    }
+
     assemble_rules(candidates)
 }
 
@@ -177,6 +188,140 @@ fn collect_dir_rules(
             .then_with(|| a.0.cmp(&b.0))
     });
     out.extend(found);
+}
+
+/// Persisted external chat context entry saved for a project so every new chat
+/// automatically inherits prior context from Antigravity, Cursor, Codex, Claude, etc.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImportedProjectContextEntry {
+    pub id: String,
+    pub source_label: String,
+    pub title: String,
+    pub updated_at_unix: u64,
+    pub body: String,
+}
+
+impl Default for ImportedProjectContextEntry {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            source_label: String::new(),
+            title: String::new(),
+            updated_at_unix: 0,
+            body: String::new(),
+        }
+    }
+}
+
+const MAX_IMPORTED_CONTEXT_ENTRIES: usize = 16;
+const MAX_IMPORTED_CONTEXT_MD_BYTES: usize = 24 * 1024;
+
+/// Directory under `%APPDATA%\Tylos\project-context` holding per-project imported chat contexts
+/// (kept outside git repositories so importing never dirties `git status`).
+pub fn project_imported_context_dir() -> PathBuf {
+    tylos_config_dir().join("project-context")
+}
+
+/// Rendered Markdown context file auto-injected by [`load_effective_rules`] for `project_root`.
+pub fn project_imported_context_path(project_root: &Path) -> PathBuf {
+    let pid = ProjectRegistry::project_id_for_root(project_root);
+    project_imported_context_dir().join(format!("{pid}.md"))
+}
+
+fn project_imported_context_index_path(project_root: &Path) -> PathBuf {
+    let pid = ProjectRegistry::project_id_for_root(project_root);
+    project_imported_context_dir().join(format!("{pid}.json"))
+}
+
+/// Loads all saved imported chat context entries for `project_root`.
+pub fn load_project_imported_context_entries(
+    project_root: &Path,
+) -> Vec<ImportedProjectContextEntry> {
+    let idx_path = project_imported_context_index_path(project_root);
+    let Ok(raw) = fs::read_to_string(&idx_path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<ImportedProjectContextEntry>>(&raw).unwrap_or_default()
+}
+
+fn persist_project_imported_context_entries(
+    project_root: &Path,
+    entries: &[ImportedProjectContextEntry],
+) -> anyhow::Result<()> {
+    let idx_path = project_imported_context_index_path(project_root);
+    let md_path = project_imported_context_path(project_root);
+    if entries.is_empty() {
+        let _ = fs::remove_file(&idx_path);
+        let _ = fs::remove_file(&md_path);
+        return Ok(());
+    }
+
+    let json = serde_json::to_string_pretty(entries)?;
+    atomic_write_bytes(&idx_path, json.as_bytes())?;
+
+    let per_entry_bytes = (MAX_IMPORTED_CONTEXT_MD_BYTES / entries.len().max(1)).max(1_200);
+    let mut md = String::from(
+        "The user imported the following prior conversation context(s) for this project from external AI tools. Use them as authoritative background context so the user does not have to repeat prior decisions or architecture:\n",
+    );
+    for entry in entries {
+        let snippet = truncate_utf8_to_bytes(entry.body.trim(), per_entry_bytes.saturating_sub(120));
+        let section = format!(
+            "\n## [{}] {}\n{}\n",
+            entry.source_label.trim(),
+            entry.title.trim(),
+            snippet
+        );
+        if md.len() + section.len() > MAX_IMPORTED_CONTEXT_MD_BYTES {
+            let remaining = MAX_IMPORTED_CONTEXT_MD_BYTES.saturating_sub(md.len() + 32);
+            if remaining > 120 {
+                md.push_str(truncate_utf8_to_bytes(&section, remaining));
+                md.push_str("\n...[truncated]");
+            }
+            break;
+        }
+        md.push_str(&section);
+    }
+    atomic_write_bytes(&md_path, md.as_bytes())?;
+    Ok(())
+}
+
+/// Inserts or updates imported chat context entries for `project_root` (deduplicated by `id`).
+pub fn upsert_project_imported_context_entries(
+    project_root: &Path,
+    incoming: Vec<ImportedProjectContextEntry>,
+) -> anyhow::Result<Vec<ImportedProjectContextEntry>> {
+    let mut existing = load_project_imported_context_entries(project_root);
+    for item in incoming {
+        if item.id.trim().is_empty() || item.body.trim().is_empty() {
+            continue;
+        }
+        if let Some(pos) = existing.iter().position(|e| e.id == item.id) {
+            existing[pos] = item;
+        } else {
+            existing.push(item);
+        }
+    }
+    existing.sort_by(|a, b| b.updated_at_unix.cmp(&a.updated_at_unix));
+    existing.truncate(MAX_IMPORTED_CONTEXT_ENTRIES);
+    persist_project_imported_context_entries(project_root, &existing)?;
+    Ok(existing)
+}
+
+/// Removes a single saved imported chat context entry by `id`.
+pub fn remove_project_imported_context_entry(
+    project_root: &Path,
+    id: &str,
+) -> anyhow::Result<Vec<ImportedProjectContextEntry>> {
+    let mut existing = load_project_imported_context_entries(project_root);
+    existing.retain(|e| e.id != id);
+    persist_project_imported_context_entries(project_root, &existing)?;
+    Ok(existing)
+}
+
+/// Clears all persistent imported chat contexts for `project_root`.
+pub fn clear_project_imported_context(project_root: &Path) -> anyhow::Result<()> {
+    persist_project_imported_context_entries(project_root, &[])
 }
 
 /// Returns the project-level persistent memory file path (`<project>/.tylos/MEMORY.md`).
@@ -489,6 +634,65 @@ mod tests {
         assert!(rules.combined_system_prompt.contains("# crates/api/AGENTS.md"));
         assert!(rules.combined_system_prompt.contains("API crate uses axum."));
         assert!(rules.combined_system_prompt.contains("# .tylos/MEMORY.md"));
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn imported_project_context_persists_dedups_and_loads_into_effective_rules() {
+        let base = temp_dir("imported_ctx");
+        let _ = clear_project_imported_context(&base);
+
+        let entries = upsert_project_imported_context_entries(
+            &base,
+            vec![
+                ImportedProjectContextEntry {
+                    id: "antigravity:conv-1".into(),
+                    source_label: "Antigravity".into(),
+                    title: "Auth Migration Plan".into(),
+                    updated_at_unix: 100,
+                    body: "[User]: Migrate JWT refresh flow\n[Assistant]: Implemented rotation.".into(),
+                },
+                ImportedProjectContextEntry {
+                    id: "cursor:comp-2".into(),
+                    source_label: "Cursor".into(),
+                    title: "DB Pool Tuning".into(),
+                    updated_at_unix: 200,
+                    body: "[User]: Fix connection leak\n[Assistant]: Set max_connections = 16.".into(),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].id, "cursor:comp-2");
+
+        // Re-upserting same ID updates in place instead of duplicating.
+        let updated = upsert_project_imported_context_entries(
+            &base,
+            vec![ImportedProjectContextEntry {
+                id: "antigravity:conv-1".into(),
+                source_label: "Antigravity".into(),
+                title: "Auth Migration Plan v2".into(),
+                updated_at_unix: 300,
+                body: "[User]: Added sliding session support.".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(updated.len(), 2);
+        assert_eq!(updated[0].title, "Auth Migration Plan v2");
+
+        // Verify load_effective_rules automatically injects it without creating files in `base`.
+        let rules = load_effective_rules(&base, None, false);
+        assert!(rules.combined_system_prompt.contains("Imported Project Chat Context"));
+        assert!(rules.combined_system_prompt.contains("Auth Migration Plan v2"));
+        assert!(rules.combined_system_prompt.contains("DB Pool Tuning"));
+        assert!(!base.join(".tylos").exists());
+
+        // Remove single entry then clear all.
+        let after_rm = remove_project_imported_context_entry(&base, "cursor:comp-2").unwrap();
+        assert_eq!(after_rm.len(), 1);
+        clear_project_imported_context(&base).unwrap();
+        assert!(load_project_imported_context_entries(&base).is_empty());
 
         let _ = fs::remove_dir_all(base);
     }

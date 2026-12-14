@@ -4,6 +4,7 @@
 use crate::driver::{
     AgentDriver, AgentEvent, AgentEventBus, AgentSessionContext, AgentSessionHandle, AgentStatus,
     AgentTier, BoxFuture, ENV_REMOVE_SENTINEL, PermissionDecision,
+    format_conversation_history_recap,
 };
 use anyhow::{Result, bail};
 use futures_util::StreamExt;
@@ -77,6 +78,7 @@ pub struct PtySessionHandle {
     event_bus: AgentEventBus,
     session: StdMutex<Option<Arc<TerminalSession>>>,
     log_path: PathBuf,
+    pending_first_turn_prefix: StdMutex<Option<String>>,
     status: Arc<AtomicU8>,
     stopped: Arc<AtomicBool>,
     stop_notify: Arc<Notify>,
@@ -115,6 +117,7 @@ impl PtySessionHandle {
         let initial_log_offset: u64 = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
 
         let mut args = ctx.profile.args.clone();
+        let mut resumed_native = false;
         if let Some(resume_id) = ctx
             .resume_session_id
             .as_deref()
@@ -129,15 +132,28 @@ impl PtySessionHandle {
                 if lower_prog.contains("agy") {
                     args.push("--conversation".to_string());
                     args.push(resume_id.to_string());
+                    resumed_native = true;
                 } else if lower_prog.contains("claude") {
                     args.push("--resume".to_string());
                     args.push(resume_id.to_string());
+                    resumed_native = true;
                 } else if lower_prog.contains("codex") {
                     args.push("resume".to_string());
                     args.push(resume_id.to_string());
+                    resumed_native = true;
                 }
             }
         }
+
+        // For cross-agent handoff into PTY CLIs (no native resume flag), persist any imported
+        // conversation history and project chat context to a dedicated handoff file under
+        // `%APPDATA%\Tylos\project-context` and send a compact pointer on the first prompt so
+        // interactive TUIs never choke on multi-kilobyte pastes.
+        let pending_first_turn_prefix = if !resumed_native {
+            build_pty_handoff_prefix(&ctx)
+        } else {
+            None
+        };
         if let Some(model_id) = ctx
             .model_override
             .as_deref()
@@ -356,6 +372,7 @@ impl PtySessionHandle {
             event_bus: ctx.event_bus,
             session: StdMutex::new(Some(term_session)),
             log_path,
+            pending_first_turn_prefix: StdMutex::new(pending_first_turn_prefix),
             status: status_atom,
             stopped,
             stop_notify,
@@ -364,6 +381,44 @@ impl PtySessionHandle {
 
     pub fn log_path(&self) -> &Path {
         &self.log_path
+    }
+}
+
+fn build_pty_handoff_prefix(ctx: &AgentSessionContext) -> Option<String> {
+    let mut sections: Vec<String> = Vec::new();
+    let proj_ctx_path = tylos_workspace::project_imported_context_path(&ctx.workspace_root);
+    if proj_ctx_path.is_file()
+        && let Ok(raw) = std::fs::read_to_string(&proj_ctx_path)
+        && !raw.trim().is_empty()
+    {
+        sections.push(format!("# Imported Project Chat Context\n{}", raw.trim()));
+    }
+    if let Some(recap) = format_conversation_history_recap(&ctx.initial_history, 24_000) {
+        sections.push(recap);
+    }
+    if sections.is_empty() {
+        return None;
+    }
+
+    let combined = sections.join("\n\n");
+    let safe_tid: String = ctx
+        .thread_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let handoff_path = tylos_workspace::project_imported_context_dir()
+        .join(format!("handoff-{safe_tid}.md"));
+    if let Some(parent) = handoff_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::write(&handoff_path, &combined).is_ok() {
+        Some(format!(
+            "[Prior conversation & imported project context saved at `{}`. Please read it first to continue seamlessly without repeating previous work.]",
+            handoff_path.display()
+        ))
+    } else {
+        let compact: String = combined.chars().take(1_600).collect();
+        Some(compact)
     }
 }
 
@@ -415,10 +470,21 @@ impl AgentSessionHandle for PtySessionHandle {
             if sess.is_exited() {
                 bail!("PTY process has already exited");
             }
-            let mut payload = if prompt.contains('\n') && sess.bracketed_paste() {
-                tylos_terminal::encode_bracketed_paste(prompt, true)
+            let prefix = self
+                .pending_first_turn_prefix
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            let effective_prompt: std::borrow::Cow<'_, str> = match prefix {
+                Some(p) if !p.trim().is_empty() => {
+                    std::borrow::Cow::Owned(format!("{p}\n\n{prompt}"))
+                }
+                _ => std::borrow::Cow::Borrowed(prompt),
+            };
+            let mut payload = if effective_prompt.contains('\n') && sess.bracketed_paste() {
+                tylos_terminal::encode_bracketed_paste(&effective_prompt, true)
             } else {
-                prompt.as_bytes().to_vec()
+                effective_prompt.as_bytes().to_vec()
             };
             if !payload.ends_with(b"\r") && !payload.ends_with(b"\n") {
                 payload.push(b'\r');

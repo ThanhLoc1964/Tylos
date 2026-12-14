@@ -6,7 +6,7 @@ use crate::lsp_bridge::{
     resolve_workspace_root_for_file,
 };
 use crate::state::{BottomTab, OpenTab, OverlayMode, ReferenceHit, TylosAppView};
-use crate::theme::apply_theme;
+use crate::theme::apply_theme_and_typography;
 use futures_channel::mpsc;
 use futures_util::StreamExt as _;
 use gpui_kit::component::input::{RopeExt as _, TabSize};
@@ -48,7 +48,7 @@ impl TylosAppView {
         for ext in &self.loaded_extensions {
             custom_themes.extend(ext.manifest.themes.clone());
         }
-        apply_theme(&self.settings.theme, &custom_themes, cx);
+        apply_theme_and_typography(&self.settings, &custom_themes, cx);
         cx.notify();
     }
 

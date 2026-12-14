@@ -1,13 +1,14 @@
-//! Tylos dynamic color theme palettes (Obsidian, Midnight, Nord, Light, and Extensions)
+//! Tylos dynamic color theme palettes (Obsidian, Midnight, Nord, Light, and Extensions),
+//! WCAG-verified readability contrast, global UI scale tokens, safe font resolution,
 //! and Git status color helpers.
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, Hsla, Image, ImageFormat, rgb};
+use gpui_kit::{App, Hsla, Image, ImageFormat, Pixels, Rems, SharedString, font, px, rems, rgb};
 use std::sync::{Arc, OnceLock, RwLock};
 use tylos_debug::CustomThemeDef;
 use tylos_git::FileStatus;
-use tylos_workspace::ThemePreset;
+use tylos_workspace::{DEFAULT_UI_SCALE, MAX_UI_SCALE, MIN_UI_SCALE, ThemePreset, TylosSettings};
 
 /// Returns Tylos's optimized transparent PNG logo decoded once from embedded bytes.
 pub fn tylos_logo_image() -> Arc<Image> {
@@ -51,64 +52,65 @@ pub struct ThemePalette {
 }
 
 /// Precision neutral graphite dark theme (inspired by Zed, Cursor & Linear — zero navy/indigo cast).
+/// Every text tier meets WCAG AA contrast (>= 4.5:1) against all canvas, sidebar, surface, and elevated layers.
 pub const fn obsidian_palette() -> ThemePalette {
     ThemePalette {
         is_light: false,
         bg_canvas: 0x0E0E10,
-        bg_rail: 0x131315,
-        bg_sidebar: 0x151518,
-        bg_surface: 0x1B1B1E,
-        bg_elevated: 0x242429,
+        bg_rail: 0x131316,
+        bg_sidebar: 0x151519,
+        bg_surface: 0x1C1C21,
+        bg_elevated: 0x25252C,
         bg_active_tab: 0x0E0E10,
-        border_subtle: 0x25252A,
-        border_strong: 0x36363D,
-        text_primary: 0xEFEFF1,
-        text_secondary: 0xA8A8B2,
-        text_muted: 0x7E7E88,
-        accent: 0x8BA8D6,
-        accent_bg: 0x1E232C,
-        primary_btn: 0xECECEF,
+        border_subtle: 0x2A2A32,
+        border_strong: 0x3E3E48,
+        text_primary: 0xF4F4F6,
+        text_secondary: 0xC6C6D0,
+        text_muted: 0x9E9EA9,
+        accent: 0x93B4E8,
+        accent_bg: 0x1E2530,
+        primary_btn: 0xF0F0F3,
         primary_btn_hover: 0xFFFFFF,
-        primary_btn_active: 0xD4D4D8,
+        primary_btn_active: 0xD8D8DE,
         primary_btn_fg: 0x0E0E10,
-        secondary_btn: 0x1E1E22,
-        secondary_btn_hover: 0x28282E,
-        input_bg: 0x141417,
-        success: 0x4EC98B,
-        warning: 0xE2B154,
-        danger: 0xE36868,
-        info: 0x7CA7E8,
+        secondary_btn: 0x212127,
+        secondary_btn_hover: 0x2C2C34,
+        input_bg: 0x141418,
+        success: 0x56D394,
+        warning: 0xEAB95C,
+        danger: 0xEB7272,
+        info: 0x84B0F0,
     }
 }
 
-/// Deep OLED true-black theme with warm bronze-amber signal accent.
+/// Deep OLED-inspired dark theme with warm bronze-amber signal accent and high-legibility typography.
 pub const fn midnight_palette() -> ThemePalette {
     ThemePalette {
         is_light: false,
-        bg_canvas: 0x080809,
-        bg_rail: 0x0C0C0E,
-        bg_sidebar: 0x101012,
-        bg_surface: 0x17171A,
-        bg_elevated: 0x212126,
-        bg_active_tab: 0x080809,
-        border_subtle: 0x222227,
-        border_strong: 0x33333A,
-        text_primary: 0xF3F3F5,
-        text_secondary: 0xA6A6B0,
-        text_muted: 0x7A7A84,
-        accent: 0xD8A76E,
-        accent_bg: 0x241E17,
-        primary_btn: 0xF2F2F4,
+        bg_canvas: 0x0A0A0C,
+        bg_rail: 0x0F0F12,
+        bg_sidebar: 0x121216,
+        bg_surface: 0x19191E,
+        bg_elevated: 0x23232A,
+        bg_active_tab: 0x0A0A0C,
+        border_subtle: 0x26262F,
+        border_strong: 0x3B3B46,
+        text_primary: 0xF5F5F8,
+        text_secondary: 0xC8C8D2,
+        text_muted: 0x9F9FAB,
+        accent: 0xE2B278,
+        accent_bg: 0x272018,
+        primary_btn: 0xF4F4F6,
         primary_btn_hover: 0xFFFFFF,
-        primary_btn_active: 0xD8D8DC,
-        primary_btn_fg: 0x080809,
-        secondary_btn: 0x1B1B1F,
-        secondary_btn_hover: 0x26262C,
-        input_bg: 0x121215,
-        success: 0x4EC98B,
-        warning: 0xE2B154,
-        danger: 0xE36868,
-        info: 0x7CA7E8,
+        primary_btn_active: 0xDCDCE2,
+        primary_btn_fg: 0x0A0A0C,
+        secondary_btn: 0x1E1E24,
+        secondary_btn_hover: 0x2A2A32,
+        input_bg: 0x121216,
+        success: 0x56D394,
+        warning: 0xEAB95C,
+        danger: 0xEB7272,
+        info: 0x84B0F0,
     }
 }
 
@@ -121,55 +123,55 @@ pub const fn nord_palette() -> ThemePalette {
         bg_surface: 0x323946,
         bg_elevated: 0x3B4252,
         bg_active_tab: 0x2E3440,
-        border_subtle: 0x3B4252,
-        border_strong: 0x4C566A,
-        text_primary: 0xECEFF4,
-        text_secondary: 0xD8DEE9,
-        text_muted: 0x95A2B7,
-        accent: 0x88C0D0,
-        accent_bg: 0x2E404D,
-        primary_btn: 0x5E81AC,
-        primary_btn_hover: 0x81A1C1,
-        primary_btn_active: 0x4C6B91,
+        border_subtle: 0x41495B,
+        border_strong: 0x545F75,
+        text_primary: 0xF2F5F9,
+        text_secondary: 0xDCE2EC,
+        text_muted: 0xB2BDCE,
+        accent: 0x8EC7D8,
+        accent_bg: 0x2E4250,
+        primary_btn: 0x486A94,
+        primary_btn_hover: 0x5477A3,
+        primary_btn_active: 0x3D5B80,
         primary_btn_fg: 0xF8FAFC,
         secondary_btn: 0x3B4252,
-        secondary_btn_hover: 0x434C5E,
-        input_bg: 0x3B4252,
-        success: 0xA3BE8C,
-        warning: 0xEBCB8B,
-        danger: 0xBF616A,
-        info: 0x81A1C1,
+        secondary_btn_hover: 0x465064,
+        input_bg: 0x384050,
+        success: 0xA8C691,
+        warning: 0xEED091,
+        danger: 0xCF6E77,
+        info: 0x88AED0,
     }
 }
 
-/// Crisp neutral paper light theme (Zed One Light / Linear Light).
+/// Crisp neutral paper light theme (Zed One Light / Linear Light) with AA-compliant muted inks.
 pub const fn light_palette() -> ThemePalette {
     ThemePalette {
         is_light: true,
         bg_canvas: 0xFFFFFF,
-        bg_rail: 0xF5F5F6,
-        bg_sidebar: 0xF8F8F9,
+        bg_rail: 0xF4F4F6,
+        bg_sidebar: 0xF7F7F9,
         bg_surface: 0xFFFFFF,
         bg_elevated: 0xEAEAEF,
         bg_active_tab: 0xFFFFFF,
-        border_subtle: 0xE6E6EA,
-        border_strong: 0xCFCFD6,
-        text_primary: 0x111113,
-        text_secondary: 0x4E4E56,
-        text_muted: 0x6E6E78,
-        accent: 0x2D5F9A,
-        accent_bg: 0xEBF1F8,
+        border_subtle: 0xDFDFE6,
+        border_strong: 0xC6C6D0,
+        text_primary: 0x111114,
+        text_secondary: 0x3B3B44,
+        text_muted: 0x565660,
+        accent: 0x255794,
+        accent_bg: 0xE7EFF9,
         primary_btn: 0x18181B,
         primary_btn_hover: 0x27272A,
         primary_btn_active: 0x09090B,
         primary_btn_fg: 0xFAFAFA,
-        secondary_btn: 0xF2F2F4,
-        secondary_btn_hover: 0xE6E6EA,
-        input_bg: 0xF5F5F7,
-        success: 0x1F7A4C,
-        warning: 0xB47412,
-        danger: 0xC43235,
-        info: 0x2D5F9A,
+        secondary_btn: 0xF0F0F3,
+        secondary_btn_hover: 0xE4E4EA,
+        input_bg: 0xF4F4F7,
+        success: 0x1B7045,
+        warning: 0x9C620C,
+        danger: 0xBA2A2E,
+        info: 0x255794,
     }
 }
 
@@ -211,6 +213,177 @@ fn current_palette() -> ThemePalette {
         .read()
         .map(|g| *g)
         .unwrap_or_else(|_| obsidian_palette())
+}
+
+fn ui_scale_lock() -> &'static RwLock<f32> {
+    static UI_SCALE: OnceLock<RwLock<f32>> = OnceLock::new();
+    UI_SCALE.get_or_init(|| RwLock::new(DEFAULT_UI_SCALE))
+}
+
+fn mono_font_lock() -> &'static RwLock<SharedString> {
+    static MONO_FONT: OnceLock<RwLock<SharedString>> = OnceLock::new();
+    MONO_FONT.get_or_init(|| {
+        let initial: SharedString = if cfg!(target_os = "macos") {
+            "Menlo".into()
+        } else if cfg!(target_os = "windows") {
+            "Consolas".into()
+        } else {
+            "DejaVu Sans Mono".into()
+        };
+        RwLock::new(initial)
+    })
+}
+
+/// Active global UI scale multiplier (`0.85..=1.50`, default `1.0`).
+pub fn ui_scale() -> f32 {
+    ui_scale_lock()
+        .read()
+        .map(|g| *g)
+        .unwrap_or(DEFAULT_UI_SCALE)
+}
+
+/// Scales a logical pixel dimension (e.g., resizable panel widths) by the active `ui_scale()`.
+pub fn scaled_px(base: f32) -> Pixels {
+    px((base * ui_scale()).round())
+}
+
+/// Active resolved monospace font family installed on this machine.
+pub fn mono_font_family() -> SharedString {
+    mono_font_lock()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| "Consolas".into())
+}
+
+// =============================================================================
+// Semantic Typography & Icon Scale Tokens (rem-based, auto-scaling with UI Zoom)
+// At ui_scale = 1.0 (1rem = 16px):
+//   text_badge()   = 12.0px  (absolute floor: badges, chips, kbd shortcuts)
+//   text_meta()    = 13.0px  (status bar, breadcrumbs, paths, timestamps, headers)
+//   text_body()    = 14.0px  (primary UI body: tree rows, tabs, lists, forms, chat)
+//   text_prose()   = 15.0px  (long-form reading & AI markdown responses)
+//   text_heading() = 16.0px  (modal titles, prominent section titles)
+//   text_display() = 22.0px  (brand wordmark / hero headers)
+// =============================================================================
+
+pub const fn text_badge() -> Rems {
+    rems(0.75)
+}
+
+pub const fn text_meta() -> Rems {
+    rems(0.8125)
+}
+
+pub const fn text_body() -> Rems {
+    rems(0.875)
+}
+
+pub const fn text_prose() -> Rems {
+    rems(0.9375)
+}
+
+pub const fn text_heading() -> Rems {
+    rems(1.0)
+}
+
+pub const fn text_display() -> Rems {
+    rems(1.375)
+}
+
+pub const fn icon_xs() -> Rems {
+    rems(0.8125)
+}
+
+pub const fn icon_sm() -> Rems {
+    rems(0.9375)
+}
+
+pub const fn icon_md() -> Rems {
+    rems(1.0625)
+}
+
+pub const CANDIDATE_MONO_FONTS: &[&str] = &[
+    "Cascadia Mono",
+    "Cascadia Code",
+    "Consolas",
+    "JetBrains Mono",
+    "Fira Code",
+    "Menlo",
+    "Monaco",
+    "DejaVu Sans Mono",
+    "Courier New",
+];
+
+const MISSING_PROBE_FONT: &str = "tylos-nonexistent-font-probe-9f7e";
+
+/// Cheaply probes whether `family` is installed on this host without enumerating every font.
+pub fn is_font_installed(cx: &App, family: &str) -> bool {
+    let trimmed = family.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let ts = cx.text_system();
+    let candidate = ts.resolve_font(&font(trimmed.to_string()));
+    let missing = ts.resolve_font(&font(MISSING_PROBE_FONT));
+    candidate != missing
+}
+
+/// Resolves `preferred` to an installed monospace font, falling back safely to prevent GPUI font panics.
+pub fn resolve_installed_mono_font(preferred: &str, cx: &App) -> SharedString {
+    if is_font_installed(cx, preferred) {
+        return SharedString::from(preferred.trim().to_string());
+    }
+    for &fallback in CANDIDATE_MONO_FONTS {
+        if is_font_installed(cx, fallback) {
+            return SharedString::from(fallback);
+        }
+    }
+    SharedString::from(".SystemUIFont")
+}
+
+/// Lists coding monospace fonts actually installed on the user's machine for the Settings selector.
+pub fn available_mono_fonts(cx: &App) -> Vec<&'static str> {
+    let mut found: Vec<&'static str> = CANDIDATE_MONO_FONTS
+        .iter()
+        .copied()
+        .filter(|f| is_font_installed(cx, f))
+        .collect();
+    if found.is_empty() {
+        found.push("Consolas");
+    }
+    found
+}
+
+/// Applies `ui_scale`, monospace font family, and monospace font size onto `gpui-component`'s `Theme`.
+/// Because `gpui-component`'s `Root` calls `window.set_rem_size(cx.theme().font_size)` every frame,
+/// updating `theme.font_size` cleanly scales every `rems(...)` text size, control, padding, and icon.
+pub fn apply_typography(settings: &TylosSettings, cx: &mut App) {
+    let scale = settings.clamped_ui_scale().clamp(MIN_UI_SCALE, MAX_UI_SCALE);
+    let resolved_mono = resolve_installed_mono_font(&settings.font_family, cx);
+    let mono_size = settings.font_size.clamp(11.0, 26.0);
+
+    if let Ok(mut g) = ui_scale_lock().write() {
+        *g = scale;
+    }
+    if let Ok(mut g) = mono_font_lock().write() {
+        *g = resolved_mono.clone();
+    }
+
+    Theme::update(cx, |theme| {
+        theme.font_size = px((16.0 * scale).round());
+        theme.mono_font_family = resolved_mono;
+        theme.mono_font_size = px((mono_size * scale).round());
+    });
+}
+
+/// Applies both color theme palette and typography / UI scale settings atomically.
+pub fn apply_theme_and_typography(
+    settings: &TylosSettings,
+    custom_themes: &[CustomThemeDef],
+    cx: &mut App,
+) {
+    apply_theme(&settings.theme, custom_themes, cx);
+    apply_typography(settings, cx);
 }
 
 /// Applies the requested `ThemePreset` (or extension custom theme) onto the active palette
@@ -266,7 +439,7 @@ pub fn apply_theme(preset: &ThemePreset, custom_themes: &[CustomThemeDef], cx: &
         let btn_fg: Hsla = if palette.is_light {
             rgb(palette.text_primary).into()
         } else {
-            rgb(0xD8D8DF).into()
+            rgb(0xECECF2).into()
         };
         colors.button = rgb(palette.secondary_btn).into();
         colors.button_hover = rgb(palette.secondary_btn_hover).into();
@@ -299,6 +472,8 @@ pub fn apply_theme(preset: &ThemePreset, custom_themes: &[CustomThemeDef], cx: &
         colors.tab_active = rgb(palette.bg_active_tab).into();
         colors.tab_active_foreground = rgb(palette.text_primary).into();
         colors.tab_foreground = rgb(palette.text_secondary).into();
+        theme.font_size = px((16.0 * ui_scale()).round());
+        theme.mono_font_family = mono_font_family();
     });
 }
 
@@ -450,6 +625,88 @@ pub fn git_status_letter(status: FileStatus) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn srgb_channel_to_linear(channel: u8) -> f64 {
+        let c = f64::from(channel) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn relative_luminance(hex: u32) -> f64 {
+        let r = ((hex >> 16) & 0xFF) as u8;
+        let g = ((hex >> 8) & 0xFF) as u8;
+        let b = (hex & 0xFF) as u8;
+        0.2126 * srgb_channel_to_linear(r)
+            + 0.7152 * srgb_channel_to_linear(g)
+            + 0.0722 * srgb_channel_to_linear(b)
+    }
+
+    fn contrast_ratio(fg: u32, bg: u32) -> f64 {
+        let l1 = relative_luminance(fg);
+        let l2 = relative_luminance(bg);
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn all_builtin_palettes_meet_wcag_aa_text_contrast() {
+        let palettes = [
+            ("Obsidian", obsidian_palette()),
+            ("Midnight", midnight_palette()),
+            ("Nord", nord_palette()),
+            ("Light", light_palette()),
+        ];
+
+        for (name, p) in palettes {
+            let surfaces = [
+                ("bg_canvas", p.bg_canvas),
+                ("bg_rail", p.bg_rail),
+                ("bg_sidebar", p.bg_sidebar),
+                ("bg_surface", p.bg_surface),
+                ("bg_elevated", p.bg_elevated),
+            ];
+            let texts = [
+                ("text_primary", p.text_primary),
+                ("text_secondary", p.text_secondary),
+                ("text_muted", p.text_muted),
+            ];
+            for (text_name, fg) in texts {
+                for (surf_name, bg) in surfaces {
+                    let ratio = contrast_ratio(fg, bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{name}: {text_name} (#{fg:06X}) on {surf_name} (#{bg:06X}) has contrast {ratio:.2}:1 (< 4.5:1)"
+                    );
+                }
+            }
+            let primary_btn_ratio = contrast_ratio(p.primary_btn_fg, p.primary_btn);
+            assert!(
+                primary_btn_ratio >= 4.5,
+                "{name}: primary_btn_fg on primary_btn has contrast {primary_btn_ratio:.2}:1 (< 4.5:1)"
+            );
+            let accent_canvas_ratio = contrast_ratio(p.accent, p.bg_canvas);
+            assert!(
+                accent_canvas_ratio >= 4.5,
+                "{name}: accent on bg_canvas has contrast {accent_canvas_ratio:.2}:1 (< 4.5:1)"
+            );
+        }
+    }
+
+    #[test]
+    fn typography_and_icon_scale_are_monotonic_with_safe_floor() {
+        assert!(text_badge().0 >= 0.75);
+        assert!(text_badge().0 < text_meta().0);
+        assert!(text_meta().0 < text_body().0);
+        assert!(text_body().0 < text_prose().0);
+        assert!(text_prose().0 < text_heading().0);
+        assert!(text_heading().0 < text_display().0);
+
+        assert!(icon_xs().0 < icon_sm().0);
+        assert!(icon_sm().0 < icon_md().0);
+    }
 
     #[test]
     fn maps_file_icons_and_git_letters() {

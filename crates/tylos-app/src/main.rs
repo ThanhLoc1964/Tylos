@@ -9,7 +9,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 use tylos_debug::load_all_extensions;
-use tylos_ui::{TylosAppView, apply_theme, register_keybindings_with_overrides};
+use tylos_ui::{
+    TylosAppView, apply_theme_and_typography, register_keybindings_with_overrides,
+};
 use std::io::Write as _;
 use tylos_workspace::{load_settings, tylos_config_dir};
 
@@ -298,16 +300,16 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
-            apply_theme(&settings.theme, &custom_themes, cx);
+            apply_theme_and_typography(&settings, &custom_themes, cx);
             register_keybindings_with_overrides(cx, &keybinding_overrides);
 
             let (init_w, init_h) = if let Some(display) = cx.primary_display() {
                 let ds = display.bounds().size;
-                let w = (f32::from(ds.width) * 0.90).clamp(960.0, 1360.0);
-                let h = (f32::from(ds.height) * 0.88).clamp(600.0, 860.0);
+                let w = (f32::from(ds.width) * 0.92).clamp(1120.0, 1680.0);
+                let h = (f32::from(ds.height) * 0.90).clamp(720.0, 960.0);
                 (px(w), px(h))
             } else {
-                (px(1220.), px(760.))
+                (px(1480.), px(900.))
             };
             let bounds = Bounds::centered(
                 None,
@@ -320,8 +322,8 @@ fn main() {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(Size {
-                    width: px(900.),
-                    height: px(560.),
+                    width: px(960.),
+                    height: px(620.),
                 }),
                 ..TitleBar::window_options()
             };

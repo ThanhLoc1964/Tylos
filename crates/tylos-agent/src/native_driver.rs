@@ -301,7 +301,23 @@ impl NativeSessionHandle {
             ..Default::default()
         };
 
-        // Re-hydrate prior conversation messages when respawning an existing thread.
+        // Merge any imported system context (e.g. Antigravity Brain artifacts, compacted summaries,
+        // or Claude project memory) directly into the leading system prompt so every LLM provider
+        // receives it cleanly and retains it across conversation compaction.
+        let mut imported_system_sections: Vec<String> = Vec::new();
+        for hist in &ctx.initial_history {
+            if hist.role == PersistedMessageRole::System && !hist.content.trim().is_empty() {
+                imported_system_sections.push(hist.content.trim().to_string());
+            }
+        }
+        if !imported_system_sections.is_empty() {
+            system_prompt.push_str("\n\n# Imported Prior Conversation Context & Artifacts\n");
+            let joined = imported_system_sections.join("\n\n---\n\n");
+            let bounded: String = joined.chars().take(16_000).collect();
+            system_prompt.push_str(&bounded);
+        }
+
+        // Re-hydrate prior conversation messages when respawning an existing or imported thread.
         let mut initial_conversation = vec![ChatMessage::system(system_prompt)];
         for hist in &ctx.initial_history {
             match hist.role {

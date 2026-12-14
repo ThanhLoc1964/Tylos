@@ -832,6 +832,9 @@ pub struct AgentTaskRecord {
     pub workspace_kind: TaskWorkspaceKind,
     pub status: PersistedTaskStatus,
     pub status_note: Option<String>,
+    /// Stable external history identifier (e.g. `antigravity:<id>`, `cursor:<id>`) used to
+    /// prevent duplicate task creation when re-importing external project chats.
+    pub external_import_id: Option<String>,
     pub fan_out_group_id: Option<String>,
     pub parent_task_id: Option<String>,
     pub tags: Vec<String>,

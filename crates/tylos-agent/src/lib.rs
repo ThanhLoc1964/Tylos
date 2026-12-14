@@ -32,9 +32,10 @@ pub use driver::{
 };
 pub use history::{
     AttachedConversationContext, ExternalChatSessionSummary, ExternalChatTranscript,
-    ExternalHistorySource, ExternalSessionLocator, build_attached_context,
-    discover_all_external_sessions, format_referenced_conversations_prefix,
-    load_external_transcript, parse_export_file_summaries, parse_export_file_transcripts,
+    ExternalHistorySource, ExternalProjectGroup, ExternalSessionLocator, build_attached_context,
+    build_project_context_entry, discover_all_external_sessions,
+    format_referenced_conversations_prefix, group_sessions_by_project, load_external_transcript,
+    parse_export_file_summaries, parse_export_file_transcripts,
     split_referenced_conversations_prefix,
 };
 pub use mcp::{

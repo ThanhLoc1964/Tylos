@@ -330,19 +330,19 @@ impl TylosAppView {
                                         .items_center()
                                         .child(
                                             Icon::new(LucideIcon::Sparkles)
-                                                .size(px(13.))
+                                                .size(icon_sm())
                                                 .text_color(accent()),
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(text_body())
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                 .text_color(accent())
                                                 .child("INLINE AI EDIT (Ctrl+I)"),
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(text_body())
                                                 .text_color(text_muted())
                                                 .child(SharedString::from(format!(
                                                     "{}:L{}-L{}",
@@ -355,8 +355,8 @@ impl TylosAppView {
                                 .child(
                                     Button::new("inline-edit-close")
                                         .ghost()
-                                        .xsmall()
-                                        .icon(Icon::new(LucideIcon::X).size(px(12.)))
+                                        .small()
+                                        .icon(Icon::new(LucideIcon::X).size(icon_sm()))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.reject_inline_edit(window, cx);
                                         })),
@@ -397,7 +397,7 @@ impl TylosAppView {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_xs()
+                                            .text_size(text_body())
                                             .text_color(danger())
                                             .child(SharedString::from(err)),
                                     )
@@ -405,7 +405,7 @@ impl TylosAppView {
                                         r.child(
                                             Button::new("inline-edit-cfg-prov")
                                                 .primary()
-                                                .xsmall()
+                                                .small()
                                                 .label("Configure Provider")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.inline_edit = None;
@@ -423,7 +423,7 @@ impl TylosAppView {
                                 &sess.original_text,
                                 &sess.preview_text,
                             );
-                            let ff = self.settings.font_family.clone();
+                            let ff = mono_font_family();
                             el.child(
                                 v_flex()
                                     .gap_1p5()
@@ -438,7 +438,7 @@ impl TylosAppView {
                                             .border_1()
                                             .border_color(border_subtle())
                                             .font_family(ff)
-                                            .text_xs()
+                                            .text_size(text_body())
                                             .child(v_flex().w_full().children(
                                                 diff_rows.into_iter().enumerate().map(|(ix, (kind, line))| {
                                                     let (prefix, fg, row_bg) = match kind {
@@ -473,7 +473,7 @@ impl TylosAppView {
                                             .justify_between()
                                             .child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_size(text_body())
                                                     .text_color(text_muted())
                                                     .child(SharedString::from(format!(
                                                         "-{orig_lines} / +{new_lines} lines · Tab Accept · Ctrl+R Retry · Esc Reject"
@@ -485,7 +485,7 @@ impl TylosAppView {
                                                     .child(
                                                         Button::new("inline-edit-retry")
                                                             .ghost()
-                                                            .xsmall()
+                                                            .small()
                                                             .label("Retry")
                                                             .on_click(cx.listener(
                                                                 |this, _, window, cx| {
@@ -498,7 +498,7 @@ impl TylosAppView {
                                                     .child(
                                                         Button::new("inline-edit-reject")
                                                             .secondary()
-                                                            .xsmall()
+                                                            .small()
                                                             .label("Reject")
                                                             .on_click(cx.listener(
                                                                 |this, _, window, cx| {
@@ -511,7 +511,7 @@ impl TylosAppView {
                                                     .child(
                                                         Button::new("inline-edit-accept")
                                                             .primary()
-                                                            .xsmall()
+                                                            .small()
                                                             .label("Accept (Tab)")
                                                             .on_click(cx.listener(
                                                                 |this, _, window, cx| {

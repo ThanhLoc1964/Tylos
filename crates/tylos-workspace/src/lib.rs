@@ -21,9 +21,12 @@ pub use agent_store::{
 };
 pub use hooks::{HookExecutionResult, load_project_hooks, run_lifecycle_hooks};
 pub use rules::{
-    LoadedRuleFile, MAX_PROJECT_RULES_BYTES, ProjectRules, append_memory_entry,
-    global_memory_path, load_effective_rules, load_project_rules, project_memory_path,
-    read_memories, search_memories,
+    ImportedProjectContextEntry, LoadedRuleFile, MAX_PROJECT_RULES_BYTES, ProjectRules,
+    append_memory_entry, clear_project_imported_context, global_memory_path,
+    load_effective_rules, load_project_imported_context_entries, load_project_rules,
+    project_imported_context_dir, project_imported_context_path, project_memory_path,
+    read_memories, remove_project_imported_context_entry, search_memories,
+    upsert_project_imported_context_entries,
 };
 pub use secrets::{is_protected_secret, protect_secret_string, unprotect_secret_string};
 pub use shell_integration::{
@@ -692,6 +695,25 @@ fn default_agent_profile_value() -> String {
     "tylos-native".to_string()
 }
 
+/// Supported UI zoom / scaling bounds (`85%` to `150%`).
+pub const MIN_UI_SCALE: f32 = 0.85;
+pub const MAX_UI_SCALE: f32 = 1.50;
+pub const DEFAULT_UI_SCALE: f32 = 1.0;
+
+fn default_ui_scale() -> f32 {
+    DEFAULT_UI_SCALE
+}
+
+fn default_mono_font_family() -> String {
+    if cfg!(target_os = "macos") {
+        "Menlo".to_string()
+    } else if cfg!(target_os = "windows") {
+        "Cascadia Mono".to_string()
+    } else {
+        "DejaVu Sans Mono".to_string()
+    }
+}
+
 /// Persistent user preferences stored in `%APPDATA%\Tylos\settings.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -699,6 +721,9 @@ pub struct TylosSettings {
     pub theme: ThemePreset,
     pub font_family: String,
     pub font_size: f32,
+    /// Global interface scale multiplier (`0.85..=1.50`, default `1.0`).
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
     pub tab_size: usize,
     pub hard_tabs: bool,
     pub soft_wrap: bool,
@@ -765,8 +790,9 @@ impl Default for TylosSettings {
     fn default() -> Self {
         Self {
             theme: ThemePreset::Obsidian,
-            font_family: "Consolas".to_string(),
-            font_size: 14.0,
+            font_family: default_mono_font_family(),
+            font_size: 15.0,
+            ui_scale: DEFAULT_UI_SCALE,
             tab_size: 4,
             hard_tabs: false,
             soft_wrap: false,
@@ -803,6 +829,14 @@ impl Default for TylosSettings {
 }
 
 impl TylosSettings {
+    /// Returns `ui_scale` clamped into the supported `[0.85, 1.50]` range.
+    pub fn clamped_ui_scale(&self) -> f32 {
+        if !self.ui_scale.is_finite() {
+            return DEFAULT_UI_SCALE;
+        }
+        self.ui_scale.clamp(MIN_UI_SCALE, MAX_UI_SCALE)
+    }
+
     /// Returns the currently selected custom account for `provider`, or `None` when using the system default account.
     pub fn active_account_for(
         &self,
@@ -1275,6 +1309,8 @@ enabled = true
         assert!(loaded.lsp_servers.get("rust").is_some_and(|s| s.enabled));
 
         // New fields default cleanly
+        assert!((loaded.ui_scale - DEFAULT_UI_SCALE).abs() < f32::EPSILON);
+        assert!((loaded.clamped_ui_scale() - DEFAULT_UI_SCALE).abs() < f32::EPSILON);
         assert!(!loaded.workspace_mode_agent_hub);
         assert_eq!(loaded.default_agent_profile, "tylos-native");
         assert!(loaded.agent_providers.is_empty());
