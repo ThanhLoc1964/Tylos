@@ -1,0 +1,94 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tylos-app",
+    "crates/tylos-ui",
+    "crates/tylos-editor",
+    "crates/tylos-workspace",
+    "crates/tylos-git",
+    "crates/tylos-ai",
+    "crates/tylos-search",
+    "crates/tylos-terminal",
+    "crates/tylos-lsp",
+    "crates/tylos-debug",
+    "crates/tylos-agent",
+    "crates/tylos-ipc",
+    "crates/tylos-daemon",
+    "crates/tylos-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Tylos Contributors"]
+
+[workspace.dependencies]
+gpui-kit = { version = "0.13.0", default-features = false, features = [
+    "gpui-pre",
+    "component",
+    "assets",
+    "tree-sitter-rust",
+    "tree-sitter-typescript",
+    "tree-sitter-tsx",
+    "tree-sitter-javascript",
+    "tree-sitter-csharp",
+    "tree-sitter-php",
+    "tree-sitter-html",
+    "tree-sitter-css",
+    "tree-sitter-yaml",
+    "tree-sitter-toml",
+    "tree-sitter-sql",
+    "tree-sitter-markdown",
+    "tree-sitter-diff",
+    "tree-sitter-python",
+    "tree-sitter-go",
+    "tree-sitter-c",
+    "tree-sitter-cpp",
+    "tree-sitter-java",
+    "tree-sitter-kotlin",
+    "tree-sitter-bash",
+    "tree-sitter-ruby",
+    "tree-sitter-lua",
+    "tree-sitter-svelte",
+    "tree-sitter-astro",
+    "tree-sitter-graphql",
+    "tree-sitter-proto",
+    "tree-sitter-swift",
+    "tree-sitter-zig",
+    "tree-sitter-make",
+    "tree-sitter-cmake",
+] }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+dirs = "5"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "net", "fs", "signal"] }
+futures-channel = "0.3"
+futures-util = "0.3"
+ignore = "0.4"
+nucleo-matcher = "0.3"
+sysinfo = "0.33"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+portable-pty = "0.9"
+vt100 = "0.18"
+lsp-types = { version = "0.97.0", features = ["proposed"] }
+regex = "1"
+notify = "9"
+globset = "0.4"
+url = "2.5"
+rusqlite = { version = "0.32", features = ["bundled"] }
+clap = { version = "4", features = ["derive"] }
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "bmp", "jpeg", "webp", "gif"] }
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

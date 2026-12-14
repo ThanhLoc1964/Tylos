@@ -1,0 +1,22 @@
+[package]
+name = "tylos-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "tylos"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit.workspace = true
+tracing-subscriber.workspace = true
+tylos-cli = { path = "../tylos-cli" }
+tylos-debug = { path = "../tylos-debug" }
+tylos-ui = { path = "../tylos-ui" }
+tylos-workspace = { path = "../tylos-workspace" }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"

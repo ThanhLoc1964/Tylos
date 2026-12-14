@@ -1,0 +1,2748 @@
+//! Universal external AI chat history discovery, lazy transcript loading,
+//! cross-agent context formatting, and ChatGPT/Claude export file import.
+//!
+//! Supported local sources (read-only, non-blocking, safe under active WAL writers):
+//! - **Antigravity**: `~/.gemini/antigravity/conversation_summaries.db` + `brain/<id>/.system_generated/logs/transcript.jsonl` + Brain `.md` artifacts
+//! - **Codex / ChatGPT Desktop & CLI**: `~/.codex/state_5.sqlite` + `session_index.jsonl` + `sessions/**/rollout-*.jsonl`
+//! - **Cursor**: `%APPDATA%/Cursor/User/globalStorage/state.vscdb` (`composerData:*` + `bubbleId:*`)
+//! - **Claude Code**: `~/.claude/projects/*/*.jsonl` + sibling `memory/MEMORY.md`
+//! - **OpenCode**: `~/.local/share/opencode/opencode.db` (`session`, `message`, `part`)
+//! - **Gemini CLI**: `~/.gemini/tmp/*/chats/session-*.json` + `logs.json`
+//! - **Exported Files**: ChatGPT Web `conversations.json`, Claude Web `conversations.json`, generic `.jsonl` / `.md`
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
+use tylos_workspace::{
+    PersistedMessage, PersistedMessageRole, PersistedToolCall, dunce_canonicalize,
+};
+
+/// External application or agent CLI where a historical conversation originated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ExternalHistorySource {
+    Antigravity,
+    Codex,
+    Cursor,
+    ClaudeCode,
+    OpenCode,
+    GeminiCli,
+    ChatGptExport,
+}
+
+impl ExternalHistorySource {
+    pub const ALL_LOCAL: &'static [Self] = &[
+        Self::Antigravity,
+        Self::Codex,
+        Self::Cursor,
+        Self::ClaudeCode,
+        Self::OpenCode,
+        Self::GeminiCli,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Antigravity => "antigravity",
+            Self::Codex => "codex",
+            Self::Cursor => "cursor",
+            Self::ClaudeCode => "claude",
+            Self::OpenCode => "opencode",
+            Self::GeminiCli => "gemini",
+            Self::ChatGptExport => "chatgpt-export",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Antigravity => "Antigravity",
+            Self::Codex => "Codex / ChatGPT",
+            Self::Cursor => "Cursor",
+            Self::ClaudeCode => "Claude Code",
+            Self::OpenCode => "OpenCode",
+            Self::GeminiCli => "Gemini CLI",
+            Self::ChatGptExport => "ChatGPT Export",
+        }
+    }
+
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            Self::Antigravity => "AGY",
+            Self::Codex => "GPT",
+            Self::Cursor => "CUR",
+            Self::ClaudeCode => "CLD",
+            Self::OpenCode => "OC",
+            Self::GeminiCli => "GEM",
+            Self::ChatGptExport => "EXP",
+        }
+    }
+
+    /// Preferred built-in Tylos agent profile IDs that can natively resume this source's session ID.
+    pub fn native_profile_ids(self) -> &'static [&'static str] {
+        match self {
+            Self::Antigravity => &["agy-acp", "agy-pty"],
+            Self::Codex => &["codex-acp", "codex-pty"],
+            Self::ClaudeCode => &["claude-acp", "claude-pty"],
+            Self::OpenCode => &["opencode-acp", "opencode-pty"],
+            Self::GeminiCli => &["gemini-acp"],
+            Self::Cursor | Self::ChatGptExport => &[],
+        }
+    }
+
+    /// Returns true if `profile_id` belongs to the same native agent family as this history source.
+    pub fn matches_profile_id(self, profile_id: &str) -> bool {
+        self.native_profile_ids().contains(&profile_id)
+    }
+}
+
+/// On-disk location descriptor used to lazy-load full message turns on demand.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExternalSessionLocator {
+    Antigravity {
+        brain_dir: PathBuf,
+        conversation_id: String,
+    },
+    CodexRollout {
+        path: PathBuf,
+    },
+    ClaudeJsonl {
+        path: PathBuf,
+    },
+    CursorGlobalDb {
+        db_path: PathBuf,
+        composer_id: String,
+    },
+    OpenCodeDb {
+        db_path: PathBuf,
+        session_id: String,
+    },
+    GeminiSession {
+        path: PathBuf,
+    },
+    ChatGptExportFile {
+        path: PathBuf,
+        conversation_index: usize,
+    },
+    MarkdownFile {
+        path: PathBuf,
+    },
+}
+
+/// Lightweight metadata entry for one discovered external conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalChatSessionSummary {
+    /// Globally unique ID (`"{source_id}:{native_session_id}"`).
+    pub id: String,
+    /// Native session/conversation ID in the source app (used for native resume when supported).
+    pub native_session_id: String,
+    pub source: ExternalHistorySource,
+    pub title: String,
+    pub preview: String,
+    pub workspace_paths: Vec<PathBuf>,
+    pub git_branch: Option<String>,
+    pub model: Option<String>,
+    pub updated_at_unix: u64,
+    pub message_count_hint: usize,
+    /// Companion context artifacts (e.g. Antigravity Brain `.md` plans/walkthroughs, Claude `MEMORY.md`).
+    pub artifact_paths: Vec<PathBuf>,
+    pub locator: ExternalSessionLocator,
+}
+
+impl ExternalChatSessionSummary {
+    /// Returns true if any workspace path recorded on this session matches (equals, is inside,
+    /// or contains) any of the active workspace root folders.
+    pub fn matches_workspace_roots(&self, active_roots: &[PathBuf]) -> bool {
+        if active_roots.is_empty() || self.workspace_paths.is_empty() {
+            return false;
+        }
+        let norm_roots: Vec<String> = active_roots
+            .iter()
+            .map(|p| normalize_path_key(p))
+            .filter(|s| !s.is_empty())
+            .collect();
+        for sp in &self.workspace_paths {
+            let sk = normalize_path_key(sp);
+            if sk.is_empty() {
+                continue;
+            }
+            for rk in &norm_roots {
+                if paths_overlap(&sk, rk) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Friendly display label for the primary workspace folder associated with this session.
+    pub fn workspace_display_label(&self) -> Option<String> {
+        let first = self.workspace_paths.first()?;
+        let base = first
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| first.to_string_lossy().into_owned());
+        if self.workspace_paths.len() > 1 {
+            Some(format!("{base} +{}", self.workspace_paths.len() - 1))
+        } else {
+            Some(base)
+        }
+    }
+}
+
+/// Full lazy-loaded conversation transcript + optional companion artifacts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalChatTranscript {
+    pub summary: ExternalChatSessionSummary,
+    pub messages: Vec<PersistedMessage>,
+    /// Pairs of `(artifact_name, bounded_markdown_content)`.
+    pub artifacts: Vec<(String, String)>,
+}
+
+/// Formatted single conversation ready to be attached as a composer context chip.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachedConversationContext {
+    pub id: String,
+    pub source: ExternalHistorySource,
+    pub title: String,
+    pub message_count: usize,
+    pub artifact_count: usize,
+    pub formatted_body: String,
+}
+
+/// Discovers external conversation metadata across all supported local AI apps/CLIs.
+/// Safe to invoke from a background blocking thread; per-source errors are silently skipped.
+pub fn discover_all_external_sessions() -> Vec<ExternalChatSessionSummary> {
+    let mut all = Vec::new();
+    let Some(home) = dirs::home_dir() else {
+        return all;
+    };
+
+    all.extend(scan_antigravity_sessions(&home, 160));
+    all.extend(scan_codex_sessions(&home, 160));
+    all.extend(scan_claude_code_sessions(&home, 100));
+    all.extend(scan_opencode_sessions(&home, 100));
+    all.extend(scan_gemini_cli_sessions(&home, 60));
+
+    if let Some(config_dir) = dirs::config_dir() {
+        all.extend(scan_cursor_sessions(&config_dir, 140));
+    }
+
+    // Deduplicate by composite ID keeping the freshest record.
+    all.sort_by(|a, b| b.updated_at_unix.cmp(&a.updated_at_unix));
+    let mut seen = HashSet::new();
+    all.retain(|s| seen.insert(s.id.clone()));
+    all
+}
+
+/// Lazy-loads full conversation turns + companion artifacts for any discovered session.
+pub fn load_external_transcript(
+    summary: &ExternalChatSessionSummary,
+) -> Result<ExternalChatTranscript> {
+    let mut messages = match &summary.locator {
+        ExternalSessionLocator::Antigravity { brain_dir, .. } => {
+            load_antigravity_transcript_messages(brain_dir)?
+        }
+        ExternalSessionLocator::CodexRollout { path } => load_codex_rollout_messages(path)?,
+        ExternalSessionLocator::ClaudeJsonl { path } => load_claude_jsonl_messages(path)?,
+        ExternalSessionLocator::CursorGlobalDb {
+            db_path,
+            composer_id,
+        } => load_cursor_composer_messages(db_path, composer_id)?,
+        ExternalSessionLocator::OpenCodeDb {
+            db_path,
+            session_id,
+        } => load_opencode_session_messages(db_path, session_id)?,
+        ExternalSessionLocator::GeminiSession { path } => load_gemini_session_messages(path)?,
+        ExternalSessionLocator::ChatGptExportFile {
+            path,
+            conversation_index,
+        } => {
+            let mut list = parse_export_file_transcripts(path)?;
+            if *conversation_index < list.len() {
+                return Ok(list.swap_remove(*conversation_index));
+            }
+            bail!("Exported conversation index out of bounds");
+        }
+        ExternalSessionLocator::MarkdownFile { path } => load_markdown_file_messages(path)?,
+    };
+
+    // Fallback: if no full transcript messages were found on disk, preserve the preview so
+    // the user still gets meaningful context.
+    if messages.is_empty() && !summary.preview.trim().is_empty() {
+        messages.push(PersistedMessage {
+            id: format!("ext-fallback-{}", summary.native_session_id),
+            role: PersistedMessageRole::User,
+            content: summary.preview.clone(),
+            thinking: None,
+            tool_calls: Vec::new(),
+            attachments: Vec::new(),
+            timestamp_unix: summary.updated_at_unix,
+        });
+    }
+
+    let mut artifacts = Vec::new();
+    for art_path in summary.artifact_paths.iter().take(4) {
+        if let Ok(raw) = fs::read_to_string(art_path) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let name = art_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("artifact.md")
+                    .to_string();
+                artifacts.push((name, truncate_chars(trimmed, 6_000)));
+            }
+        }
+    }
+
+    let mut updated_summary = summary.clone();
+    if !messages.is_empty() {
+        updated_summary.message_count_hint = messages.len();
+    }
+
+    Ok(ExternalChatTranscript {
+        summary: updated_summary,
+        messages,
+        artifacts,
+    })
+}
+
+/// Imports an arbitrary exported chat file (ChatGPT Web `conversations.json`, Claude Web export,
+/// Codex/Claude `.jsonl`, or Markdown `.md` / `.txt` notes) into lightweight summaries ready
+/// to preview, attach, or continue.
+pub fn parse_export_file_summaries(path: &Path) -> Result<Vec<ExternalChatSessionSummary>> {
+    let transcripts = parse_export_file_transcripts(path)?;
+    Ok(transcripts.into_iter().map(|t| t.summary).collect())
+}
+
+/// Parses an exported chat file into full transcripts.
+pub fn parse_export_file_transcripts(path: &Path) -> Result<Vec<ExternalChatTranscript>> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if ext == "jsonl" {
+        // Auto-detect Antigravity / Codex / Claude JSONL format.
+        let msgs = load_codex_rollout_messages(path)
+            .ok()
+            .filter(|m| !m.is_empty())
+            .or_else(|| load_claude_jsonl_messages(path).ok().filter(|m| !m.is_empty()))
+            .or_else(|| {
+                let raw = fs::read_to_string(path).ok()?;
+                let parsed = parse_antigravity_transcript_str(&raw);
+                if parsed.is_empty() {
+                    None
+                } else {
+                    Some(parsed)
+                }
+            })
+            .unwrap_or_default();
+        if msgs.is_empty() {
+            bail!("No recognizable chat messages found in JSONL file");
+        }
+        let title = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Imported JSONL Chat")
+            .to_string();
+        let preview = first_user_preview(&msgs);
+        let mtime = file_mtime_unix(path);
+        let native_id = format!("file-{}", fnv1a_hex(&path.to_string_lossy()));
+        let summary = ExternalChatSessionSummary {
+            id: format!("{}:{native_id}", ExternalHistorySource::ChatGptExport.id()),
+            native_session_id: native_id,
+            source: ExternalHistorySource::ChatGptExport,
+            title,
+            preview,
+            workspace_paths: Vec::new(),
+            git_branch: None,
+            model: None,
+            updated_at_unix: mtime,
+            message_count_hint: msgs.len(),
+            artifact_paths: Vec::new(),
+            locator: ExternalSessionLocator::ChatGptExportFile {
+                path: path.to_path_buf(),
+                conversation_index: 0,
+            },
+        };
+        return Ok(vec![ExternalChatTranscript {
+            summary,
+            messages: msgs,
+            artifacts: Vec::new(),
+        }]);
+    }
+
+    if ext == "md" || ext == "txt" {
+        let msgs = load_markdown_file_messages(path)?;
+        let title = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Imported Notes")
+            .to_string();
+        let preview = first_user_preview(&msgs);
+        let mtime = file_mtime_unix(path);
+        let native_id = format!("md-{}", fnv1a_hex(&path.to_string_lossy()));
+        let summary = ExternalChatSessionSummary {
+            id: format!("{}:{native_id}", ExternalHistorySource::ChatGptExport.id()),
+            native_session_id: native_id,
+            source: ExternalHistorySource::ChatGptExport,
+            title,
+            preview,
+            workspace_paths: Vec::new(),
+            git_branch: None,
+            model: None,
+            updated_at_unix: mtime,
+            message_count_hint: msgs.len(),
+            artifact_paths: Vec::new(),
+            locator: ExternalSessionLocator::MarkdownFile {
+                path: path.to_path_buf(),
+            },
+        };
+        return Ok(vec![ExternalChatTranscript {
+            summary,
+            messages: msgs,
+            artifacts: Vec::new(),
+        }]);
+    }
+
+    // JSON export (ChatGPT Web `conversations.json`, Claude Web `conversations.json`, or single conversation JSON)
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("failed to read export file '{}'", path.display()))?;
+    parse_chatgpt_or_claude_export_json(&raw, path)
+}
+
+/// Parses ChatGPT Web (`conversations.json`) or Claude Web (`conversations.json`) JSON payloads.
+pub fn parse_chatgpt_or_claude_export_json(
+    raw: &str,
+    source_path: &Path,
+) -> Result<Vec<ExternalChatTranscript>> {
+    let val: Value =
+        serde_json::from_str(raw).context("export file is not valid JSON")?;
+    let items: Vec<&Value> = if let Some(arr) = val.as_array() {
+        arr.iter().collect()
+    } else if val.is_object() {
+        vec![&val]
+    } else {
+        bail!("JSON root must be an array or conversation object");
+    };
+
+    let mut out = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        if item.get("mapping").and_then(Value::as_object).is_some() {
+            // OpenAI ChatGPT Web export format
+            if let Some(t) = parse_single_chatgpt_web_conversation(item, source_path, idx) {
+                out.push(t);
+            }
+        } else if item.get("chat_messages").and_then(Value::as_array).is_some() {
+            // Claude Web export format
+            if let Some(t) = parse_single_claude_web_conversation(item, source_path, idx) {
+                out.push(t);
+            }
+        } else if item.get("messages").and_then(Value::as_array).is_some() {
+            // Generic `{ title, messages: [{ role, content }] }`
+            if let Some(t) = parse_generic_messages_conversation(item, source_path, idx) {
+                out.push(t);
+            }
+        }
+    }
+
+    if out.is_empty() {
+        bail!(
+            "No ChatGPT, Claude, or chat conversations found in '{}'",
+            source_path.display()
+        );
+    }
+    out.sort_by(|a, b| b.summary.updated_at_unix.cmp(&a.summary.updated_at_unix));
+    Ok(out)
+}
+
+fn parse_single_chatgpt_web_conversation(
+    item: &Value,
+    source_path: &Path,
+    idx: usize,
+) -> Option<ExternalChatTranscript> {
+    let mapping = item.get("mapping")?.as_object()?;
+    let native_id = item
+        .get("id")
+        .or_else(|| item.get("conversation_id"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("chatgpt-{idx}"));
+    let title = item
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("ChatGPT Conversation")
+        .to_string();
+    let updated = item
+        .get("update_time")
+        .or_else(|| item.get("create_time"))
+        .and_then(Value::as_f64)
+        .map(|f| f.max(0.0) as u64)
+        .unwrap_or_else(|| file_mtime_unix(source_path));
+
+    // Walk active branch from `current_node` back to root, then reverse.
+    let mut chain: Vec<&Value> = Vec::new();
+    let mut visited = HashSet::new();
+    let mut cursor = item
+        .get("current_node")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    // Fallback: if `current_node` missing, pick the leaf node with the latest create_time.
+    if cursor.is_none() {
+        cursor = mapping
+            .iter()
+            .filter(|(_, node)| {
+                node.get("children")
+                    .and_then(Value::as_array)
+                    .is_none_or(|c| c.is_empty())
+            })
+            .max_by(|(_, a), (_, b)| {
+                let ta = a
+                    .pointer("/message/create_time")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let tb = b
+                    .pointer("/message/create_time")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                ta.total_cmp(&tb)
+            })
+            .map(|(k, _)| k.clone());
+    }
+
+    while let Some(node_id) = cursor {
+        if !visited.insert(node_id.clone()) {
+            break;
+        }
+        let Some(node) = mapping.get(&node_id) else {
+            break;
+        };
+        chain.push(node);
+        cursor = node
+            .get("parent")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+    }
+    chain.reverse();
+
+    let mut messages = Vec::new();
+    let mut detected_model: Option<String> = None;
+
+    for (mi, node) in chain.iter().enumerate() {
+        let Some(msg) = node.get("message").filter(|v| v.is_object()) else {
+            continue;
+        };
+        let author_role = msg
+            .pointer("/author/role")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let role = match author_role {
+            "user" => PersistedMessageRole::User,
+            "assistant" => PersistedMessageRole::Assistant,
+            _ => continue,
+        };
+        if detected_model.is_none() {
+            detected_model = msg
+                .pointer("/metadata/model_slug")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+        }
+        let mut text_parts = Vec::new();
+        if let Some(parts) = msg.pointer("/content/parts").and_then(Value::as_array) {
+            for p in parts {
+                if let Some(s) = p.as_str() {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        text_parts.push(t.to_string());
+                    }
+                } else if let Some(s) = p.get("text").and_then(Value::as_str) {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        text_parts.push(t.to_string());
+                    }
+                }
+            }
+        } else if let Some(s) = msg.pointer("/content/text").and_then(Value::as_str) {
+            let t = s.trim();
+            if !t.is_empty() {
+                text_parts.push(t.to_string());
+            }
+        }
+        let body = text_parts.join("\n\n");
+        if body.is_empty() {
+            continue;
+        }
+        let ts = msg
+            .get("create_time")
+            .and_then(Value::as_f64)
+            .map(|f| f.max(0.0) as u64)
+            .unwrap_or(updated);
+        messages.push(PersistedMessage {
+            id: format!("cgpt-{native_id}-{mi}"),
+            role,
+            content: body,
+            thinking: None,
+            tool_calls: Vec::new(),
+            attachments: Vec::new(),
+            timestamp_unix: ts,
+        });
+    }
+
+    if messages.is_empty() {
+        return None;
+    }
+
+    let preview = first_user_preview(&messages);
+    Some(ExternalChatTranscript {
+        summary: ExternalChatSessionSummary {
+            id: format!("{}:{native_id}", ExternalHistorySource::ChatGptExport.id()),
+            native_session_id: native_id,
+            source: ExternalHistorySource::ChatGptExport,
+            title,
+            preview,
+            workspace_paths: Vec::new(),
+            git_branch: None,
+            model: detected_model,
+            updated_at_unix: updated,
+            message_count_hint: messages.len(),
+            artifact_paths: Vec::new(),
+            locator: ExternalSessionLocator::ChatGptExportFile {
+                path: source_path.to_path_buf(),
+                conversation_index: idx,
+            },
+        },
+        messages,
+        artifacts: Vec::new(),
+    })
+}
+
+fn parse_single_claude_web_conversation(
+    item: &Value,
+    source_path: &Path,
+    idx: usize,
+) -> Option<ExternalChatTranscript> {
+    let raw_msgs = item.get("chat_messages")?.as_array()?;
+    let native_id = item
+        .get("uuid")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("claude-web-{idx}"));
+    let title = item
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Claude Conversation")
+        .to_string();
+    let updated = item
+        .get("updated_at")
+        .or_else(|| item.get("created_at"))
+        .and_then(Value::as_str)
+        .and_then(parse_iso_timestamp_to_unix)
+        .unwrap_or_else(|| file_mtime_unix(source_path));
+
+    let mut messages = Vec::new();
+    for (mi, m) in raw_msgs.iter().enumerate() {
+        let sender = m.get("sender").and_then(Value::as_str).unwrap_or("");
+        let role = match sender {
+            "human" | "user" => PersistedMessageRole::User,
+            "assistant" => PersistedMessageRole::Assistant,
+            _ => continue,
+        };
+        let text = m
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if text.is_empty() {
+            continue;
+        }
+        let ts = m
+            .get("created_at")
+            .and_then(Value::as_str)
+            .and_then(parse_iso_timestamp_to_unix)
+            .unwrap_or(updated);
+        messages.push(PersistedMessage {
+            id: format!("cweb-{native_id}-{mi}"),
+            role,
+            content: text.to_string(),
+            thinking: None,
+            tool_calls: Vec::new(),
+            attachments: Vec::new(),
+            timestamp_unix: ts,
+        });
+    }
+    if messages.is_empty() {
+        return None;
+    }
+    let preview = first_user_preview(&messages);
+    Some(ExternalChatTranscript {
+        summary: ExternalChatSessionSummary {
+            id: format!("{}:{native_id}", ExternalHistorySource::ChatGptExport.id()),
+            native_session_id: native_id,
+            source: ExternalHistorySource::ChatGptExport,
+            title,
+            preview,
+            workspace_paths: Vec::new(),
+            git_branch: None,
+            model: None,
+            updated_at_unix: updated,
+            message_count_hint: messages.len(),
+            artifact_paths: Vec::new(),
+            locator: ExternalSessionLocator::ChatGptExportFile {
+                path: source_path.to_path_buf(),
+                conversation_index: idx,
+            },
+        },
+        messages,
+        artifacts: Vec::new(),
+    })
+}
+
+fn parse_generic_messages_conversation(
+    item: &Value,
+    source_path: &Path,
+    idx: usize,
+) -> Option<ExternalChatTranscript> {
+    let raw_msgs = item.get("messages")?.as_array()?;
+    let native_id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("generic-{idx}"));
+    let title = item
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Imported Chat")
+        .to_string();
+    let updated = file_mtime_unix(source_path);
+    let mut messages = Vec::new();
+    for (mi, m) in raw_msgs.iter().enumerate() {
+        let role_str = m
+            .get("role")
+            .or_else(|| m.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let role = match role_str {
+            "user" | "human" => PersistedMessageRole::User,
+            "assistant" | "model" | "gemini" => PersistedMessageRole::Assistant,
+            _ => continue,
+        };
+        let text = extract_flexible_content(m.get("content"));
+        if text.is_empty() {
+            continue;
+        }
+        messages.push(PersistedMessage {
+            id: format!("gen-{native_id}-{mi}"),
+            role,
+            content: text,
+            thinking: None,
+            tool_calls: Vec::new(),
+            attachments: Vec::new(),
+            timestamp_unix: updated,
+        });
+    }
+    if messages.is_empty() {
+        return None;
+    }
+    let preview = first_user_preview(&messages);
+    Some(ExternalChatTranscript {
+        summary: ExternalChatSessionSummary {
+            id: format!("{}:{native_id}", ExternalHistorySource::ChatGptExport.id()),
+            native_session_id: native_id,
+            source: ExternalHistorySource::ChatGptExport,
+            title,
+            preview,
+            workspace_paths: Vec::new(),
+            git_branch: None,
+            model: None,
+            updated_at_unix: updated,
+            message_count_hint: messages.len(),
+            artifact_paths: Vec::new(),
+            locator: ExternalSessionLocator::ChatGptExportFile {
+                path: source_path.to_path_buf(),
+                conversation_index: idx,
+            },
+        },
+        messages,
+        artifacts: Vec::new(),
+    })
+}
+
+/// Builds a compact, token-budgeted [`AttachedConversationContext`] from a loaded transcript.
+pub fn build_attached_context(
+    transcript: &ExternalChatTranscript,
+    include_artifacts: bool,
+    max_chars: usize,
+) -> AttachedConversationContext {
+    let mut body = String::new();
+    let ws_label = transcript
+        .summary
+        .workspace_display_label()
+        .map(|w| format!(" · Workspace: {w}"))
+        .unwrap_or_default();
+    body.push_str(&format!(
+        "### [{}] {}{ws_label}\n",
+        transcript.summary.source.label(),
+        transcript.summary.title
+    ));
+
+    let art_budget = if include_artifacts && !transcript.artifacts.is_empty() {
+        (max_chars / 3).min(5_000)
+    } else {
+        0
+    };
+    let msg_budget = max_chars.saturating_sub(art_budget + 256);
+
+    let mut rendered_turns: Vec<String> = Vec::new();
+    for msg in &transcript.messages {
+        let role = match msg.role {
+            PersistedMessageRole::User => "User",
+            PersistedMessageRole::Assistant => "Assistant",
+            PersistedMessageRole::System => "System",
+            PersistedMessageRole::Tool => continue,
+        };
+        let text = msg.content.trim();
+        if text.is_empty() {
+            continue;
+        }
+        rendered_turns.push(format!("[{role}]: {}", truncate_chars(text, 1_400)));
+    }
+
+    // Preserve first user request (original goal) + most recent turns within `msg_budget`.
+    if !rendered_turns.is_empty() {
+        let mut kept_tail: Vec<String> = Vec::new();
+        let mut used = 0usize;
+        let first_turn = rendered_turns.first().cloned();
+        let first_len = first_turn.as_ref().map(|s| s.chars().count() + 1).unwrap_or(0);
+        let tail_start = if rendered_turns.len() > 1 && first_len < msg_budget / 3 {
+            used += first_len;
+            1
+        } else {
+            0
+        };
+        for turn in rendered_turns[tail_start..].iter().rev() {
+            let len = turn.chars().count() + 1;
+            if used + len > msg_budget && !kept_tail.is_empty() {
+                break;
+            }
+            used += len;
+            kept_tail.push(turn.clone());
+        }
+        kept_tail.reverse();
+
+        if tail_start == 1
+            && let Some(first) = first_turn
+        {
+            body.push_str(&first);
+            body.push('\n');
+            if kept_tail.len() + 1 < rendered_turns.len() {
+                body.push_str("...[earlier intermediate turns omitted]...\n");
+            }
+        }
+        for t in kept_tail {
+            body.push_str(&t);
+            body.push('\n');
+        }
+    }
+
+    let mut attached_art_count = 0usize;
+    if include_artifacts && art_budget > 0 {
+        let mut art_used = 0usize;
+        for (name, content) in &transcript.artifacts {
+            let remaining = art_budget.saturating_sub(art_used);
+            if remaining < 120 {
+                break;
+            }
+            let snippet = truncate_chars(content.trim(), remaining.saturating_sub(40));
+            body.push_str(&format!("\n#### Artifact: {name}\n{snippet}\n"));
+            art_used += snippet.chars().count() + name.len() + 20;
+            attached_art_count += 1;
+        }
+    }
+
+    AttachedConversationContext {
+        id: transcript.summary.id.clone(),
+        source: transcript.summary.source,
+        title: transcript.summary.title.clone(),
+        message_count: transcript.messages.len(),
+        artifact_count: attached_art_count,
+        formatted_body: body.trim().to_string(),
+    }
+}
+
+/// Wraps one or more attached external conversations into a structured `<referenced_conversations>`
+/// prefix prepended to a user prompt for seamless cross-app/cross-agent context injection.
+pub fn format_referenced_conversations_prefix(
+    contexts: &[AttachedConversationContext],
+    total_max_chars: usize,
+) -> Option<String> {
+    if contexts.is_empty() {
+        return None;
+    }
+    let per_ctx_budget = (total_max_chars / contexts.len().max(1)).max(1_500);
+    let mut header_titles = Vec::new();
+    let mut sections = Vec::new();
+    for ctx in contexts {
+        let safe_title = ctx.title.replace(['\r', '\n', '|'], " ");
+        header_titles.push(format!("{}::{}", ctx.source.label(), safe_title.trim()));
+        sections.push(truncate_chars(&ctx.formatted_body, per_ctx_budget));
+    }
+    Some(format!(
+        "<referenced_conversations titles=\"{}\">\nUse the following prior conversation(s) from the user's other AI sessions as background context for the request below:\n\n{}\n</referenced_conversations>",
+        header_titles.join(" | "),
+        sections.join("\n\n---\n\n")
+    ))
+}
+
+/// Splits a user message that begins with `<referenced_conversations ...>...</referenced_conversations>`
+/// into `(Vec<(source_label, title)>, clean_user_prompt)` so the chat UI can render compact context
+/// chips instead of raw XML markup.
+pub fn split_referenced_conversations_prefix(
+    content: &str,
+) -> (Vec<(String, String)>, &str) {
+    let trimmed = content.trim_start();
+    if !trimmed.starts_with("<referenced_conversations") {
+        return (Vec::new(), content);
+    }
+    let Some(close_tag_idx) = trimmed.find("</referenced_conversations>") else {
+        return (Vec::new(), content);
+    };
+    let end_idx = close_tag_idx + "</referenced_conversations>".len();
+    let header_end = trimmed.find('>').unwrap_or(0);
+    let header = &trimmed[..header_end];
+
+    let mut chips = Vec::new();
+    if let Some(attr_start) = header.find("titles=\"") {
+        let rest = &header[attr_start + "titles=\"".len()..];
+        if let Some(attr_end) = rest.find('"') {
+            for entry in rest[..attr_end].split(" | ") {
+                let entry = entry.trim();
+                if entry.is_empty() {
+                    continue;
+                }
+                if let Some((src, title)) = entry.split_once("::") {
+                    chips.push((src.trim().to_string(), title.trim().to_string()));
+                } else {
+                    chips.push(("Context".to_string(), entry.to_string()));
+                }
+            }
+        }
+    }
+
+    let remainder = trimmed[end_idx..].trim_start();
+    (chips, remainder)
+}
+
+// =============================================================================
+// Source 1: Antigravity (`~/.gemini/antigravity`)
+// =============================================================================
+
+fn scan_antigravity_sessions(home: &Path, limit: usize) -> Vec<ExternalChatSessionSummary> {
+    let agy_root = home.join(".gemini").join("antigravity");
+    let brain_root = agy_root.join("brain");
+    let db_path = agy_root.join("conversation_summaries.db");
+
+    if let Ok(conn) = open_sqlite_readonly(&db_path) {
+        let mut results = Vec::new();
+        let sql = "SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, COALESCE(parent_conversation_id, '') \
+                   FROM conversation_summaries \
+                   WHERE COALESCE(parent_conversation_id, '') = '' \
+                   ORDER BY last_modified_time DESC \
+                   LIMIT ?1";
+        if let Ok(mut stmt) = conn.prepare(sql)
+            && let Ok(rows) = stmt.query_map([limit as i64], |row| {
+                let conv_id: String = row.get(0)?;
+                let title: String = row.get(1)?;
+                let preview: String = row.get(2)?;
+                let step_count: i64 = row.get(3).unwrap_or(0);
+                let last_mod: String = row.get(4).unwrap_or_default();
+                let ws_uris: String = row.get(5).unwrap_or_default();
+                Ok((conv_id, title, preview, step_count, last_mod, ws_uris))
+            })
+        {
+            for row in rows.flatten() {
+                let (conv_id, title, preview, step_count, last_mod, ws_uris) = row;
+                let brain_dir = brain_root.join(&conv_id);
+                let has_transcript = brain_dir
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript.jsonl")
+                    .is_file();
+                let artifacts = collect_antigravity_brain_artifacts(&brain_dir);
+                if !has_transcript && artifacts.is_empty() && preview.trim().is_empty() {
+                    continue;
+                }
+                let workspace_paths = parse_uri_json_array(&ws_uris);
+                let updated_at_unix = parse_iso_timestamp_to_unix(&last_mod)
+                    .unwrap_or_else(|| file_mtime_unix(&brain_dir));
+                let clean_title = if !title.trim().is_empty() {
+                    title.trim().to_string()
+                } else if !preview.trim().is_empty() {
+                    truncate_chars(preview.trim(), 72)
+                } else {
+                    format!("Antigravity {}", &conv_id[..conv_id.len().min(8)])
+                };
+                results.push(ExternalChatSessionSummary {
+                    id: format!("{}:{conv_id}", ExternalHistorySource::Antigravity.id()),
+                    native_session_id: conv_id.clone(),
+                    source: ExternalHistorySource::Antigravity,
+                    title: clean_title,
+                    preview: truncate_chars(preview.trim(), 160),
+                    workspace_paths,
+                    git_branch: None,
+                    model: None,
+                    updated_at_unix,
+                    message_count_hint: (step_count.max(1) as usize / 6).max(1),
+                    artifact_paths: artifacts,
+                    locator: ExternalSessionLocator::Antigravity {
+                        brain_dir,
+                        conversation_id: conv_id,
+                    },
+                });
+            }
+        }
+        if !results.is_empty() {
+            return results;
+        }
+    }
+
+    // Fallback: scan brain/<uuid>/.system_generated/logs/transcript.jsonl directly.
+    let mut results = Vec::new();
+    let Ok(entries) = fs::read_dir(&brain_root) else {
+        return results;
+    };
+    let mut dirs_with_mtime: Vec<(u64, PathBuf, String)> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let tfile = p
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        if tfile.is_file() {
+            dirs_with_mtime.push((file_mtime_unix(&tfile), p, name));
+        }
+    }
+    dirs_with_mtime.sort_by(|a, b| b.0.cmp(&a.0));
+    for (mtime, brain_dir, conv_id) in dirs_with_mtime.into_iter().take(limit) {
+        let tfile = brain_dir
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        let first_prompt = peek_first_antigravity_user_prompt(&tfile).unwrap_or_default();
+        let title = if first_prompt.is_empty() {
+            format!("Antigravity {}", &conv_id[..conv_id.len().min(8)])
+        } else {
+            truncate_chars(&first_prompt, 72)
+        };
+        let artifacts = collect_antigravity_brain_artifacts(&brain_dir);
+        results.push(ExternalChatSessionSummary {
+            id: format!("{}:{conv_id}", ExternalHistorySource::Antigravity.id()),
+            native_session_id: conv_id.clone(),
+            source: ExternalHistorySource::Antigravity,
+            title,
+            preview: truncate_chars(&first_prompt, 160),
+            workspace_paths: Vec::new(),
+            git_branch: None,
+            model: None,
+            updated_at_unix: mtime,
+            message_count_hint: 2,
+            artifact_paths: artifacts,
+            locator: ExternalSessionLocator::Antigravity {
+                brain_dir,
+                conversation_id: conv_id,
+            },
+        });
+    }
+    results
+}
+
+fn collect_antigravity_brain_artifacts(brain_dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(brain_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".md") && !name.contains(".resolved") {
+            out.push(p);
+        }
+    }
+    // Prioritize plan/walkthrough/task artifacts first.
+    out.sort_by_key(|p| {
+        let lower = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if lower.contains("plan") {
+            0
+        } else if lower.contains("walkthrough") {
+            1
+        } else if lower.contains("task") {
+            2
+        } else {
+            3
+        }
+    });
+    out
+}
+
+fn peek_first_antigravity_user_prompt(transcript_path: &Path) -> Option<String> {
+    let file = fs::File::open(transcript_path).ok()?;
+    let reader = BufReader::new(file);
+    for line in reader.lines().take(30).flatten() {
+        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if val.get("type").and_then(Value::as_str) == Some("USER_INPUT")
+            && let Some(raw) = val.get("content").and_then(Value::as_str)
+        {
+            let clean = extract_antigravity_user_request(raw);
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+fn load_antigravity_transcript_messages(brain_dir: &Path) -> Result<Vec<PersistedMessage>> {
+    let tfile = brain_dir
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    if !tfile.is_file() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(&tfile)
+        .with_context(|| format!("failed to read Antigravity transcript '{}'", tfile.display()))?;
+    Ok(parse_antigravity_transcript_str(&raw))
+}
+
+/// Parses Antigravity `transcript.jsonl` lines into clean [`PersistedMessage`] turns.
+pub fn parse_antigravity_transcript_str(raw: &str) -> Vec<PersistedMessage> {
+    let mut messages: Vec<PersistedMessage> = Vec::new();
+    let mut seq = 0usize;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let step_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+        let ts = val
+            .get("created_at")
+            .and_then(Value::as_str)
+            .and_then(parse_iso_timestamp_to_unix)
+            .unwrap_or(0);
+
+        match step_type {
+            "USER_INPUT" => {
+                let raw_content = val
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let clean = extract_antigravity_user_request(raw_content);
+                if clean.is_empty() {
+                    continue;
+                }
+                seq += 1;
+                messages.push(PersistedMessage {
+                    id: format!("agy-u-{seq}"),
+                    role: PersistedMessageRole::User,
+                    content: clean,
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    attachments: Vec::new(),
+                    timestamp_unix: ts,
+                });
+            }
+            "PLANNER_RESPONSE" => {
+                let text = val
+                    .get("content")
+                    .or_else(|| val.get("response"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let thinking = val
+                    .get("thinking")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let mut tool_calls = Vec::new();
+                if let Some(tcs) = val.get("tool_calls").and_then(Value::as_array) {
+                    for (ti, tc) in tcs.iter().enumerate() {
+                        let name = tc
+                            .get("name")
+                            .or_else(|| tc.get("tool_name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool")
+                            .to_string();
+                        let args_json = tc
+                            .get("arguments")
+                            .or_else(|| tc.get("args"))
+                            .map(|a| {
+                                if let Some(s) = a.as_str() {
+                                    s.to_string()
+                                } else {
+                                    a.to_string()
+                                }
+                            })
+                            .unwrap_or_default();
+                        tool_calls.push(PersistedToolCall {
+                            id: tc
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("agy-tc-{seq}-{ti}")),
+                            name,
+                            arguments_json: truncate_chars(&args_json, 500),
+                            status: "completed".to_string(),
+                            output: None,
+                        });
+                    }
+                }
+
+                if text.is_empty() && tool_calls.is_empty() {
+                    continue;
+                }
+
+                // Coalesce consecutive planner steps within the same assistant turn!
+                if let Some(last) = messages.last_mut()
+                    && last.role == PersistedMessageRole::Assistant
+                {
+                    if !text.is_empty() {
+                        if !last.content.is_empty() {
+                            last.content.push_str("\n\n");
+                        }
+                        last.content.push_str(text);
+                    }
+                    if let Some(th) = thinking
+                        && last.thinking.is_none()
+                    {
+                        last.thinking = Some(truncate_chars(th, 2_000));
+                    }
+                    last.tool_calls.extend(tool_calls);
+                    if ts > 0 {
+                        last.timestamp_unix = ts;
+                    }
+                } else {
+                    seq += 1;
+                    messages.push(PersistedMessage {
+                        id: format!("agy-a-{seq}"),
+                        role: PersistedMessageRole::Assistant,
+                        content: text.to_string(),
+                        thinking: thinking.map(|t| truncate_chars(t, 2_000)),
+                        tool_calls,
+                        attachments: Vec::new(),
+                        timestamp_unix: ts,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Drop assistant turns that only had tool calls with no final text if huge noise,
+    // or keep compact tool-only summary if needed.
+    messages.retain(|m| !m.content.trim().is_empty() || !m.tool_calls.is_empty());
+    messages
+}
+
+fn extract_antigravity_user_request(raw: &str) -> String {
+    if let Some(start) = raw.find("<USER_REQUEST>") {
+        let rest = &raw[start + "<USER_REQUEST>".len()..];
+        if let Some(end) = rest.find("</USER_REQUEST>") {
+            return rest[..end].trim().to_string();
+        }
+        return rest.trim().to_string();
+    }
+    // Strip leading <CONTEXT_SUMMARY>...</CONTEXT_SUMMARY> or <ADDITIONAL_METADATA>...</ADDITIONAL_METADATA>
+    let mut s = raw.trim();
+    if let Some(cs_end) = s.find("</CONTEXT_SUMMARY>") {
+        s = s[cs_end + "</CONTEXT_SUMMARY>".len()..].trim();
+    }
+    if let Some(meta_start) = s.find("<ADDITIONAL_METADATA>") {
+        s = s[..meta_start].trim();
+    }
+    s.to_string()
+}
+
+// =============================================================================
+// Source 2: OpenAI Codex / ChatGPT Desktop & CLI (`~/.codex`)
+// =============================================================================
+
+fn scan_codex_sessions(home: &Path, limit: usize) -> Vec<ExternalChatSessionSummary> {
+    let codex_root = home.join(".codex");
+    if !codex_root.is_dir() {
+        return Vec::new();
+    }
+
+    // Load optional friendly titles from `session_index.jsonl`.
+    let mut title_by_id: HashMap<String, String> = HashMap::new();
+    let idx_path = codex_root.join("session_index.jsonl");
+    if let Ok(file) = fs::File::open(&idx_path) {
+        for line in BufReader::new(file).lines().flatten() {
+            if let Ok(v) = serde_json::from_str::<Value>(&line)
+                && let (Some(id), Some(name)) = (
+                    v.get("id").and_then(Value::as_str),
+                    v.get("thread_name").and_then(Value::as_str),
+                )
+                && !name.trim().is_empty()
+            {
+                title_by_id.insert(id.to_string(), name.trim().to_string());
+            }
+        }
+    }
+
+    // Prefer `state_5.sqlite` (instant indexed query across all threads).
+    let state_db = codex_root.join("state_5.sqlite");
+    if let Ok(conn) = open_sqlite_readonly(&state_db) {
+        let mut results = Vec::new();
+        let sql = "SELECT id, title, cwd, updated_at, rollout_path, git_branch, source, model_provider \
+                   FROM threads \
+                   ORDER BY updated_at DESC \
+                   LIMIT ?1";
+        if let Ok(mut stmt) = conn.prepare(sql)
+            && let Ok(rows) = stmt.query_map([(limit * 2) as i64], |row| {
+                let id: String = row.get(0)?;
+                let title: String = row.get(1).unwrap_or_default();
+                let cwd: String = row.get(2).unwrap_or_default();
+                let updated_at: i64 = row.get(3).unwrap_or(0);
+                let rollout_path: String = row.get(4).unwrap_or_default();
+                let git_branch: Option<String> = row.get(5).ok().flatten();
+                let source: String = row.get(6).unwrap_or_default();
+                let provider: String = row.get(7).unwrap_or_default();
+                Ok((
+                    id,
+                    title,
+                    cwd,
+                    updated_at,
+                    rollout_path,
+                    git_branch,
+                    source,
+                    provider,
+                ))
+            })
+        {
+            for row in rows.flatten() {
+                let (id, title, cwd, updated_at, rollout_path, git_branch, source, provider) = row;
+                // Skip internal subagent/guardian helper threads.
+                if source.contains("\"subagent\"") {
+                    continue;
+                }
+                let rpath = PathBuf::from(&rollout_path);
+                if !rpath.is_file() {
+                    continue;
+                }
+                let best_title = title_by_id
+                    .get(&id)
+                    .cloned()
+                    .or_else(|| {
+                        let t = title.trim();
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some(t.to_string())
+                        }
+                    })
+                    .unwrap_or_else(|| format!("Codex {}", &id[..id.len().min(8)]));
+                let ws_paths = if cwd.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![PathBuf::from(cwd.trim())]
+                };
+                let updated_unix = normalize_unix_secs(updated_at.max(0) as u64);
+                results.push(ExternalChatSessionSummary {
+                    id: format!("{}:{id}", ExternalHistorySource::Codex.id()),
+                    native_session_id: id,
+                    source: ExternalHistorySource::Codex,
+                    title: truncate_chars(&best_title, 90),
+                    preview: truncate_chars(&best_title, 160),
+                    workspace_paths: ws_paths,
+                    git_branch: git_branch.filter(|b| !b.trim().is_empty()),
+                    model: if provider.trim().is_empty() {
+                        None
+                    } else {
+                        Some(provider)
+                    },
+                    updated_at_unix: updated_unix,
+                    message_count_hint: 4,
+                    artifact_paths: Vec::new(),
+                    locator: ExternalSessionLocator::CodexRollout { path: rpath },
+                });
+                if results.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if !results.is_empty() {
+            return results;
+        }
+    }
+
+    // Fallback: walk `~/.codex/sessions/**/rollout-*.jsonl`.
+    let sessions_dir = codex_root.join("sessions");
+    let mut files = Vec::new();
+    collect_files_recursive(&sessions_dir, "jsonl", 5, &mut files);
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let mut results = Vec::new();
+    for (mtime, path) in files.into_iter().take(limit) {
+        if let Some(summary) = peek_codex_rollout_summary(&path, mtime, &title_by_id) {
+            results.push(summary);
+        }
+    }
+    results
+}
+
+fn peek_codex_rollout_summary(
+    path: &Path,
+    mtime: u64,
+    title_by_id: &HashMap<String, String>,
+) -> Option<ExternalChatSessionSummary> {
+    let file = fs::File::open(path).ok()?;
+    let reader = BufReader::new(file);
+    let mut session_id = String::new();
+    let mut cwd = None;
+    let mut branch = None;
+    let mut model = None;
+    let mut first_user = String::new();
+
+    for line in reader.lines().take(35).flatten() {
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let top_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+        if top_type == "session_meta"
+            && let Some(p) = v.get("payload")
+        {
+            if session_id.is_empty() {
+                session_id = p
+                    .get("id")
+                    .or_else(|| p.get("session_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+            }
+            if cwd.is_none() {
+                cwd = p
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from);
+            }
+            if branch.is_none() {
+                branch = p
+                    .pointer("/git/branch")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+            }
+            if model.is_none() {
+                model = p
+                    .get("model_provider")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+            }
+        } else if top_type == "event_msg"
+            && first_user.is_empty()
+            && v.pointer("/payload/type").and_then(Value::as_str) == Some("user_message")
+            && let Some(m) = v.pointer("/payload/message").and_then(Value::as_str)
+        {
+            first_user = m.trim().to_string();
+        }
+    }
+
+    if session_id.is_empty() {
+        session_id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("codex")
+            .to_string();
+    }
+    let title = title_by_id
+        .get(&session_id)
+        .cloned()
+        .or_else(|| {
+            if first_user.is_empty() {
+                None
+            } else {
+                Some(truncate_chars(&first_user, 76))
+            }
+        })
+        .unwrap_or_else(|| format!("Codex {}", &session_id[..session_id.len().min(8)]));
+
+    Some(ExternalChatSessionSummary {
+        id: format!("{}:{session_id}", ExternalHistorySource::Codex.id()),
+        native_session_id: session_id,
+        source: ExternalHistorySource::Codex,
+        title,
+        preview: truncate_chars(&first_user, 160),
+        workspace_paths: cwd.into_iter().collect(),
+        git_branch: branch,
+        model,
+        updated_at_unix: mtime,
+        message_count_hint: 2,
+        artifact_paths: Vec::new(),
+        locator: ExternalSessionLocator::CodexRollout {
+            path: path.to_path_buf(),
+        },
+    })
+}
+
+fn load_codex_rollout_messages(path: &Path) -> Result<Vec<PersistedMessage>> {
+    let file = fs::File::open(path)
+        .with_context(|| format!("failed to open Codex rollout '{}'", path.display()))?;
+    let reader = BufReader::new(file);
+    let mut event_msgs: Vec<PersistedMessage> = Vec::new();
+    let mut response_msgs: Vec<PersistedMessage> = Vec::new();
+    let mut seq = 0usize;
+
+    for line in reader.lines().flatten() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let ts = v
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(parse_iso_timestamp_to_unix)
+            .unwrap_or(0);
+        let top_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+        let Some(payload) = v.get("payload") else {
+            continue;
+        };
+
+        if top_type == "event_msg" {
+            let ptype = payload.get("type").and_then(Value::as_str).unwrap_or("");
+            match ptype {
+                "user_message" => {
+                    let msg = payload
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !msg.is_empty() {
+                        seq += 1;
+                        event_msgs.push(PersistedMessage {
+                            id: format!("codex-u-{seq}"),
+                            role: PersistedMessageRole::User,
+                            content: msg.to_string(),
+                            thinking: None,
+                            tool_calls: Vec::new(),
+                            attachments: Vec::new(),
+                            timestamp_unix: ts,
+                        });
+                    }
+                }
+                "agent_message" => {
+                    let msg = payload
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !msg.is_empty() {
+                        append_or_coalesce_assistant(&mut event_msgs, msg, None, ts, &mut seq, "codex");
+                    }
+                }
+                _ => {}
+            }
+        } else if top_type == "response_item"
+            && payload.get("type").and_then(Value::as_str) == Some("message")
+        {
+            let role = match payload.get("role").and_then(Value::as_str).unwrap_or("") {
+                "user" => PersistedMessageRole::User,
+                "assistant" => PersistedMessageRole::Assistant,
+                _ => continue,
+            };
+            let text = extract_flexible_content(payload.get("content"));
+            let clean = text.trim();
+            if clean.is_empty() || clean.starts_with("<environment_context>") {
+                continue;
+            }
+            if role == PersistedMessageRole::Assistant {
+                append_or_coalesce_assistant(&mut response_msgs, clean, None, ts, &mut seq, "codex-r");
+            } else {
+                seq += 1;
+                response_msgs.push(PersistedMessage {
+                    id: format!("codex-ru-{seq}"),
+                    role,
+                    content: clean.to_string(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    attachments: Vec::new(),
+                    timestamp_unix: ts,
+                });
+            }
+        }
+    }
+
+    // Prefer clean `event_msg` stream when present (Codex logs both `event_msg` and duplicate `response_item`).
+    if !event_msgs.is_empty() {
+        Ok(event_msgs)
+    } else {
+        Ok(response_msgs)
+    }
+}
+
+// =============================================================================
+// Source 3: Claude Code (`~/.claude/projects/*/*.jsonl`)
+// =============================================================================
+
+fn scan_claude_code_sessions(home: &Path, limit: usize) -> Vec<ExternalChatSessionSummary> {
+    let projects_dir = home.join(".claude").join("projects");
+    if !projects_dir.is_dir() {
+        return Vec::new();
+    }
+    let mut files = Vec::new();
+    collect_files_recursive(&projects_dir, "jsonl", 3, &mut files);
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let mut results = Vec::new();
+    for (mtime, path) in files.into_iter().take(limit) {
+        if let Some(summary) = peek_claude_jsonl_summary(&path, mtime) {
+            results.push(summary);
+        }
+    }
+    results
+}
+
+fn peek_claude_jsonl_summary(path: &Path, mtime: u64) -> Option<ExternalChatSessionSummary> {
+    let file = fs::File::open(path).ok()?;
+    let reader = BufReader::new(file);
+    let mut session_id = String::new();
+    let mut cwd: Option<PathBuf> = None;
+    let mut model: Option<String> = None;
+    let mut first_user = String::new();
+    let mut msg_count = 0usize;
+
+    for line in reader.lines().take(60).flatten() {
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if session_id.is_empty()
+            && let Some(sid) = v.get("sessionId").and_then(Value::as_str)
+        {
+            session_id = sid.to_string();
+        }
+        if cwd.is_none()
+            && let Some(c) = v.get("cwd").and_then(Value::as_str)
+            && !c.trim().is_empty()
+        {
+            cwd = Some(PathBuf::from(c.trim()));
+        }
+        let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind == "user" || kind == "assistant" {
+            msg_count += 1;
+            if kind == "user" && first_user.is_empty() {
+                let txt = strip_claude_ide_tags(&extract_flexible_content(
+                    v.pointer("/message/content"),
+                ));
+                let clean = txt.trim();
+                if !clean.is_empty() && !clean.starts_with("<local-command") {
+                    first_user = clean.to_string();
+                }
+            }
+            if kind == "assistant" && model.is_none() {
+                model = v
+                    .pointer("/message/model")
+                    .and_then(Value::as_str)
+                    .filter(|m| *m != "<synthetic>")
+                    .map(str::to_string);
+            }
+        }
+    }
+
+    if msg_count == 0 {
+        return None;
+    }
+    if session_id.is_empty() {
+        session_id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("claude")
+            .to_string();
+    }
+
+    // Discover sibling `memory/MEMORY.md` artifact if present.
+    let mut artifacts = Vec::new();
+    if let Some(parent) = path.parent() {
+        let mem_file = parent.join("memory").join("MEMORY.md");
+        if mem_file.is_file() {
+            artifacts.push(mem_file);
+        }
+    }
+
+    let title = if first_user.is_empty() {
+        format!("Claude Code {}", &session_id[..session_id.len().min(8)])
+    } else {
+        truncate_chars(&first_user, 76)
+    };
+
+    Some(ExternalChatSessionSummary {
+        id: format!("{}:{session_id}", ExternalHistorySource::ClaudeCode.id()),
+        native_session_id: session_id,
+        source: ExternalHistorySource::ClaudeCode,
+        title,
+        preview: truncate_chars(&first_user, 160),
+        workspace_paths: cwd.into_iter().collect(),
+        git_branch: None,
+        model,
+        updated_at_unix: mtime,
+        message_count_hint: msg_count,
+        artifact_paths: artifacts,
+        locator: ExternalSessionLocator::ClaudeJsonl {
+            path: path.to_path_buf(),
+        },
+    })
+}
+
+fn load_claude_jsonl_messages(path: &Path) -> Result<Vec<PersistedMessage>> {
+    let file = fs::File::open(path)
+        .with_context(|| format!("failed to open Claude transcript '{}'", path.display()))?;
+    let reader = BufReader::new(file);
+    let mut messages = Vec::new();
+    let mut seq = 0usize;
+
+    for line in reader.lines().flatten() {
+        let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind != "user" && kind != "assistant" {
+            continue;
+        }
+        let ts = v
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(parse_iso_timestamp_to_unix)
+            .unwrap_or(0);
+        let content_val = v.pointer("/message/content");
+        let raw_text = extract_flexible_content(content_val);
+        let text = if kind == "user" {
+            strip_claude_ide_tags(&raw_text)
+        } else {
+            raw_text
+        };
+        let thinking = extract_thinking_block(content_val);
+        let clean = text.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        if kind == "user" {
+            seq += 1;
+            messages.push(PersistedMessage {
+                id: format!("cld-u-{seq}"),
+                role: PersistedMessageRole::User,
+                content: clean.to_string(),
+                thinking: None,
+                tool_calls: Vec::new(),
+                attachments: Vec::new(),
+                timestamp_unix: ts,
+            });
+        } else {
+            append_or_coalesce_assistant(&mut messages, clean, thinking.as_deref(), ts, &mut seq, "cld");
+        }
+    }
+    Ok(messages)
+}
+
+fn strip_claude_ide_tags(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    for tag in ["ide_opened_file", "ide_selection", "system-reminder"] {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        while let Some(start) = s.find(&open) {
+            if let Some(rel_end) = s[start..].find(&close) {
+                let end = start + rel_end + close.len();
+                s.replace_range(start..end, "");
+            } else {
+                break;
+            }
+        }
+    }
+    s.trim().to_string()
+}
+
+// =============================================================================
+// Source 4: Cursor (`%APPDATA%/Cursor/User/globalStorage/state.vscdb`)
+// =============================================================================
+
+fn scan_cursor_sessions(config_dir: &Path, limit: usize) -> Vec<ExternalChatSessionSummary> {
+    let db_path = config_dir
+        .join("Cursor")
+        .join("User")
+        .join("globalStorage")
+        .join("state.vscdb");
+    let Ok(conn) = open_sqlite_readonly(&db_path) else {
+        return Vec::new();
+    };
+
+    // Fast B-tree primary-key range scan on `cursorDiskKV` (`composerData:*`) skipping empty stubs.
+    let sql = "SELECT key, value FROM cursorDiskKV \
+               WHERE key >= 'composerData:' AND key < 'composerData;' AND length(value) > 450";
+    let mut results = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(sql)
+        && let Ok(rows) = stmt.query_map([], |row| {
+            let key: String = row.get(0)?;
+            let val: String = row.get(1)?;
+            Ok((key, val))
+        })
+    {
+        for row in rows.flatten() {
+            let (_key, raw) = row;
+            let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let hdr_count = v
+                .get("fullConversationHeadersOnly")
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            if hdr_count == 0 {
+                continue;
+            }
+            let cid = v
+                .get("composerId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if cid.is_empty() {
+                continue;
+            }
+            let updated_ms = v
+                .get("lastUpdatedAt")
+                .or_else(|| v.get("createdAt"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let updated_unix = normalize_unix_secs(updated_ms);
+            let name = v
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Cursor Chat {}", &cid[..cid.len().min(8)]));
+            let subtitle = v
+                .get("subtitle")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let ws_paths = extract_cursor_workspace_hints(&v);
+            results.push(ExternalChatSessionSummary {
+                id: format!("{}:{cid}", ExternalHistorySource::Cursor.id()),
+                native_session_id: cid.clone(),
+                source: ExternalHistorySource::Cursor,
+                title: truncate_chars(&name, 90),
+                preview: truncate_chars(subtitle, 160),
+                workspace_paths: ws_paths,
+                git_branch: None,
+                model: v
+                    .pointer("/modelConfig/modelName")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                updated_at_unix: updated_unix,
+                message_count_hint: (hdr_count / 2).max(1),
+                artifact_paths: Vec::new(),
+                locator: ExternalSessionLocator::CursorGlobalDb {
+                    db_path: db_path.clone(),
+                    composer_id: cid,
+                },
+            });
+        }
+    }
+
+    results.sort_by(|a, b| b.updated_at_unix.cmp(&a.updated_at_unix));
+    results.truncate(limit);
+    results
+}
+
+fn extract_cursor_workspace_hints(v: &Value) -> Vec<PathBuf> {
+    let mut dirs_seen = Vec::new();
+    if let Some(arr) = v.pointer("/context/folderSelections").and_then(Value::as_array) {
+        for f in arr {
+            if let Some(uri) = f.pointer("/uri/fsPath").or_else(|| f.pointer("/uri/path")).and_then(Value::as_str) {
+                let p = decode_file_uri_or_path(uri);
+                if !p.as_os_str().is_empty() && !dirs_seen.contains(&p) {
+                    dirs_seen.push(p);
+                }
+            }
+        }
+    }
+    if dirs_seen.is_empty()
+        && let Some(arr) = v.pointer("/context/fileSelections").and_then(Value::as_array)
+    {
+        for f in arr.iter().take(4) {
+            if let Some(uri) = f.pointer("/uri/fsPath").or_else(|| f.pointer("/uri/path")).and_then(Value::as_str) {
+                let p = decode_file_uri_or_path(uri);
+                if let Some(parent) = p.parent()
+                    && !dirs_seen.iter().any(|existing| existing == parent)
+                {
+                    dirs_seen.push(parent.to_path_buf());
+                }
+            }
+        }
+    }
+    if dirs_seen.is_empty()
+        && let Some(arr) = v.get("newlyCreatedFiles").and_then(Value::as_array)
+    {
+        for f in arr.iter().take(3) {
+            if let Some(uri) = f.pointer("/uri/fsPath").or_else(|| f.pointer("/uri/path")).and_then(Value::as_str) {
+                let p = decode_file_uri_or_path(uri);
+                if let Some(parent) = p.parent()
+                    && !dirs_seen.iter().any(|existing| existing == parent)
+                {
+                    dirs_seen.push(parent.to_path_buf());
+                }
+            }
+        }
+    }
+    dirs_seen
+}
+
+fn load_cursor_composer_messages(
+    db_path: &Path,
+    composer_id: &str,
+) -> Result<Vec<PersistedMessage>> {
+    let conn = open_sqlite_readonly(db_path)
+        .with_context(|| format!("failed to open Cursor DB '{}'", db_path.display()))?;
+    let key = format!("composerData:{composer_id}");
+    let raw: String = conn
+        .query_row(
+            "SELECT value FROM cursorDiskKV WHERE key = ?1",
+            [&key],
+            |r| r.get(0),
+        )
+        .context("Cursor composer entry not found")?;
+    let val: Value = serde_json::from_str(&raw)?;
+    let headers = val
+        .get("fullConversationHeadersOnly")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let base_ts = normalize_unix_secs(
+        val.get("createdAt")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+    );
+
+    let mut stmt = conn.prepare("SELECT value FROM cursorDiskKV WHERE key = ?1")?;
+    let mut messages = Vec::new();
+    let mut seq = 0usize;
+
+    for hdr in headers {
+        let Some(bid) = hdr.get("bubbleId").and_then(Value::as_str) else {
+            continue;
+        };
+        let bkey = format!("bubbleId:{composer_id}:{bid}");
+        let Ok(braw) = stmt.query_row([&bkey], |r| r.get::<_, String>(0)) else {
+            continue;
+        };
+        let Ok(bv) = serde_json::from_str::<Value>(&braw) else {
+            continue;
+        };
+        let btype = bv.get("type").and_then(Value::as_i64).unwrap_or(0);
+        let text = bv
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let thinking = bv
+            .pointer("/thinking/text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if text.is_empty() {
+            continue;
+        }
+        let ts = bv
+            .get("createdAt")
+            .and_then(Value::as_str)
+            .and_then(parse_iso_timestamp_to_unix)
+            .unwrap_or(base_ts);
+        if btype == 1 {
+            seq += 1;
+            messages.push(PersistedMessage {
+                id: format!("cur-u-{seq}"),
+                role: PersistedMessageRole::User,
+                content: text.to_string(),
+                thinking: None,
+                tool_calls: Vec::new(),
+                attachments: Vec::new(),
+                timestamp_unix: ts,
+            });
+        } else if btype == 2 {
+            append_or_coalesce_assistant(&mut messages, text, thinking, ts, &mut seq, "cur");
+        }
+    }
+    Ok(messages)
+}
+
+// =============================================================================
+// Source 5: OpenCode (`~/.local/share/opencode/opencode.db`)
+// =============================================================================
+
+fn scan_opencode_sessions(home: &Path, limit: usize) -> Vec<ExternalChatSessionSummary> {
+    let db_path = home
+        .join(".local")
+        .join("share")
+        .join("opencode")
+        .join("opencode.db");
+    let Ok(conn) = open_sqlite_readonly(&db_path) else {
+        return Vec::new();
+    };
+    let sql = "SELECT id, title, directory, model, time_updated \
+               FROM session \
+               WHERE time_archived IS NULL AND COALESCE(parent_id, '') = '' \
+               ORDER BY time_updated DESC \
+               LIMIT ?1";
+    let mut results = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(sql)
+        && let Ok(rows) = stmt.query_map([limit as i64], |row| {
+            let id: String = row.get(0)?;
+            let title: String = row.get(1).unwrap_or_default();
+            let directory: String = row.get(2).unwrap_or_default();
+            let model: Option<String> = row.get(3).ok().flatten();
+            let time_updated: i64 = row.get(4).unwrap_or(0);
+            Ok((id, title, directory, model, time_updated))
+        })
+    {
+        for row in rows.flatten() {
+            let (id, title, directory, model, time_updated) = row;
+            let clean_title = if title.trim().is_empty() {
+                format!("OpenCode {}", &id[..id.len().min(10)])
+            } else {
+                title.trim().to_string()
+            };
+            let ws_paths = if directory.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![PathBuf::from(directory.trim())]
+            };
+            results.push(ExternalChatSessionSummary {
+                id: format!("{}:{id}", ExternalHistorySource::OpenCode.id()),
+                native_session_id: id.clone(),
+                source: ExternalHistorySource::OpenCode,
+                title: truncate_chars(&clean_title, 90),
+                preview: truncate_chars(&clean_title, 160),
+                workspace_paths: ws_paths,
+                git_branch: None,
+                model: model.filter(|m| !m.trim().is_empty()),
+                updated_at_unix: normalize_unix_secs(time_updated.max(0) as u64),
+                message_count_hint: 4,
+                artifact_paths: Vec::new(),
+                locator: ExternalSessionLocator::OpenCodeDb {
+                    db_path: db_path.clone(),
+                    session_id: id,
+                },
+            });
+        }
+    }
+    results
+}
+
+fn load_opencode_session_messages(
+    db_path: &Path,
+    session_id: &str,
+) -> Result<Vec<PersistedMessage>> {
+    let conn = open_sqlite_readonly(db_path)
+        .with_context(|| format!("failed to open OpenCode DB '{}'", db_path.display()))?;
+
+    let mut msg_roles: Vec<(String, PersistedMessageRole, u64)> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, data, time_created FROM message WHERE session_id = ?1 ORDER BY time_created ASC",
+        )?;
+        let rows = stmt.query_map([session_id], |row| {
+            let id: String = row.get(0)?;
+            let data: String = row.get(1)?;
+            let tc: i64 = row.get(2).unwrap_or(0);
+            Ok((id, data, tc))
+        })?;
+        for row in rows.flatten() {
+            let (mid, data, tc) = row;
+            let Ok(v) = serde_json::from_str::<Value>(&data) else {
+                continue;
+            };
+            let role = match v.get("role").and_then(Value::as_str).unwrap_or("") {
+                "user" => PersistedMessageRole::User,
+                "assistant" => PersistedMessageRole::Assistant,
+                _ => continue,
+            };
+            msg_roles.push((mid, role, normalize_unix_secs(tc.max(0) as u64)));
+        }
+    }
+
+    let mut parts_by_msg: HashMap<String, Vec<String>> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT message_id, data FROM part WHERE session_id = ?1 ORDER BY time_created ASC",
+        )?;
+        let rows = stmt.query_map([session_id], |row| {
+            let mid: String = row.get(0)?;
+            let data: String = row.get(1)?;
+            Ok((mid, data))
+        })?;
+        for row in rows.flatten() {
+            let (mid, data) = row;
+            let Ok(v) = serde_json::from_str::<Value>(&data) else {
+                continue;
+            };
+            if v.get("type").and_then(Value::as_str) == Some("text")
+                && let Some(t) = v.get("text").and_then(Value::as_str)
+                && !t.trim().is_empty()
+            {
+                parts_by_msg
+                    .entry(mid)
+                    .or_default()
+                    .push(t.trim().to_string());
+            }
+        }
+    }
+
+    let mut messages = Vec::new();
+    let mut seq = 0usize;
+    for (mid, role, ts) in msg_roles {
+        let Some(parts) = parts_by_msg.remove(&mid) else {
+            continue;
+        };
+        let text = parts.join("\n\n");
+        if text.trim().is_empty() {
+            continue;
+        }
+        if role == PersistedMessageRole::Assistant {
+            append_or_coalesce_assistant(&mut messages, &text, None, ts, &mut seq, "oc");
+        } else {
+            seq += 1;
+            messages.push(PersistedMessage {
+                id: format!("oc-u-{seq}"),
+                role,
+                content: text,
+                thinking: None,
+                tool_calls: Vec::new(),
+                attachments: Vec::new(),
+                timestamp_unix: ts,
+            });
+        }
+    }
+    Ok(messages)
+}
+
+// =============================================================================
+// Source 6: Gemini CLI (`~/.gemini/tmp/*/chats/session-*.json` + `logs.json`)
+// =============================================================================
+
+fn scan_gemini_cli_sessions(home: &Path, limit: usize) -> Vec<ExternalChatSessionSummary> {
+    let tmp_root = home.join(".gemini").join("tmp");
+    let Ok(proj_dirs) = fs::read_dir(&tmp_root) else {
+        return Vec::new();
+    };
+    let mut results = Vec::new();
+    for entry in proj_dirs.flatten() {
+        let proj_dir = entry.path();
+        if !proj_dir.is_dir() {
+            continue;
+        }
+        let proj_root = fs::read_to_string(proj_dir.join(".project_root"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let chats_dir = proj_dir.join("chats");
+        if let Ok(chat_files) = fs::read_dir(&chats_dir) {
+            for cf in chat_files.flatten() {
+                let p = cf.path();
+                if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                if let Ok(msgs) = load_gemini_session_messages(&p)
+                    && !msgs.is_empty()
+                {
+                    let native_id = p
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("gemini")
+                        .to_string();
+                    let preview = first_user_preview(&msgs);
+                    let title = if preview.is_empty() {
+                        format!("Gemini CLI {native_id}")
+                    } else {
+                        truncate_chars(&preview, 76)
+                    };
+                    results.push(ExternalChatSessionSummary {
+                        id: format!("{}:{native_id}", ExternalHistorySource::GeminiCli.id()),
+                        native_session_id: native_id,
+                        source: ExternalHistorySource::GeminiCli,
+                        title,
+                        preview: truncate_chars(&preview, 160),
+                        workspace_paths: proj_root.clone().into_iter().collect(),
+                        git_branch: None,
+                        model: None,
+                        updated_at_unix: file_mtime_unix(&p),
+                        message_count_hint: msgs.len(),
+                        artifact_paths: Vec::new(),
+                        locator: ExternalSessionLocator::GeminiSession { path: p },
+                    });
+                }
+            }
+        }
+    }
+    results.sort_by(|a, b| b.updated_at_unix.cmp(&a.updated_at_unix));
+    results.truncate(limit);
+    results
+}
+
+fn load_gemini_session_messages(path: &Path) -> Result<Vec<PersistedMessage>> {
+    let raw = fs::read_to_string(path)?;
+    let val: Value = serde_json::from_str(&raw)?;
+    let arr = val
+        .get("messages")
+        .and_then(Value::as_array)
+        .or_else(|| val.as_array());
+    let Some(items) = arr else {
+        return Ok(Vec::new());
+    };
+    let mtime = file_mtime_unix(path);
+    let mut messages = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let kind = item
+            .get("type")
+            .or_else(|| item.get("role"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let role = match kind {
+            "user" => PersistedMessageRole::User,
+            "gemini" | "model" | "assistant" => PersistedMessageRole::Assistant,
+            _ => continue,
+        };
+        let text = extract_flexible_content(item.get("content").or_else(|| item.get("message")));
+        if text.trim().is_empty() {
+            continue;
+        }
+        let ts = item
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(parse_iso_timestamp_to_unix)
+            .unwrap_or(mtime);
+        messages.push(PersistedMessage {
+            id: format!("gem-{i}"),
+            role,
+            content: text.trim().to_string(),
+            thinking: None,
+            tool_calls: Vec::new(),
+            attachments: Vec::new(),
+            timestamp_unix: ts,
+        });
+    }
+    Ok(messages)
+}
+
+fn load_markdown_file_messages(path: &Path) -> Result<Vec<PersistedMessage>> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("failed to read markdown file '{}'", path.display()))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(vec![PersistedMessage {
+        id: "md-0".to_string(),
+        role: PersistedMessageRole::User,
+        content: truncate_chars(trimmed, 24_000),
+        thinking: None,
+        tool_calls: Vec::new(),
+        attachments: Vec::new(),
+        timestamp_unix: file_mtime_unix(path),
+    }])
+}
+
+// =============================================================================
+// Shared Utilities
+// =============================================================================
+
+fn open_sqlite_readonly(path: &Path) -> Result<Connection> {
+    if !path.is_file() {
+        bail!("sqlite file does not exist");
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let _ = conn.busy_timeout(Duration::from_millis(200));
+    Ok(conn)
+}
+
+fn append_or_coalesce_assistant(
+    messages: &mut Vec<PersistedMessage>,
+    text: &str,
+    thinking: Option<&str>,
+    ts: u64,
+    seq: &mut usize,
+    prefix: &str,
+) {
+    if let Some(last) = messages.last_mut()
+        && last.role == PersistedMessageRole::Assistant
+    {
+        if !last.content.is_empty() {
+            last.content.push_str("\n\n");
+        }
+        last.content.push_str(text);
+        if let Some(th) = thinking
+            && last.thinking.is_none()
+        {
+            last.thinking = Some(truncate_chars(th, 2_000));
+        }
+        if ts > 0 {
+            last.timestamp_unix = ts;
+        }
+        return;
+    }
+    *seq += 1;
+    messages.push(PersistedMessage {
+        id: format!("{prefix}-a-{seq}"),
+        role: PersistedMessageRole::Assistant,
+        content: text.to_string(),
+        thinking: thinking.map(|t| truncate_chars(t, 2_000)),
+        tool_calls: Vec::new(),
+        attachments: Vec::new(),
+        timestamp_unix: ts,
+    });
+}
+
+fn extract_flexible_content(val: Option<&Value>) -> String {
+    let Some(v) = val else {
+        return String::new();
+    };
+    if let Some(s) = v.as_str() {
+        return s.to_string();
+    }
+    if let Some(arr) = v.as_array() {
+        let mut parts = Vec::new();
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                if !s.trim().is_empty() {
+                    parts.push(s.trim().to_string());
+                }
+                continue;
+            }
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+            if matches!(
+                item_type,
+                "" | "text" | "input_text" | "output_text" | "markdown"
+            ) && let Some(t) = item.get("text").and_then(Value::as_str)
+                && !t.trim().is_empty()
+            {
+                parts.push(t.trim().to_string());
+            }
+        }
+        return parts.join("\n\n");
+    }
+    String::new()
+}
+
+fn extract_thinking_block(val: Option<&Value>) -> Option<String> {
+    let arr = val?.as_array()?;
+    let mut parts = Vec::new();
+    for item in arr {
+        if item.get("type").and_then(Value::as_str) == Some("thinking")
+            && let Some(t) = item
+                .get("thinking")
+                .or_else(|| item.get("text"))
+                .and_then(Value::as_str)
+            && !t.trim().is_empty()
+        {
+            parts.push(t.trim().to_string());
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
+fn parse_uri_json_array(raw: &str) -> Vec<PathBuf> {
+    let Ok(arr) = serde_json::from_str::<Vec<String>>(raw) else {
+        return Vec::new();
+    };
+    arr.into_iter()
+        .map(|s| decode_file_uri_or_path(&s))
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect()
+}
+
+fn decode_file_uri_or_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("file:///") {
+        let decoded = percent_decode_utf8(rest);
+        // On Windows `file:///d%3A/Foo` -> `d:/Foo`; on Unix preserve leading `/`.
+        #[cfg(windows)]
+        {
+            return PathBuf::from(decoded.replace('/', "\\"));
+        }
+        #[cfg(not(windows))]
+        {
+            return PathBuf::from(format!("/{decoded}"));
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        return PathBuf::from(percent_decode_utf8(rest));
+    }
+    PathBuf::from(trimmed)
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn normalize_path_key(path: &Path) -> String {
+    let resolved = if path.exists() {
+        dunce_canonicalize(path)
+    } else {
+        path.to_path_buf()
+    };
+    let s = resolved
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
+    #[cfg(windows)]
+    {
+        s.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        s
+    }
+}
+
+fn paths_overlap(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let a_prefix = format!("{a}/");
+    let b_prefix = format!("{b}/");
+    a.starts_with(&b_prefix) || b.starts_with(&a_prefix)
+}
+
+fn collect_files_recursive(
+    dir: &Path,
+    ext_filter: &str,
+    max_depth: usize,
+    out: &mut Vec<(u64, PathBuf)>,
+) {
+    if max_depth == 0 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_files_recursive(&p, ext_filter, max_depth - 1, out);
+        } else if p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case(ext_filter))
+        {
+            out.push((file_mtime_unix(&p), p));
+        }
+    }
+}
+
+fn file_mtime_unix(path: &Path) -> u64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn normalize_unix_secs(raw: u64) -> u64 {
+    if raw > 10_000_000_000 {
+        raw / 1_000
+    } else {
+        raw
+    }
+}
+
+/// Lightweight ISO-8601 / SQLite UTC timestamp parser (`YYYY-MM-DD[T ]HH:MM:SS...`) -> Unix seconds.
+pub fn parse_iso_timestamp_to_unix(s: &str) -> Option<u64> {
+    let bytes = s.trim().as_bytes();
+    if bytes.len() < 19 {
+        return None;
+    }
+    let year: i64 = std::str::from_utf8(&bytes[0..4]).ok()?.parse().ok()?;
+    let month: i64 = std::str::from_utf8(&bytes[5..7]).ok()?.parse().ok()?;
+    let day: i64 = std::str::from_utf8(&bytes[8..10]).ok()?.parse().ok()?;
+    let hour: i64 = std::str::from_utf8(&bytes[11..13]).ok()?.parse().ok()?;
+    let min: i64 = std::str::from_utf8(&bytes[14..16]).ok()?.parse().ok()?;
+    let sec: i64 = std::str::from_utf8(&bytes[17..19]).ok()?.parse().ok()?;
+    if !(1970..=2200).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+    {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let total = days * 86_400 + hour * 3_600 + min * 60 + sec;
+    if total >= 0 { Some(total as u64) } else { None }
+}
+
+// Howard Hinnant's civil-from-days inverse algorithm (days since 1970-01-01).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = m + if m > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn first_user_preview(messages: &[PersistedMessage]) -> String {
+    let text = messages
+        .iter()
+        .find(|m| m.role == PersistedMessageRole::User && !m.content.trim().is_empty())
+        .or_else(|| messages.first())
+        .map(|m| m.content.trim())
+        .unwrap_or("");
+    truncate_chars(text, 160)
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn fnv1a_hex(input: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in input.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_antigravity_transcript_and_strips_user_wrapper() {
+        let sample = r#"{"type":"USER_INPUT","created_at":"2026-12-13T10:00:00Z","content":"<CONTEXT_SUMMARY>old</CONTEXT_SUMMARY>\n<USER_REQUEST>\nFix login timeout bug\n</USER_REQUEST>\n<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>"}
+{"type":"PLANNER_RESPONSE","created_at":"2026-12-13T10:00:05Z","thinking":"Check auth middleware","tool_calls":[{"id":"t1","name":"read_file","arguments":{"Path":"src/auth.rs"}}]}
+{"type":"PLANNER_RESPONSE","created_at":"2026-12-13T10:00:10Z","content":"Fixed the timeout by raising token refresh leeway to 60s."}"#;
+        let msgs = parse_antigravity_transcript_str(sample);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].role, PersistedMessageRole::User);
+        assert_eq!(msgs[0].content, "Fix login timeout bug");
+        assert_eq!(msgs[1].role, PersistedMessageRole::Assistant);
+        assert!(msgs[1].content.contains("Fixed the timeout"));
+        assert_eq!(msgs[1].thinking.as_deref(), Some("Check auth middleware"));
+        assert_eq!(msgs[1].tool_calls.len(), 1);
+        assert_eq!(msgs[1].tool_calls[0].name, "read_file");
+    }
+
+    #[test]
+    fn parses_chatgpt_web_conversations_json_export() {
+        let json = r#"[
+            {
+                "id": "conv-abc",
+                "title": "Design Tylos Sync",
+                "create_time": 1734000000.0,
+                "update_time": 1734000100.0,
+                "current_node": "n3",
+                "mapping": {
+                    "root": { "id": "root", "parent": null, "children": ["n1"], "message": null },
+                    "n1": {
+                        "id": "n1", "parent": "root", "children": ["n2"],
+                        "message": { "author": { "role": "user" }, "create_time": 1734000010.0, "content": { "parts": ["How should we sync chat context?"] } }
+                    },
+                    "n2": {
+                        "id": "n2", "parent": "n1", "children": ["n3"],
+                        "message": { "author": { "role": "assistant" }, "create_time": 1734000020.0, "metadata": { "model_slug": "gpt-4o" }, "content": { "parts": ["Use read-only SQLite + lazy loading."] } }
+                    },
+                    "n3": {
+                        "id": "n3", "parent": "n2", "children": [],
+                        "message": { "author": { "role": "user" }, "create_time": 1734000030.0, "content": { "parts": ["Great, add cross-agent chips too."] } }
+                    }
+                }
+            }
+        ]"#;
+        let transcripts =
+            parse_chatgpt_or_claude_export_json(json, Path::new("conversations.json")).unwrap();
+        assert_eq!(transcripts.len(), 1);
+        let t = &transcripts[0];
+        assert_eq!(t.summary.title, "Design Tylos Sync");
+        assert_eq!(t.summary.model.as_deref(), Some("gpt-4o"));
+        assert_eq!(t.messages.len(), 3);
+        assert_eq!(t.messages[0].content, "How should we sync chat context?");
+        assert_eq!(t.messages[1].content, "Use read-only SQLite + lazy loading.");
+        assert_eq!(t.messages[2].content, "Great, add cross-agent chips too.");
+    }
+
+    #[test]
+    fn formats_and_splits_referenced_conversations_cleanly() {
+        let ctx = AttachedConversationContext {
+            id: "antigravity:123".into(),
+            source: ExternalHistorySource::Antigravity,
+            title: "Auth Refactor".into(),
+            message_count: 6,
+            artifact_count: 1,
+            formatted_body: "### [Antigravity] Auth Refactor\n[User]: Fix JWT".into(),
+        };
+        let prefix = format_referenced_conversations_prefix(&[ctx], 8_000).unwrap();
+        let full = format!("{prefix}\n\nNow implement refresh rotation.");
+        let (chips, clean_prompt) = split_referenced_conversations_prefix(&full);
+        assert_eq!(chips, vec![("Antigravity".to_string(), "Auth Refactor".to_string())]);
+        assert_eq!(clean_prompt, "Now implement refresh rotation.");
+    }
+
+    #[test]
+    fn workspace_matching_decodes_windows_file_uris() {
+        let uris = r#"["file:///d%3A/VAA/Source/vaa-portal-fe","file:///d%3A/VAA/Source/vaa-portal-be"]"#;
+        let paths = parse_uri_json_array(uris);
+        assert_eq!(paths.len(), 2);
+        let summary = ExternalChatSessionSummary {
+            id: "antigravity:1".into(),
+            native_session_id: "1".into(),
+            source: ExternalHistorySource::Antigravity,
+            title: "Test".into(),
+            preview: String::new(),
+            workspace_paths: paths,
+            git_branch: None,
+            model: None,
+            updated_at_unix: 100,
+            message_count_hint: 2,
+            artifact_paths: Vec::new(),
+            locator: ExternalSessionLocator::MarkdownFile {
+                path: PathBuf::from("test.md"),
+            },
+        };
+        #[cfg(windows)]
+        {
+            assert!(summary.matches_workspace_roots(&[PathBuf::from(r"D:\VAA\Source\vaa-portal-be")]));
+            assert!(!summary.matches_workspace_roots(&[PathBuf::from(r"D:\Other\Project")]));
+        }
+    }
+
+    #[test]
+    fn parses_codex_rollout_without_duplicating_event_and_response_items() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tylos_codex_rollout_test_{}.jsonl",
+            std::process::id()
+        ));
+        let sample = r#"{"timestamp":"2026-12-10T06:35:10Z","type":"session_meta","payload":{"id":"codex-1","cwd":"D:/Work"}}
+{"timestamp":"2026-12-10T06:35:11Z","type":"event_msg","payload":{"type":"user_message","message":"Explain the bug"}}
+{"timestamp":"2026-12-10T06:35:11Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Explain the bug"}]}}
+{"timestamp":"2026-12-10T06:35:15Z","type":"event_msg","payload":{"type":"agent_message","message":"The race condition occurs on line 42."}}
+{"timestamp":"2026-12-10T06:35:15Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"The race condition occurs on line 42."}]}}"#;
+        let _ = fs::write(&tmp, sample);
+        let msgs = load_codex_rollout_messages(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].content, "Explain the bug");
+        assert_eq!(msgs[1].content, "The race condition occurs on line 42.");
+    }
+
+    #[test]
+    fn native_profile_ids_match_builtin_agent_registry() {
+        let reg = crate::AgentRegistry::default();
+        for src in ExternalHistorySource::ALL_LOCAL {
+            for pid in src.native_profile_ids() {
+                assert!(
+                    reg.get(pid).is_some(),
+                    "ExternalHistorySource::{src:?} native profile '{pid}' missing from AgentRegistry"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn smoke_discovers_and_loads_real_local_sessions_if_present() {
+        let t0 = std::time::Instant::now();
+        let sessions = discover_all_external_sessions();
+        let elapsed = t0.elapsed();
+        let mut by_source: HashMap<ExternalHistorySource, usize> = HashMap::new();
+        for s in &sessions {
+            *by_source.entry(s.source).or_insert(0) += 1;
+        }
+        eprintln!(
+            "Discovered {} external sessions in {:?}: {:?}",
+            sessions.len(),
+            elapsed,
+            by_source
+        );
+        // Verify we can lazy-load at least 1 real transcript per discovered source cleanly.
+        for src in ExternalHistorySource::ALL_LOCAL {
+            if let Some(sample) = sessions.iter().find(|s| s.source == *src) {
+                let loaded = load_external_transcript(sample)
+                    .unwrap_or_else(|e| panic!("failed loading {:?} sample '{}': {e}", src, sample.title));
+                eprintln!(
+                    "  [{:?}] '{}' -> {} msgs, {} artifacts",
+                    src,
+                    loaded.summary.title,
+                    loaded.messages.len(),
+                    loaded.artifacts.len()
+                );
+            }
+        }
+    }
+}

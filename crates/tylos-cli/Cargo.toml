@@ -1,0 +1,30 @@
+[package]
+name = "tylos-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "tylos-cli"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+lsp-types.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+tylos-agent = { path = "../tylos-agent" }
+tylos-editor = { path = "../tylos-editor" }
+tylos-git = { path = "../tylos-git" }
+tylos-ipc = { path = "../tylos-ipc" }
+tylos-lsp = { path = "../tylos-lsp" }
+tylos-search = { path = "../tylos-search" }
+tylos-terminal = { path = "../tylos-terminal" }
+tylos-workspace = { path = "../tylos-workspace" }
+
+[dev-dependencies]
+tylos-ai = { path = "../tylos-ai" }
+tylos-daemon = { path = "../tylos-daemon" }

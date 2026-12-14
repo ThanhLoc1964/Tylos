@@ -1,0 +1,30 @@
+[package]
+name = "tylos-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+dirs.workspace = true
+futures-channel.workspace = true
+futures-util.workspace = true
+gpui-kit.workspace = true
+image.workspace = true
+lsp-types.workspace = true
+regex.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tylos-agent = { path = "../tylos-agent" }
+tylos-ai = { path = "../tylos-ai" }
+tylos-debug = { path = "../tylos-debug" }
+tylos-editor = { path = "../tylos-editor" }
+tylos-git = { path = "../tylos-git" }
+tylos-ipc = { path = "../tylos-ipc" }
+tylos-lsp = { path = "../tylos-lsp" }
+tylos-search = { path = "../tylos-search" }
+tylos-terminal = { path = "../tylos-terminal" }
+tylos-workspace = { path = "../tylos-workspace" }
+url.workspace = true

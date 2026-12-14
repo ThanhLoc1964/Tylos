@@ -1,0 +1,15 @@
+[package]
+name = "tylos-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+globset.workspace = true
+ignore.workspace = true
+nucleo-matcher.workspace = true
+regex.workspace = true
+serde.workspace = true
+tylos-workspace = { path = "../tylos-workspace" }

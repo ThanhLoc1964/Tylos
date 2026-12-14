@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Tylos
+GenericName=Multi-Agent Code Editor
+Comment=Native Rust and GPUI IDE for multi-repo workspaces and parallel AI agents
+Exec=tylos %F
+Icon=tylos
+Terminal=false
+Categories=Development;IDE;TextEditor;
+MimeType=inode/directory;text/plain;application/json;
+StartupWMClass=tylos
+StartupNotify=true
+Keywords=ide;code;editor;rust;git;ai;agent;
