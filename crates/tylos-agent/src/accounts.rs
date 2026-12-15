@@ -1375,6 +1375,7 @@ pub fn run_account_oauth_login_and_wait(
                 bail!("Sign-in cancelled.");
             }
 
+            #[allow(unused_mut)]
             let mut login_cmd = build_resolved_command("agy", &["login"], &extra_env)?;
             #[cfg(windows)]
             login_cmd.creation_flags(CREATE_NO_WINDOW);
@@ -1410,6 +1411,7 @@ pub fn run_account_oauth_login_and_wait(
             })
         }
         AgentAccountProvider::Codex => {
+            #[allow(unused_mut)]
             let mut login_cmd = build_resolved_command("codex", &["login"], &extra_env)?;
             #[cfg(windows)]
             login_cmd.creation_flags(CREATE_NO_WINDOW);
@@ -1465,6 +1467,7 @@ pub fn run_account_oauth_login_and_wait(
             .is_ok_and(|(c, _, _)| c == 0);
 
             if supports_auth_login {
+                #[allow(unused_mut)]
                 let mut login_cmd =
                     build_resolved_command("claude", &["auth", "login"], &extra_env)?;
                 #[cfg(windows)]
@@ -1561,17 +1564,16 @@ pub fn launch_interactive_account_login(
         apply_account_config_to_env(a, &mut extra_env);
     }
 
-    let login_cmd = match provider {
-        AgentAccountProvider::Antigravity => {
-            format!("\"{}\" logout & \"{}\" login", resolved.program, resolved.program)
-        }
-        AgentAccountProvider::Codex => format!("\"{}\" login", resolved.program),
-        AgentAccountProvider::Claude => format!("\"{}\" login", resolved.program),
-        AgentAccountProvider::Gemini => format!("\"{}\"", resolved.program),
-    };
-
     #[cfg(windows)]
     {
+        let login_cmd = match provider {
+            AgentAccountProvider::Antigravity => {
+                format!("\"{}\" logout & \"{}\" login", resolved.program, resolved.program)
+            }
+            AgentAccountProvider::Codex => format!("\"{}\" login", resolved.program),
+            AgentAccountProvider::Claude => format!("\"{}\" login", resolved.program),
+            AgentAccountProvider::Gemini => format!("\"{}\"", resolved.program),
+        };
         let title = format!("Tylos - {} Sign In", provider.display_name());
         let mut cmd = Command::new("cmd.exe");
         cmd.args(["/C", "start", &title, "cmd.exe", "/K", &login_cmd]);

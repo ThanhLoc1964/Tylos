@@ -6,7 +6,9 @@
 //! - `Directory\Background\shell\Tylos` (right-click empty background inside a folder)
 //! - `*\shell\Tylos` (right-click any file, including `.code-workspace`)
 
-use anyhow::{Context, Result, bail};
+#[cfg(windows)]
+use anyhow::Context;
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 

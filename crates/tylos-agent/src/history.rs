@@ -4312,6 +4312,7 @@ mod tests {
                 path: PathBuf::from("test.md"),
             },
         };
+        assert_eq!(summary.workspace_paths.len(), 2);
         #[cfg(windows)]
         {
             assert!(summary.matches_workspace_roots(&[PathBuf::from(r"D:\VAA\Source\vaa-portal-be")]));

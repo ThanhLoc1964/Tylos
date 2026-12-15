@@ -8,12 +8,16 @@ pub use jobs::{
 use anyhow::{Context, Result};
 use futures_channel::mpsc;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+#[cfg(windows)]
 use std::collections::HashSet;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
+#[cfg(windows)]
+use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1365,7 +1369,11 @@ impl TerminalSession {
                                 guard.flush_remaining();
                             }
 
-                            if !exited_bg.swap(true, Ordering::Relaxed) {
+                            exited_bg.store(true, Ordering::Release);
+                            let already_exited = status_bg
+                                .lock()
+                                .is_ok_and(|g| g.status == TerminalStatus::Exited);
+                            if !already_exited {
                                 let mut exit_code = None;
                                 for attempt in 0..10 {
                                     if let Ok(mut guard) = child_bg.lock()
@@ -1380,14 +1388,20 @@ impl TerminalSession {
                                     std::thread::sleep(Duration::from_millis(10));
                                 }
 
-                                if let Ok(mut guard) = status_bg.lock() {
+                                let mut emitted = false;
+                                if let Ok(mut guard) = status_bg.lock()
+                                    && guard.status != TerminalStatus::Exited
+                                {
                                     let reason = match exit_code {
                                         Some(code) => format!("exited with code {code}"),
                                         None => "process exited".to_string(),
                                     };
                                     guard.transition(TerminalStatus::Exited, exit_code, reason);
+                                    emitted = true;
                                 }
-                                let _ = tx_bg.unbounded_send(());
+                                if emitted {
+                                    let _ = tx_bg.unbounded_send(());
+                                }
                             }
                             break;
                         }
@@ -1462,15 +1476,20 @@ impl TerminalSession {
                         {
                             guard.flush_remaining();
                         }
-                        if !exited_wd.swap(true, Ordering::Relaxed) {
-                            let code = exit_status.exit_code() as i32;
-                            if let Ok(mut guard) = status_wd.lock() {
-                                guard.transition(
-                                    TerminalStatus::Exited,
-                                    Some(code),
-                                    format!("exited with code {code}"),
-                                );
-                            }
+                        exited_wd.store(true, Ordering::Release);
+                        let code = exit_status.exit_code() as i32;
+                        let mut emitted = false;
+                        if let Ok(mut guard) = status_wd.lock()
+                            && guard.status != TerminalStatus::Exited
+                        {
+                            guard.transition(
+                                TerminalStatus::Exited,
+                                Some(code),
+                                format!("exited with code {code}"),
+                            );
+                            emitted = true;
+                        }
+                        if emitted {
                             let _ = tx.unbounded_send(());
                         }
                         break;
@@ -1640,8 +1659,9 @@ impl TerminalSession {
         {
             guard.flush_remaining();
         }
-        if !self.exited.swap(true, Ordering::Relaxed)
-            && let Ok(mut guard) = self.status_state.lock()
+        self.exited.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.status_state.lock()
+            && guard.status != TerminalStatus::Exited
         {
             guard.transition(TerminalStatus::Exited, exit_code, "killed");
         }
