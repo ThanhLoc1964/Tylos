@@ -398,6 +398,7 @@ fn apply_worktree_setup(
             let dst = worktree_path.join(trimmed);
             if src.is_dir() && fs::symlink_metadata(&dst).is_err() {
                 create_dir_link(&src, &dst)?;
+                ensure_linked_dir_excluded_in_git(repo_root, worktree_path, trimmed);
             }
         }
     }
@@ -480,6 +481,73 @@ fn create_dir_link(src: &Path, dst: &Path) -> Result<()> {
             )
         })
     }
+}
+
+/// Ensures a linked heavy directory (`node_modules`, `.venv`, etc.) created in `worktree_path`
+/// does not appear as an untracked symlink in `git status`.
+///
+/// On Unix (macOS/Linux), `.gitignore` rules with a trailing slash (e.g. `node_modules/`) only
+/// match real directories, not symlinks (mode `120000`). If Git reports the newly linked untracked
+/// path in `git status --porcelain`, append `/<rel>` (without trailing slash) to the repository's
+/// local `.git/info/exclude` so `git status`, `git add -A`, and clean `remove_worktree` stay clean
+/// without modifying tracked `.gitignore` files.
+fn ensure_linked_dir_excluded_in_git(repo_root: &Path, worktree_path: &Path, dir_name: &str) {
+    let rel = dir_name.replace('\\', "/");
+    let rel = rel.trim_matches('/');
+    if rel.is_empty() {
+        return;
+    }
+
+    // Never exclude tracked paths.
+    if git_succeeds(repo_root, &["ls-files", "--error-unmatch", "--", rel], true) {
+        return;
+    }
+
+    // Only write `.git/info/exclude` if Git actually flags the linked path in `git status`.
+    let Ok(status) = run_git_stdout(worktree_path, &["status", "--porcelain", "--", rel], true)
+    else {
+        return;
+    };
+    if status.trim().is_empty() {
+        return;
+    }
+
+    let Ok(exclude_raw) = run_git_stdout(repo_root, &["rev-parse", "--git-path", "info/exclude"], true)
+    else {
+        return;
+    };
+    let exclude_trimmed = exclude_raw.trim();
+    if exclude_trimmed.is_empty() {
+        return;
+    }
+    let exclude_path = {
+        let p = PathBuf::from(exclude_trimmed);
+        if p.is_absolute() {
+            p
+        } else {
+            repo_root.join(p)
+        }
+    };
+
+    let pattern = format!("/{rel}");
+    let existing = fs::read_to_string(&exclude_path).unwrap_or_default();
+    if existing
+        .lines()
+        .any(|line| line.trim() == pattern || line.trim() == rel)
+    {
+        return;
+    }
+
+    if let Some(parent) = exclude_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(&pattern);
+    updated.push('\n');
+    let _ = fs::write(&exclude_path, updated);
 }
 
 fn run_setup_hook_command(worktree_path: &Path, cmd_line: &str) -> Result<()> {
@@ -1646,5 +1714,31 @@ mod tests {
         assert!(wt_cand.size_bytes > 0);
 
         remove_worktree(&repo, &wt_dest, true, Some("feat/sparse-web")).unwrap();
+    }
+
+    #[test]
+    fn linked_unignored_heavy_dir_is_excluded_locally_for_clean_removal() {
+        let (guard, repo, main_branch) = make_temp_repo("exclude_linked");
+        let heavy_marker = repo.join(".venv").join("pyvenv.cfg");
+        fs::create_dir_all(heavy_marker.parent().unwrap()).unwrap();
+        fs::write(&heavy_marker, "home = /usr/bin\n").unwrap();
+
+        let wt_dest = guard.0.join("wt_excl");
+        let setup = WorktreeSetupOptions {
+            copy_env_files: false,
+            junction_heavy_dirs: true,
+            heavy_dir_names: vec![".venv".to_string()],
+            custom_hook_cmd: None,
+        };
+        create_worktree(&repo, "feat/excl", Some(&main_branch), Some(&wt_dest), &setup).unwrap();
+        assert!(wt_dest.join(".venv").join("pyvenv.cfg").is_file());
+
+        // Even though `.gitignore` never listed `.venv`, `.git/info/exclude` hides the link so
+        // `remove_worktree(..., force=false)` succeeds cleanly without touching the target.
+        let status = run_git_stdout(&wt_dest, &["status", "--porcelain", "-uall"], true).unwrap();
+        assert!(status.trim().is_empty(), "expected clean worktree status, got: {status}");
+        remove_worktree(&repo, &wt_dest, false, Some("feat/excl")).unwrap();
+        assert!(!wt_dest.exists());
+        assert!(heavy_marker.is_file());
     }
 }
