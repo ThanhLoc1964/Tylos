@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock, broadcast, watch};
 use tylos_agent::{
@@ -258,6 +258,8 @@ pub struct AgentManager {
     respawn_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     lsp_manager: Arc<LspManager>,
     diagnostics_cache: tylos_ai::DiagnosticsCache,
+    shutting_down: AtomicBool,
+    forwarder_gate: Mutex<()>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -295,12 +297,15 @@ impl AgentManager {
             respawn_locks: Mutex::new(HashMap::new()),
             lsp_manager,
             diagnostics_cache,
+            shutting_down: AtomicBool::new(false),
+            forwarder_gate: Mutex::new(()),
             shutdown_tx,
         });
 
         let mgr_bg = Arc::clone(&mgr);
+        let mut fwd_shutdown = mgr.shutdown_tx.subscribe();
         tokio::spawn(async move {
-            mgr_bg.run_event_forwarder().await;
+            mgr_bg.run_event_forwarder(&mut fwd_shutdown).await;
         });
 
         let mgr_sched = Arc::clone(&mgr);
@@ -476,18 +481,34 @@ impl AgentManager {
         }
     }
 
-    async fn run_event_forwarder(self: Arc<Self>) {
+    async fn run_event_forwarder(self: Arc<Self>, shutdown_rx: &mut watch::Receiver<bool>) {
         let mut rx = self.event_bus.subscribe();
         loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    self.process_agent_event(&ev).await;
-                    self.emit_daemon_event(DaemonEvent::agent(ev));
+            if self.shutting_down.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
                 }
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::warn!("agent event forwarder lagged by {skipped} events");
+                res = rx.recv() => {
+                    match res {
+                        Ok(ev) => {
+                            let _gate = self.forwarder_gate.lock().await;
+                            if self.shutting_down.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            self.process_agent_event(&ev).await;
+                            self.emit_daemon_event(DaemonEvent::agent(ev));
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!("agent event forwarder lagged by {skipped} events");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     }
@@ -815,6 +836,10 @@ impl AgentManager {
                 else {
                     return;
                 };
+                let _gate = mgr.forwarder_gate.lock().await;
+                if mgr.shutting_down.load(Ordering::SeqCst) {
+                    return;
+                }
                 let task_snap = {
                     let mut state = mgr.state.write().await;
                     let live_status = mgr.sessions.read().await.get(&tid).map(|h| h.status());
@@ -1445,6 +1470,7 @@ impl AgentManager {
     /// Stops all live sessions, transitions active tasks to `Exited`, and flushes
     /// task stores to SQLite WAL before signaling the server accept loop to terminate.
     pub async fn prepare_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
         self.emit_daemon_event(DaemonEvent::DaemonStopping);
         let handles: Vec<Arc<dyn AgentSessionHandle>> = {
             let mut guard = self.sessions.write().await;
@@ -1453,6 +1479,9 @@ impl AgentManager {
         for handle in handles {
             let _ = handle.stop().await;
         }
+        // Wait for any in-flight event forwarder / diff refresh persistence to finish
+        // before transitioning active tasks to Exited and flushing to SQLite WAL.
+        let _gate = self.forwarder_gate.lock().await;
         self.pending_permissions.write().await.clear();
 
         let now = unix_secs();
@@ -1760,75 +1789,82 @@ impl AgentManager {
         };
         let ext_session_id = handle.external_session_id();
 
-        let (summary, proj_entry_clone, record_clone) = {
-            let mut state = self.state.write().await;
-            let proj_entry = state
-                .projects
-                .register_or_touch_workspace(
-                    canon_root.clone(),
-                    None,
-                    params.workspace_file.clone(),
-                    effective_workspace_roots.clone(),
-                )
-                .clone();
+        let summary = {
+            // Serialize state insertion + SQLite persistence with `run_event_forwarder` and
+            // `prepare_shutdown` so an earlier `Running` snapshot can never overwrite a newer
+            // `Idle` / `Exited` status persisted by the event forwarder.
+            let _gate = self.forwarder_gate.lock().await;
+            let (summary, proj_entry_clone, record_clone) = {
+                let mut state = self.state.write().await;
+                let proj_entry = state
+                    .projects
+                    .register_or_touch_workspace(
+                        canon_root.clone(),
+                        None,
+                        params.workspace_file.clone(),
+                        effective_workspace_roots.clone(),
+                    )
+                    .clone();
 
-            let project_id = proj_entry.id.clone();
-            let project_name = proj_entry.name.clone();
-            let store = state
-                .stores
-                .entry(project_id.clone())
-                .or_insert_with(|| AgentTaskStore {
+                let project_id = proj_entry.id.clone();
+                let project_name = proj_entry.name.clone();
+                let store = state
+                    .stores
+                    .entry(project_id.clone())
+                    .or_insert_with(|| AgentTaskStore {
+                        project_id: project_id.clone(),
+                        tasks: Vec::new(),
+                    });
+
+                let record = AgentTaskRecord {
+                    id: task_id.clone(),
                     project_id: project_id.clone(),
-                    tasks: Vec::new(),
-                });
-
-            let record = AgentTaskRecord {
-                id: task_id.clone(),
-                project_id: project_id.clone(),
-                repo_root: canon_root,
-                title,
-                prompt: trimmed_prompt.clone(),
-                agent_profile_id: profile.id.clone(),
-                workspace_kind,
-                status: if trimmed_prompt.is_empty() && start_attachments.is_empty() {
-                    PersistedTaskStatus::Idle
-                } else {
-                    PersistedTaskStatus::Running
-                },
-                status_note: None,
-                fan_out_group_id: params.fan_out_group_id,
-                parent_task_id: params.parent_task_id,
-                tags: params.tags,
-                threads: vec![AgentThreadRecord {
-                    id: thread_id.clone(),
-                    title: "Main thread".to_string(),
-                    mode: thread_mode,
-                    session_log_id: Some(thread_id.clone()),
-                    external_session_id: ext_session_id,
-                    messages: initial_messages,
+                    repo_root: canon_root,
+                    title,
+                    prompt: trimmed_prompt.clone(),
+                    agent_profile_id: profile.id.clone(),
+                    workspace_kind,
+                    status: if trimmed_prompt.is_empty() && start_attachments.is_empty() {
+                        PersistedTaskStatus::Idle
+                    } else {
+                        PersistedTaskStatus::Running
+                    },
+                    status_note: None,
+                    fan_out_group_id: params.fan_out_group_id,
+                    parent_task_id: params.parent_task_id,
+                    tags: params.tags,
+                    threads: vec![AgentThreadRecord {
+                        id: thread_id.clone(),
+                        title: "Main thread".to_string(),
+                        mode: thread_mode,
+                        session_log_id: Some(thread_id.clone()),
+                        external_session_id: ext_session_id,
+                        messages: initial_messages,
+                        created_at_unix: now,
+                        updated_at_unix: now,
+                    }],
+                    review_annotations: Vec::new(),
+                    diff_additions: 0,
+                    diff_deletions: 0,
                     created_at_unix: now,
                     updated_at_unix: now,
-                }],
-                review_annotations: Vec::new(),
-                diff_additions: 0,
-                diff_deletions: 0,
-                created_at_unix: now,
-                updated_at_unix: now,
-                ..Default::default()
+                    ..Default::default()
+                };
+
+                store.upsert_task(record.clone());
+                state
+                    .task_project_index
+                    .insert(task_id.clone(), project_id.clone());
+                let summary = self
+                    .summarize_task(&record, &project_name, Some(handle.status()))
+                    .await;
+                (summary, proj_entry, record)
             };
 
-            store.upsert_task(record.clone());
-            state
-                .task_project_index
-                .insert(task_id.clone(), project_id.clone());
-            let summary = self
-                .summarize_task(&record, &project_name, Some(handle.status()))
-                .await;
-            (summary, proj_entry, record)
+            self.persist_project_off_lock(proj_entry_clone).await;
+            self.persist_task_off_lock(record_clone).await;
+            summary
         };
-
-        self.persist_project_off_lock(proj_entry_clone).await;
-        self.persist_task_off_lock(record_clone).await;
 
         self.sessions
             .write()
@@ -1909,36 +1945,39 @@ impl AgentManager {
             }
         };
 
-        let task_to_persist = {
-            let now = unix_secs();
-            let mut state = self.state.write().await;
-            let ext_sid = handle.external_session_id();
-            if let Some((_, task)) = state.get_task_mut(task_id) {
-                let th_id = handle.thread_id().to_string();
-                if let Some(thread) = task.threads.iter_mut().find(|t| t.id == th_id) {
-                    if ext_sid.is_some() {
-                        thread.external_session_id = ext_sid;
+        {
+            let _gate = self.forwarder_gate.lock().await;
+            let task_to_persist = {
+                let now = unix_secs();
+                let mut state = self.state.write().await;
+                let ext_sid = handle.external_session_id();
+                if let Some((_, task)) = state.get_task_mut(task_id) {
+                    let th_id = handle.thread_id().to_string();
+                    if let Some(thread) = task.threads.iter_mut().find(|t| t.id == th_id) {
+                        if ext_sid.is_some() {
+                            thread.external_session_id = ext_sid;
+                        }
+                        thread.messages.push(PersistedMessage {
+                            id: format!("msg-{now}-{}", thread.messages.len() + 1),
+                            role: PersistedMessageRole::User,
+                            content: trimmed.to_string(),
+                            thinking: None,
+                            tool_calls: Vec::new(),
+                            attachments: attachments.clone(),
+                            timestamp_unix: now,
+                        });
+                        thread.updated_at_unix = now;
                     }
-                    thread.messages.push(PersistedMessage {
-                        id: format!("msg-{now}-{}", thread.messages.len() + 1),
-                        role: PersistedMessageRole::User,
-                        content: trimmed.to_string(),
-                        thinking: None,
-                        tool_calls: Vec::new(),
-                        attachments: attachments.clone(),
-                        timestamp_unix: now,
-                    });
-                    thread.updated_at_unix = now;
+                    task.status = PersistedTaskStatus::Running;
+                    task.updated_at_unix = now;
+                    Some(task.clone())
+                } else {
+                    None
                 }
-                task.status = PersistedTaskStatus::Running;
-                task.updated_at_unix = now;
-                Some(task.clone())
-            } else {
-                None
+            };
+            if let Some(task) = task_to_persist {
+                self.persist_task_off_lock(task).await;
             }
-        };
-        if let Some(task) = task_to_persist {
-            self.persist_task_off_lock(task).await;
         }
 
         let (cp_root, cp_extra, next_turn_no) = {
@@ -3356,7 +3395,13 @@ mod tests {
         let proj = reg.get_by_root(&repo).unwrap();
         let store = db.load_project_store(&proj.id).unwrap();
         let saved_t2 = store.find_task(&t2.id).unwrap();
-        assert!(!saved_t2.status.is_active());
+        assert!(
+            !saved_t2.status.is_active(),
+            "expected inactive saved_t2 after shutdown, got status={:?}, note={:?}, threads={:?}",
+            saved_t2.status,
+            saved_t2.status_note,
+            saved_t2.threads.len()
+        );
 
         let _ = remove_worktree(&repo, &wt1, true, None);
         let _ = remove_worktree(&repo, &wt2, true, None);

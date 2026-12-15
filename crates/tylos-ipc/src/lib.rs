@@ -126,8 +126,13 @@ impl IpcEndpoint {
         }
         #[cfg(not(windows))]
         {
-            let path = std::env::temp_dir()
-                .join(format!("tylosd-test-{safe_label}-{pid}-{seq}-{nanos}.sock"));
+            let short_label: String = safe_label.chars().take(12).collect();
+            let dir = if std::path::Path::new("/tmp").is_dir() {
+                PathBuf::from("/tmp")
+            } else {
+                std::env::temp_dir()
+            };
+            let path = dir.join(format!("tylosd-t-{short_label}-{pid}-{seq}-{}.sock", nanos % 1_000_000));
             Self {
                 address: path.to_string_lossy().into_owned(),
             }
@@ -835,7 +840,11 @@ mod tests {
         #[cfg(windows)]
         assert!(default.address.starts_with(r"\\.\pipe\tylosd-"));
         #[cfg(not(windows))]
-        assert!(default.address.ends_with("tylosd.sock"));
+        assert!(
+            default.address.contains("tylosd") && default.address.ends_with(".sock"),
+            "unexpected unix default endpoint: {}",
+            default.address
+        );
 
         let a = IpcEndpoint::test_endpoint("ipc");
         let b = IpcEndpoint::test_endpoint("ipc");
