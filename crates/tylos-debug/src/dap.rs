@@ -65,7 +65,148 @@ pub fn builtin_dap_adapters() -> Vec<DapAdapterSpec> {
             args: vec!["--interpreter=vscode".to_string()],
             adapter_id: "coreclr".to_string(),
         },
+        DapAdapterSpec {
+            id: "node".to_string(),
+            label: "Node.js / TS (js-debug-adapter)".to_string(),
+            command: "js-debug-adapter".to_string(),
+            args: vec![],
+            adapter_id: "pwa-node".to_string(),
+        },
     ]
+}
+
+/// Declarative debug configuration parsed from `.tylos/launch.json` or `.vscode/launch.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchConfig {
+    pub name: String,
+    pub adapter: String,
+    pub request: String,
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub port: Option<u16>,
+    pub pid: Option<u32>,
+    pub stop_on_entry: bool,
+}
+
+fn strip_jsonc_line_comments(raw: &str) -> String {
+    raw.lines()
+        .map(|line| {
+            let mut in_str = false;
+            let mut escaped = false;
+            let bytes = line.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if in_str {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else if b == b'"' {
+                    in_str = true;
+                } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    return &line[..i];
+                }
+                i += 1;
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Discovers debug configurations from `.tylos/launch.json` and `.vscode/launch.json` across workspace roots.
+pub fn discover_launch_configs(roots: &[tylos_workspace::WorkspaceRoot]) -> Vec<LaunchConfig> {
+    let mut configs = Vec::new();
+    for root in roots {
+        let root_str = root.path.to_string_lossy().to_string();
+        for rel in [".tylos/launch.json", ".vscode/launch.json"] {
+            let path = root.path.join(rel);
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let cleaned = strip_jsonc_line_comments(&raw);
+            let Ok(val) = serde_json::from_str::<Value>(&cleaned) else {
+                continue;
+            };
+            let Some(arr) = val.get("configurations").and_then(Value::as_array) else {
+                continue;
+            };
+            for item in arr {
+                let Some(name) = item.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let raw_type = item
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("lldb")
+                    .to_ascii_lowercase();
+                let adapter = match raw_type.as_str() {
+                    "lldb" | "codelldb" => "codelldb",
+                    "lldb-dap" => "lldb-dap",
+                    "python" | "debugpy" => "debugpy",
+                    "go" | "dlv" => "dlv",
+                    "coreclr" | "netcoredbg" => "netcoredbg",
+                    "node" | "pwa-node" | "node2" | "javascript" => "node",
+                    other => other,
+                }
+                .to_string();
+                let request = item
+                    .get("request")
+                    .and_then(Value::as_str)
+                    .unwrap_or("launch")
+                    .to_ascii_lowercase();
+                let program = item
+                    .get("program")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .replace("${workspaceFolder}", &root_str);
+                let args = item
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(|s| s.replace("${workspaceFolder}", &root_str))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let cwd = item
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(|s| PathBuf::from(s.replace("${workspaceFolder}", &root_str)))
+                    .unwrap_or_else(|| root.path.clone());
+                let port = item
+                    .get("port")
+                    .and_then(Value::as_u64)
+                    .and_then(|p| u16::try_from(p).ok());
+                let pid = item
+                    .get("processId")
+                    .and_then(Value::as_u64)
+                    .and_then(|p| u32::try_from(p).ok());
+                let stop_on_entry = item
+                    .get("stopOnEntry")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                configs.push(LaunchConfig {
+                    name: name.to_string(),
+                    adapter,
+                    request,
+                    program,
+                    args,
+                    cwd,
+                    port,
+                    pid,
+                    stop_on_entry,
+                });
+            }
+        }
+    }
+    configs
 }
 
 pub fn detect_installed_adapters() -> Vec<(String, String)> {
@@ -363,6 +504,25 @@ impl DapClient {
                 }),
             )
             .await?;
+        Ok(())
+    }
+
+    pub async fn attach(
+        &self,
+        port: Option<u16>,
+        pid: Option<u32>,
+        cwd: &Path,
+    ) -> Result<()> {
+        let mut payload = json!({
+            "cwd": cwd.to_string_lossy(),
+        });
+        if let Some(p) = port {
+            payload["port"] = json!(p);
+        }
+        if let Some(id) = pid {
+            payload["processId"] = json!(id);
+        }
+        let _ = self.request("attach", payload).await?;
         Ok(())
     }
 

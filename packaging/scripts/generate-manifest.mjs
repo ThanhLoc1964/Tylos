@@ -20,7 +20,7 @@ import path from 'node:path';
 function parseArgs(argv) {
   const args = {
     dir: 'dist',
-    version: '0.1.0',
+    version: '0.2.0',
     tag: '',
     repo: '',
     site: '',

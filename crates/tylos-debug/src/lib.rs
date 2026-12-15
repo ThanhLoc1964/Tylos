@@ -5,8 +5,8 @@ pub mod extensions;
 pub mod tasks;
 
 pub use dap::{
-    DapAdapterSpec, DapClient, DapEvent, DapScope, DapStackFrame, DapVariable,
-    builtin_dap_adapters, detect_installed_adapters,
+    DapAdapterSpec, DapClient, DapEvent, DapScope, DapStackFrame, DapVariable, LaunchConfig,
+    builtin_dap_adapters, detect_installed_adapters, discover_launch_configs,
 };
 pub use extensions::{
     CustomThemeDef, ExtensionLspServer, ExtensionManifest, ExtensionTaskDef, LoadedExtension,
@@ -99,5 +99,50 @@ group = "test"
             assert!(text.starts_with("Content-Length: "));
             assert!(text.contains("\"type\":\"request\""));
         });
+    }
+
+    #[test]
+    fn discovers_launch_json_configs_with_comments() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("tylos_launch_{nanos}"));
+        fs::create_dir_all(dir.join(".vscode")).unwrap();
+        fs::write(
+            dir.join(".vscode/launch.json"),
+            r#"{
+                // Debug backend server
+                "version": "0.2.0",
+                "configurations": [
+                    {
+                        "name": "Debug API",
+                        "type": "pwa-node",
+                        "request": "launch",
+                        "program": "${workspaceFolder}/dist/server.js",
+                        "args": ["--port", "3000"]
+                    },
+                    {
+                        "name": "Attach 9229",
+                        "type": "node",
+                        "request": "attach",
+                        "port": 9229
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let roots = vec![WorkspaceRoot {
+            name: "app".to_string(),
+            path: dir.clone(),
+            is_git_repo: false,
+        }];
+        let cfgs = discover_launch_configs(&roots);
+        assert_eq!(cfgs.len(), 2);
+        assert_eq!(cfgs[0].adapter, "node");
+        assert!(cfgs[0].program.ends_with("/dist/server.js"));
+        assert_eq!(cfgs[1].request, "attach");
+        assert_eq!(cfgs[1].port, Some(9229));
+        let _ = fs::remove_dir_all(dir);
     }
 }

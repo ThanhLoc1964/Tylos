@@ -302,6 +302,19 @@ pub const fn icon_md() -> Rems {
     rems(1.0625)
 }
 
+/// Shared border-radius design tokens.
+pub fn radius_sm() -> Pixels {
+    px(5.)
+}
+
+pub fn radius_md() -> Pixels {
+    px(7.)
+}
+
+pub fn radius_lg() -> Pixels {
+    px(10.)
+}
+
 pub const CANDIDATE_MONO_FONTS: &[&str] = &[
     "Cascadia Mono",
     "Cascadia Code",
@@ -554,42 +567,46 @@ pub fn is_light_theme() -> bool {
     current_palette().is_light
 }
 
-/// Maps a filename or extension to an appropriate icon and subtle syntax-inspired tint.
+/// Maps a filename or extension to an appropriate icon and contrast-safe tint for Dark & Light themes.
 pub fn file_icon_and_color(filename: &str) -> (LucideIcon, Hsla) {
     let lower = filename.trim().to_ascii_lowercase();
     let ext = lower
         .rsplit_once('.')
         .map(|(_, e)| e)
         .unwrap_or(lower.as_str());
+    let light = is_light_theme();
+    let tint = |dark_hex: u32, light_hex: u32| -> Hsla {
+        rgb(if light { light_hex } else { dark_hex }).into()
+    };
 
     if lower == "dockerfile" || lower.starts_with("dockerfile.") {
-        return (LucideIcon::FileCog, rgb(0x38BDF8).into());
+        return (LucideIcon::FileCog, tint(0x38BDF8, 0x0369A1));
     }
     if lower == "cargo.lock" || lower == "package-lock.json" || lower == "yarn.lock" || lower == "pnpm-lock.yaml" {
         return (LucideIcon::FileCog, text_muted());
     }
 
     match ext {
-        "rs" => (LucideIcon::FileCode, rgb(0xE58A54).into()),
-        "ts" | "tsx" | "mts" | "cts" => (LucideIcon::FileCode, rgb(0x5EA4F7).into()),
-        "js" | "jsx" | "mjs" | "cjs" => (LucideIcon::FileCode, rgb(0xEAB308).into()),
-        "py" | "pyw" => (LucideIcon::FileCode, rgb(0x60A5FA).into()),
-        "go" => (LucideIcon::FileCode, rgb(0x38BDF8).into()),
-        "html" | "htm" | "svelte" | "astro" | "vue" => (LucideIcon::FileCode, rgb(0xF97316).into()),
-        "css" | "scss" | "sass" | "less" => (LucideIcon::FileCode, rgb(0xA78BFA).into()),
+        "rs" => (LucideIcon::FileCode, tint(0xE58A54, 0xB45309)),
+        "ts" | "tsx" | "mts" | "cts" => (LucideIcon::FileCode, tint(0x5EA4F7, 0x1D4ED8)),
+        "js" | "jsx" | "mjs" | "cjs" => (LucideIcon::FileCode, tint(0xEAB308, 0xA16207)),
+        "py" | "pyw" => (LucideIcon::FileCode, tint(0x60A5FA, 0x2563EB)),
+        "go" => (LucideIcon::FileCode, tint(0x38BDF8, 0x0284C7)),
+        "html" | "htm" | "svelte" | "astro" | "vue" => (LucideIcon::FileCode, tint(0xF97316, 0xC2410C)),
+        "css" | "scss" | "sass" | "less" => (LucideIcon::FileCode, tint(0xA78BFA, 0x6D28D9)),
         "c" | "cpp" | "cc" | "h" | "hpp" | "cs" | "java" | "kt" | "swift" | "zig" | "php" | "rb" | "lua" => {
-            (LucideIcon::FileCode, rgb(0x7C9CFF).into())
+            (LucideIcon::FileCode, tint(0x7C9CFF, 0x3730A3))
         }
-        "json" | "jsonc" | "json5" => (LucideIcon::FileBraces, rgb(0xFBBF24).into()),
+        "json" | "jsonc" | "json5" => (LucideIcon::FileBraces, tint(0xFBBF24, 0xB45309)),
         "yaml" | "yml" | "toml" | "ini" | "conf" | "env" => {
-            (LucideIcon::FileCog, rgb(0x56D4DD).into())
+            (LucideIcon::FileCog, tint(0x56D4DD, 0x0E7490))
         }
-        "md" | "mdx" | "txt" | "rst" => (LucideIcon::FileText, rgb(0x93A8FF).into()),
+        "md" | "mdx" | "txt" | "rst" => (LucideIcon::FileText, tint(0x93A8FF, 0x4338CA)),
         "sh" | "bash" | "zsh" | "ps1" | "bat" | "cmd" => {
-            (LucideIcon::FileTerminal, rgb(0x34D399).into())
+            (LucideIcon::FileTerminal, tint(0x34D399, 0x047857))
         }
         "png" | "jpg" | "jpeg" | "svg" | "gif" | "webp" | "ico" => {
-            (LucideIcon::FileImage, rgb(0xC084FC).into())
+            (LucideIcon::FileImage, tint(0xC084FC, 0x7E22CE))
         }
         "lock" | "gitignore" | "gitattributes" | "dockerignore" | "editorconfig" => {
             (LucideIcon::FileCog, text_muted())
@@ -598,15 +615,16 @@ pub fn file_icon_and_color(filename: &str) -> (LucideIcon, Hsla) {
     }
 }
 
-/// Maps a Git `FileStatus` to an unmistakable status color.
+/// Maps a Git `FileStatus` to an unmistakable status color (adapted for Light and Dark themes).
 pub fn git_status_color(status: FileStatus) -> Hsla {
+    let light = is_light_theme();
     match status {
         FileStatus::Modified => warning(),
         FileStatus::Added => success(),
         FileStatus::Deleted => danger(),
         FileStatus::Renamed => info(),
-        FileStatus::Untracked => rgb(0x56D4DD).into(),
-        FileStatus::Conflicted => rgb(0xFF7B72).into(),
+        FileStatus::Untracked => rgb(if light { 0x0E7490 } else { 0x56D4DD }).into(),
+        FileStatus::Conflicted => rgb(if light { 0xB91C1C } else { 0xFF7B72 }).into(),
     }
 }
 

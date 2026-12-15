@@ -30,13 +30,17 @@ use tokio::runtime::Runtime;
 use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock};
 use tylos_agent::{
     AgentEvent, AgentEventBus, AgentRegistry, AgentSessionContext, AgentSessionHandle, AgentStatus,
-    AgentTier, ExternalChatTranscript, FanOutLaunchOptions, FanOutRun, PermissionDecision,
-    build_attached_context, build_project_context_entry, compare_fan_out_diffs, launch_fan_out,
-    pick_fan_out_winner, split_referenced_conversations_prefix, start_agent_session,
+    AgentTier, ExternalChatTranscript, ExternalHistorySource, FanOutLaunchOptions, FanOutRun,
+    HandoffContextMode, ListeningPortInfo, PermissionDecision,
+    build_artifacts_and_plan_handoff_message, build_attached_context,
+    build_cross_agent_handoff_messages, build_project_context_entry, compare_fan_out_diffs,
+    detect_rate_limit_error, launch_fan_out, match_ports_for_workspace, pick_fan_out_winner,
+    pick_next_failover_account, reload_external_transcript_by_import_id,
+    split_referenced_conversations_prefix, start_agent_session,
 };
 use tylos_ai::{
-    AiCommitRequest, AiStreamEvent, CommitLanguage, CommitStyle, DiagnosticsCache,
-    HardwareProfile, ManagedSidecar, generate_commit_streaming,
+    AiCommitRequest, AiStreamEvent, ChatMessage, CommitLanguage, CommitStyle, DiagnosticsCache,
+    HardwareProfile, ManagedSidecar, generate_commit_streaming, stream_llm_chat,
 };
 use tylos_git::{
     ChangedFile, MergeStrategy, WorktreeDiffSummary, WorktreeSetupOptions, collect_diff_for_ai,
@@ -52,12 +56,13 @@ use tylos_search::FileEntry;
 use tylos_terminal::{TerminalSession, read_persisted_log};
 use tylos_workspace::agent_store::unix_timestamp_secs;
 use tylos_workspace::{
-    AgentTaskRecord, AgentTaskStore, AgentThreadMode, AgentThreadRecord,
+    AgentAccountProvider, AgentTaskRecord, AgentTaskStore, AgentThreadMode, AgentThreadRecord,
     ImportedProjectContextEntry, PersistedMessage, PersistedMessageRole, PersistedTaskStatus,
     PersistedToolCall, ProjectConfig, ProjectEntry, ProjectRegistry, ReviewAnnotation,
-    TaskWorkspaceKind, TylosSettings, WorktreeRootMode, clear_project_imported_context,
-    dunce_canonicalize, load_project_imported_context_entries,
-    remove_project_imported_context_entry, upsert_project_imported_context_entries,
+    TaskArtifact, TaskArtifactKind, TaskWorkspaceKind, TylosSettings, WorktreeRootMode,
+    clear_project_imported_context, dunce_canonicalize, load_project_imported_context_entries,
+    remove_project_imported_context_entry, send_os_notification, set_keep_awake,
+    upsert_project_imported_context_entries,
 };
 
 static UI_TASK_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -174,7 +179,21 @@ enum RuntimeHubEvent {
     CheckpointRestored {
         task_id: String,
     },
+    PrChecksResult {
+        task_id: String,
+        output: String,
+    },
+    CompactFallbackPrompt {
+        task_id: String,
+    },
     ProfilesRefreshed(Vec<ChatProfileChoice>),
+    ExternalTranscriptResynced {
+        project_id: String,
+        task_id: String,
+        transcript: Box<ExternalChatTranscript>,
+        silent: bool,
+    },
+    SideChatReplied(String),
     Notice(String, bool),
 }
 
@@ -188,6 +207,7 @@ pub type SwitchAccountCallback =
     Rc<dyn Fn(tylos_workspace::AgentAccountProvider, Option<String>, &mut App)>;
 pub type RefreshQuotasCallback = Rc<dyn Fn(&mut App)>;
 pub type SelectModelCallback = Rc<dyn Fn(String, Option<String>, &mut App)>;
+pub type DefaultProfileChangedCallback = Rc<dyn Fn(String, &mut App)>;
 pub type OpenFileInEditorCallback = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
 pub type OpenFileAtInEditorCallback = Rc<dyn Fn(PathBuf, Option<usize>, &mut Window, &mut App)>;
 pub type OpenSourceControlCallback = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -242,6 +262,7 @@ pub struct AgentHubView {
     on_switch_account: Option<SwitchAccountCallback>,
     on_refresh_quotas: Option<RefreshQuotasCallback>,
     on_select_model: Option<SelectModelCallback>,
+    on_default_profile_changed: Option<DefaultProfileChangedCallback>,
     on_open_file_in_editor: Option<OpenFileInEditorCallback>,
     on_open_file_at_in_editor: Option<OpenFileAtInEditorCallback>,
     on_open_source_control: Option<OpenSourceControlCallback>,
@@ -254,6 +275,8 @@ pub struct AgentHubView {
     pub account_quotas: Vec<tylos_agent::AccountQuotaSnapshot>,
     cached_project_context_entries: Vec<ImportedProjectContextEntry>,
     cached_project_context_pid: Option<String>,
+    auto_resynced_external_tasks: HashSet<String>,
+    listening_ports: Vec<ListeningPortInfo>,
     last_badge: (usize, usize),
 }
 
@@ -271,22 +294,11 @@ impl AgentHubView {
     ) -> Self {
         let agent_registry = AgentRegistry::from_settings(&settings);
         let profiles_with_avail = Self::build_profile_choices(&agent_registry);
-        let configured_ready = profiles_with_avail
-            .iter()
-            .find(|c| c.profile.id == settings.default_agent_profile && c.availability.available)
-            .map(|c| c.profile.id.clone());
-        let first_ready = profiles_with_avail
-            .iter()
-            .find(|c| c.availability.available)
-            .map(|c| c.profile.id.clone());
-        let default_profile = configured_ready
-            .or(first_ready)
-            .or_else(|| {
-                agent_registry
-                    .get(&settings.default_agent_profile)
-                    .map(|p| p.id.clone())
-            })
-            .unwrap_or_else(|| "tylos-native".to_string());
+        let default_profile = resolve_preferred_default_profile(
+            &settings.default_agent_profile,
+            &profiles_with_avail,
+            &agent_registry,
+        );
 
         let mut registry = ProjectRegistry::load().unwrap_or_default();
         let mut stores = HashMap::new();
@@ -298,7 +310,27 @@ impl AgentHubView {
                     tasks: Vec::new(),
                 }
             });
+            let mut dirty = false;
             if !settings.daemon_auto_start && store.reconcile_stale_tasks(&empty_live) {
+                dirty = true;
+            }
+            // Upgrade legacy imported Chat conversations stamped with a `*-pty` profile
+            // (e.g. `agy-pty`) to their ready ACP sibling (`agy-acp`) so resuming them never
+            // opens an interactive CLI terminal unexpectedly.
+            for task in &mut store.tasks {
+                if task.external_import_id.is_some()
+                    && task
+                        .threads
+                        .last()
+                        .is_some_and(|th| th.mode == AgentThreadMode::Chat)
+                    && let Some(upgraded) =
+                        upgrade_pty_sibling_to_ready_acp(&task.agent_profile_id, &profiles_with_avail)
+                {
+                    task.agent_profile_id = upgraded;
+                    dirty = true;
+                }
+            }
+            if dirty {
                 let _ = store.save();
             }
             stores.insert(proj.id.clone(), store);
@@ -310,11 +342,9 @@ impl AgentHubView {
             .sort_by(|a, b| b.last_opened_unix.cmp(&a.last_opened_unix));
 
         let selected_project_id = registry.projects.first().map(|p| p.id.clone());
-        let selected_task_id = selected_project_id
-            .as_ref()
-            .and_then(|pid| stores.get(pid))
-            .and_then(|s| s.tasks.first())
-            .map(|t| t.id.clone());
+        // Always start on a fresh "New chat" (configured with `default_profile`, e.g. `agy-acp`)
+        // instead of auto-opening an old/imported/PTY conversation that could poison the first prompt.
+        let selected_task_id = None;
 
         let initial_selected_models = settings.selected_agent_models.clone();
         let chat_view = cx.new(|cx| {
@@ -419,6 +449,7 @@ impl AgentHubView {
             on_switch_account: None,
             on_refresh_quotas: None,
             on_select_model: None,
+            on_default_profile_changed: None,
             on_open_file_in_editor: None,
             on_open_file_at_in_editor: None,
             on_open_source_control: None,
@@ -431,6 +462,8 @@ impl AgentHubView {
             account_quotas: Vec::new(),
             cached_project_context_entries: Vec::new(),
             cached_project_context_pid: None,
+            auto_resynced_external_tasks: HashSet::new(),
+            listening_ports: Vec::new(),
             last_badge: (0, 0),
         };
 
@@ -492,6 +525,10 @@ impl AgentHubView {
 
     pub fn set_on_select_model(&mut self, cb: SelectModelCallback) {
         self.on_select_model = Some(cb);
+    }
+
+    pub fn set_on_default_profile_changed(&mut self, cb: DefaultProfileChangedCallback) {
+        self.on_default_profile_changed = Some(cb);
     }
 
     pub fn set_editor_bridge_callbacks(
@@ -578,19 +615,39 @@ impl AgentHubView {
             return;
         }
 
-        // Daemon mode: send a structured compaction prompt turn cleanly.
-        let profile = self
-            .find_task(&task_id)
-            .map(|(_, t)| t.agent_profile_id.clone())
-            .unwrap_or_else(|| self.settings.default_agent_profile.clone());
-        self.send_prompt_to_existing_task(
-            task_id,
-            "Produce a crisp summary of everything accomplished so far, remaining work, and key file paths so the session context stays compact.".to_string(),
-            Vec::new(),
-            profile,
-            window,
-            cx,
-        );
+        // Daemon mode: invoke native/daemon CompactContext first; if session does not support
+        // direct in-memory compaction (e.g. ACP/PTY), fall back to a concise summary turn.
+        let client = self.ipc_client.clone();
+        let tx = self.event_tx.clone();
+        let tid_c = task_id.clone();
+        self.tokio_rt.spawn(async move {
+            match client
+                .request(DaemonRequest::CompactContext {
+                    task_id: tid_c.clone(),
+                })
+                .await
+            {
+                Ok(DaemonResponse::Ok {
+                    message: Some(summary),
+                }) => {
+                    let _ = tx.unbounded_send(RuntimeHubEvent::Notice(summary, false));
+                }
+                Ok(DaemonResponse::Ok { message: None }) => {
+                    let _ = tx.unbounded_send(RuntimeHubEvent::CompactFallbackPrompt {
+                        task_id: tid_c,
+                    });
+                }
+                Ok(DaemonResponse::Error { message }) => {
+                    let _ = tx.unbounded_send(RuntimeHubEvent::Notice(message, true));
+                }
+                Err(_) => {
+                    let _ = tx.unbounded_send(RuntimeHubEvent::CompactFallbackPrompt {
+                        task_id: tid_c,
+                    });
+                }
+                _ => {}
+            }
+        });
     }
 
     pub fn set_context_resolver(&mut self, cb: ResolveIdeContextCallback, cx: &mut Context<Self>) {
@@ -798,32 +855,51 @@ impl AgentHubView {
         active_profile_id: &str,
     ) -> (String, bool, usize, String) {
         let now = unix_timestamp_secs();
+        let choices = Self::build_profile_choices(&self.agent_registry);
+        let default_profile = resolve_preferred_default_profile(
+            &self.settings.default_agent_profile,
+            &choices,
+            &self.agent_registry,
+        );
+        let resolved_profile_id = resolve_profile_for_external_import(
+            transcript.summary.source,
+            active_profile_id,
+            &default_profile,
+            &choices,
+        );
         let can_native_resume = transcript
             .summary
             .source
-            .matches_profile_id(active_profile_id);
+            .matches_profile_id(&resolved_profile_id);
         let external_sid = if can_native_resume {
             Some(transcript.summary.native_session_id.clone())
         } else {
             None
         };
 
-        let mut messages = transcript.messages;
-        if include_artifacts && !transcript.artifacts.is_empty() {
-            let mut art_text = String::from("Imported companion artifacts from prior session:\n");
-            for (name, body) in &transcript.artifacts {
-                art_text.push_str(&format!("\n### {name}\n{body}\n"));
-            }
-            messages.push(PersistedMessage {
-                id: format!("ext-art-{now}"),
-                role: PersistedMessageRole::System,
-                content: art_text.trim().to_string(),
-                thinking: None,
-                tool_calls: Vec::new(),
-                attachments: Vec::new(),
-                timestamp_unix: now,
-            });
-        }
+        let messages = transcript.messages;
+        let imported_plan_steps = transcript.plan_steps;
+        let imported_artifacts: Vec<TaskArtifact> = if include_artifacts {
+            transcript
+                .artifacts
+                .iter()
+                .enumerate()
+                .map(|(ix, art)| TaskArtifact {
+                    id: format!("ext-art-{}-{ix}", transcript.summary.native_session_id),
+                    kind: art.kind,
+                    title: art.title.clone(),
+                    content_markdown: art.content.clone(),
+                    file_path: art.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                    approved: None,
+                    created_at_unix: art
+                        .updated_at_unix
+                        .max(transcript.summary.updated_at_unix)
+                        .max(1),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let msg_count = messages.len();
         let title = transcript.summary.title.clone();
@@ -844,24 +920,62 @@ impl AgentHubView {
             .find(|t| t.external_import_id.as_deref() == Some(ext_import_id.as_str()))
         {
             let existing_id = existing.id.clone();
-            let existing_msgs = existing
+            let mut changed = false;
+
+            if let Some(th) = existing.threads.last_mut() {
+                let (merged_msgs, msgs_changed) =
+                    merge_refreshed_external_messages(&th.messages, messages);
+                if msgs_changed {
+                    th.messages = merged_msgs;
+                    th.updated_at_unix = now;
+                    changed = true;
+                }
+                if th.external_session_id.is_none() && external_sid.is_some() {
+                    th.external_session_id = external_sid;
+                    changed = true;
+                }
+            }
+
+            if include_artifacts && !imported_artifacts.is_empty() {
+                let local_arts: Vec<TaskArtifact> = existing
+                    .artifacts
+                    .iter()
+                    .filter(|a| !a.id.starts_with("ext-art-"))
+                    .cloned()
+                    .collect();
+                let mut merged_arts = imported_artifacts;
+                merged_arts.extend(local_arts);
+                if existing.artifacts != merged_arts {
+                    existing.artifacts = merged_arts;
+                    changed = true;
+                }
+            }
+
+            if !imported_plan_steps.is_empty() && existing.plan_steps != imported_plan_steps {
+                let has_local_turns = existing.threads.last().is_some_and(|th| {
+                    th.messages
+                        .iter()
+                        .any(|m| !is_imported_message_id(&m.id))
+                });
+                if existing.plan_steps.is_empty() || !has_local_turns {
+                    existing.plan_steps = imported_plan_steps;
+                    changed = true;
+                }
+            }
+
+            if existing.title != title {
+                existing.title = title.clone();
+                changed = true;
+            }
+            if changed {
+                existing.updated_at_unix = now;
+            }
+            let final_count = existing
                 .threads
                 .last()
                 .map(|th| th.messages.len())
-                .unwrap_or(0);
-            // Refresh messages only if external source gained newer turns and user hasn't added local turns.
-            if msg_count > existing_msgs
-                && let Some(th) = existing.threads.last_mut()
-            {
-                th.messages = messages;
-                th.updated_at_unix = now;
-                if th.external_session_id.is_none() {
-                    th.external_session_id = external_sid;
-                }
-            }
-            existing.title = title.clone();
-            existing.updated_at_unix = now;
-            return (existing_id, true, msg_count, title);
+                .unwrap_or(msg_count);
+            return (existing_id, true, final_count, title);
         }
 
         let seq = UI_TASK_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -890,7 +1004,7 @@ impl AgentHubView {
             repo_root: proj.root_path.clone(),
             title: title.clone(),
             prompt: first_prompt,
-            agent_profile_id: active_profile_id.to_string(),
+            agent_profile_id: resolved_profile_id,
             workspace_kind: TaskWorkspaceKind::CurrentTree,
             status: PersistedTaskStatus::Idle,
             status_note: Some(status_note),
@@ -906,6 +1020,8 @@ impl AgentHubView {
                 created_at_unix: transcript.summary.updated_at_unix.max(1),
                 updated_at_unix: now,
             }],
+            plan_steps: imported_plan_steps,
+            artifacts: imported_artifacts,
             review_annotations: Vec::new(),
             diff_additions: 0,
             diff_deletions: 0,
@@ -915,6 +1031,59 @@ impl AgentHubView {
         };
         store.upsert_task(record);
         (task_id, false, msg_count, title)
+    }
+
+    /// Re-syncs an imported external conversation directly from disk on a background thread
+    /// (upgrades legacy truncated transcripts, extracts full artifacts and plan steps).
+    pub fn resync_external_task(&mut self, task_id: String, silent: bool) {
+        let Some((project_id, ext_import_id)) = self.stores.iter().find_map(|(pid, st)| {
+            st.tasks.iter().find(|t| t.id == task_id).and_then(|t| {
+                t.external_import_id
+                    .as_ref()
+                    .map(|ext| (pid.clone(), ext.clone()))
+            })
+        }) else {
+            return;
+        };
+
+        let tx = self.event_tx.clone();
+        self.tokio_rt.spawn_blocking(move || {
+            match reload_external_transcript_by_import_id(&ext_import_id) {
+                Ok(transcript) => {
+                    let _ = tx.unbounded_send(RuntimeHubEvent::ExternalTranscriptResynced {
+                        project_id,
+                        task_id,
+                        transcript: Box::new(transcript),
+                        silent,
+                    });
+                }
+                Err(err) if !silent => {
+                    let _ = tx.unbounded_send(RuntimeHubEvent::Notice(
+                        format!("Could not re-sync external chat: {err}"),
+                        true,
+                    ));
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    fn maybe_auto_resync_external_task(&mut self, task: &AgentTaskRecord) {
+        let Some(ref ext_id) = task.external_import_id else {
+            return;
+        };
+        if !self.auto_resynced_external_tasks.insert(task.id.clone()) {
+            return;
+        }
+        let has_legacy_ext_art = task.threads.last().is_some_and(|th| {
+            th.messages.iter().any(|m| m.id.starts_with("ext-art-"))
+        });
+        let should_upgrade = has_legacy_ext_art
+            || (task.artifacts.is_empty() && task.plan_steps.is_empty())
+            || ext_id.starts_with("antigravity:");
+        if should_upgrade {
+            self.resync_external_task(task.id.clone(), true);
+        }
     }
 
     pub fn import_external_transcript_as_task(
@@ -1058,6 +1227,327 @@ impl AgentHubView {
         }
         cx.notify();
         (newly_imported, updated_existing)
+    }
+
+    /// Updates cached listening dev ports so Inbox task cards show live `:port` badges.
+    pub fn set_listening_ports(&mut self, ports: Vec<ListeningPortInfo>, cx: &mut Context<Self>) {
+        self.listening_ports = ports;
+        self.refresh_inbox(cx);
+        cx.notify();
+    }
+
+    /// Returns a snapshot of all non-archived tasks across registered projects (used by Ctrl+J Jump Palette & Floating Dashboard).
+    pub fn snapshot_inbox_items(&self) -> Vec<InboxItem> {
+        let mut items = Vec::new();
+        for proj in &self.registry.projects {
+            if let Some(store) = self.stores.get(&proj.id) {
+                for task in &store.tasks {
+                    if task.status == PersistedTaskStatus::Archived {
+                        continue;
+                    }
+                    let live = self.live_statuses.get(&task.id).copied();
+                    let mut item = InboxItem::from_record(proj, task, live);
+                    let wd = task.working_dir();
+                    item.active_ports = match_ports_for_workspace(&self.listening_ports, wd)
+                        .into_iter()
+                        .map(|p| p.port)
+                        .collect();
+                    items.push(item);
+                }
+            }
+        }
+        items
+    }
+
+    /// Jumps directly to a specific project task and focuses its chat view.
+    pub fn select_task_by_id(
+        &mut self,
+        project_id: String,
+        task_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_project_id = Some(project_id);
+        self.selected_task_id = Some(task_id);
+        self.center_tab = AgentHubCenterTab::Chat;
+        self.sync_selected_task_to_children(window, cx);
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    /// Starts a brand-new worktree agent task directly from a GitHub Issue or Jump Palette request.
+    pub fn launch_task_from_prompt(
+        &mut self,
+        prompt: String,
+        use_worktree: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_task_id = None;
+        self.center_tab = AgentHubCenterTab::Chat;
+        // Clear any previously loaded chat task & restore default agent profile so
+        // `send_or_start_prompt` starts a genuinely fresh task instead of hijacking an old chat.
+        self.chat_view
+            .update(cx, |chat, cx| chat.prepare_new_task(window, cx));
+        let profile_id = self.chat_view.read(cx).selected_profile_id.clone();
+        self.send_or_start_prompt(prompt, Vec::new(), profile_id, use_worktree, window, cx);
+    }
+
+    /// Live-steers an actively running session mid-turn without interrupting it.
+    pub fn steer_task_prompt(&mut self, task_id: String, prompt: String, cx: &mut Context<Self>) {
+        let sessions = Arc::clone(&self.in_process_sessions);
+        let tx = self.event_tx.clone();
+        self.tokio_rt.spawn(async move {
+            let handle_opt = sessions.read().await.get(&task_id).cloned();
+            if let Some(h) = handle_opt {
+                match h.steer_prompt(&prompt).await {
+                    Ok(true) => {
+                        let _ = tx.unbounded_send(RuntimeHubEvent::Notice(
+                            "Steering instruction injected into live agent turn".to_string(),
+                            false,
+                        ));
+                    }
+                    Ok(false) => {
+                        let _ = tx.unbounded_send(RuntimeHubEvent::Notice(
+                            "Active agent tier does not support mid-turn steering; use Interrupt instead".to_string(),
+                            false,
+                        ));
+                    }
+                    Err(err) => {
+                        let _ = tx.unbounded_send(RuntimeHubEvent::Notice(
+                            format!("Steer failed: {err}"),
+                            true,
+                        ));
+                    }
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    /// Forks a new sibling chat task branching from `msg_ix` (inclusive), preserving original intact.
+    pub fn fork_task_from_message(
+        &mut self,
+        task_id: String,
+        msg_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((pid, src_task)) = self
+            .find_task(&task_id)
+            .map(|(p, t)| (p, t.clone()))
+        else {
+            return;
+        };
+        let now = unix_timestamp_secs();
+        let seq = UI_TASK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let new_task_id = format!("task-fork-{now}-{seq}");
+        let new_thread_id = format!("th-fork-{now}-{seq}");
+
+        let forked_msgs: Vec<PersistedMessage> = src_task
+            .threads
+            .last()
+            .map(|th| {
+                let end = (msg_ix + 1).min(th.messages.len());
+                th.messages[..end].to_vec()
+            })
+            .unwrap_or_default();
+
+        let new_title = if src_task.title.ends_with("(Fork)") {
+            src_task.title.clone()
+        } else {
+            format!("{} (Fork)", src_task.title)
+        };
+
+        let forked_record = AgentTaskRecord {
+            id: new_task_id.clone(),
+            project_id: pid.clone(),
+            repo_root: src_task.repo_root.clone(),
+            title: new_title.clone(),
+            prompt: src_task.prompt.clone(),
+            agent_profile_id: src_task.agent_profile_id.clone(),
+            workspace_kind: src_task.workspace_kind.clone(),
+            status: PersistedTaskStatus::Idle,
+            status_note: Some(format!("Forked from '{}'", src_task.title)),
+            threads: vec![AgentThreadRecord {
+                id: new_thread_id.clone(),
+                title: "Forked thread".to_string(),
+                mode: AgentThreadMode::Chat,
+                session_log_id: Some(new_thread_id),
+                external_session_id: None,
+                messages: forked_msgs,
+                created_at_unix: now,
+                updated_at_unix: now,
+            }],
+            plan_steps: src_task.plan_steps.clone(),
+            artifacts: src_task.artifacts.clone(),
+            created_at_unix: now,
+            updated_at_unix: now,
+            ..Default::default()
+        };
+
+        if let Some(store) = self.stores.get_mut(&pid) {
+            store.upsert_task(forked_record);
+        }
+        self.persist_project_store(&pid);
+        self.selected_project_id = Some(pid);
+        self.selected_task_id = Some(new_task_id);
+        self.center_tab = AgentHubCenterTab::Chat;
+        self.sync_selected_task_to_children(window, cx);
+        self.refresh_inbox(cx);
+        self.focus_composer(window, cx);
+        if let Some(ref cb) = self.on_notice {
+            cb(format!("Forked conversation into '{new_title}'"), false, cx);
+        }
+        cx.notify();
+    }
+
+    /// Hands off an active task to a different agent profile (`LatestStatus` or `FullTranscript`),
+    /// preserving all artifacts and plan steps without altering the original task.
+    pub fn handoff_task_to_agent(
+        &mut self,
+        task_id: String,
+        target_profile_id: String,
+        mode: HandoffContextMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((pid, src_task)) = self
+            .find_task(&task_id)
+            .map(|(p, t)| (p, t.clone()))
+        else {
+            return;
+        };
+        let src_label = self
+            .agent_registry
+            .get(&src_task.agent_profile_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| src_task.agent_profile_id.clone());
+        let target_label = self
+            .agent_registry
+            .get(&target_profile_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| target_profile_id.clone());
+        let now = unix_timestamp_secs();
+        let seq = UI_TASK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let new_task_id = format!("task-ho-{now}-{seq}");
+        let new_thread_id = format!("th-ho-{now}-{seq}");
+        let src_msgs = src_task
+            .threads
+            .last()
+            .map(|th| th.messages.as_slice())
+            .unwrap_or(&[]);
+        let seeded_msgs = build_cross_agent_handoff_messages(
+            &src_label,
+            &src_task.title,
+            src_msgs,
+            mode,
+            now,
+        );
+        let new_title = format!("{} ({target_label})", src_task.title);
+
+        let record = AgentTaskRecord {
+            id: new_task_id.clone(),
+            project_id: pid.clone(),
+            repo_root: src_task.repo_root.clone(),
+            title: new_title.clone(),
+            prompt: src_task.prompt.clone(),
+            agent_profile_id: target_profile_id,
+            workspace_kind: src_task.workspace_kind.clone(),
+            status: PersistedTaskStatus::Idle,
+            status_note: Some(format!("Handed off from {src_label} -> {target_label}")),
+            threads: vec![AgentThreadRecord {
+                id: new_thread_id.clone(),
+                title: format!("Handoff -> {target_label}"),
+                mode: AgentThreadMode::Chat,
+                session_log_id: Some(new_thread_id),
+                external_session_id: None,
+                messages: seeded_msgs,
+                created_at_unix: now,
+                updated_at_unix: now,
+            }],
+            plan_steps: src_task.plan_steps.clone(),
+            artifacts: src_task.artifacts.clone(),
+            created_at_unix: now,
+            updated_at_unix: now,
+            ..Default::default()
+        };
+
+        if let Some(store) = self.stores.get_mut(&pid) {
+            store.upsert_task(record);
+        }
+        self.persist_project_store(&pid);
+        self.selected_project_id = Some(pid);
+        self.selected_task_id = Some(new_task_id);
+        self.center_tab = AgentHubCenterTab::Chat;
+        self.sync_selected_task_to_children(window, cx);
+        self.refresh_inbox(cx);
+        self.focus_composer(window, cx);
+        if let Some(ref cb) = self.on_notice {
+            cb(
+                format!("Handed off to {target_label} — ready to continue"),
+                false,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// Runs an isolated one-shot Side Chat question using a configured Native AI provider
+    /// seeded with a concise summary of the current task without modifying the main thread.
+    pub fn ask_side_chat_question(
+        &mut self,
+        task_id: String,
+        question: String,
+        cx: &mut Context<Self>,
+    ) {
+        let provider_opt = self
+            .agent_registry
+            .profiles()
+            .iter()
+            .find(|p| p.tier == AgentTier::NativeAi && p.llm_config.is_some())
+            .and_then(|p| p.llm_config.clone());
+        let Some(provider) = provider_opt else {
+            self.chat_view.update(cx, |c, cx| {
+                c.receive_side_chat_reply(
+                    "No Native AI provider configured yet. Add one in Settings -> Providers to use isolated Side Chat.".to_string(),
+                    cx,
+                );
+            });
+            return;
+        };
+
+        let context_recap = self
+            .find_task(&task_id)
+            .and_then(|(_, t)| t.threads.last())
+            .and_then(|th| tylos_agent::format_conversation_history_recap(&th.messages, 4_000))
+            .unwrap_or_default();
+        let tx = self.event_tx.clone();
+        let sidecar = self.sidecar.clone();
+        let hardware = self.hardware.clone();
+        self.tokio_rt.spawn(async move {
+            let mut sys_prompt = "You are a concise, helpful engineering side-assistant. Answer the user's side question directly without modifying files.".to_string();
+            if !context_recap.is_empty() {
+                sys_prompt.push_str("\n\nBackground context from the user's main chat:\n");
+                sys_prompt.push_str(&context_recap);
+            }
+            let msgs = vec![ChatMessage::system(sys_prompt), ChatMessage::user(question)];
+            match stream_llm_chat(&provider, &msgs, &[], Some(&sidecar), Some(&hardware), |_| {}).await {
+                Ok(comp) => {
+                    let reply = if comp.text.trim().is_empty() {
+                        "(No response text returned)".to_string()
+                    } else {
+                        comp.text.trim().to_string()
+                    };
+                    let _ = tx.unbounded_send(RuntimeHubEvent::SideChatReplied(reply));
+                }
+                Err(err) => {
+                    let _ = tx.unbounded_send(RuntimeHubEvent::SideChatReplied(format!(
+                        "Side chat error: {err}"
+                    )));
+                }
+            }
+        });
     }
 
     pub fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1296,13 +1786,21 @@ impl AgentHubView {
             chat.set_on_profile_changed(Rc::new(move |profile_id, window, cx| {
                 let weak = w_prof.clone();
                 window.defer(cx, move |_, cx| {
-                    let _ = weak.update(cx, |hub, _| {
-                        if hub.settings.default_agent_profile != profile_id {
-                            hub.settings.default_agent_profile = profile_id;
-                            let settings_to_save = hub.settings.clone();
-                            hub.tokio_rt.spawn_blocking(move || {
-                                let _ = tylos_workspace::save_settings(&settings_to_save);
+                    let _ = weak.update(cx, |hub, cx| {
+                        let changed = hub.settings.default_agent_profile != profile_id;
+                        if changed {
+                            hub.settings.default_agent_profile = profile_id.clone();
+                            hub.chat_view.update(cx, |c, cx| {
+                                c.set_default_profile_id(profile_id.clone(), cx);
                             });
+                            if let Some(ref cb) = hub.on_default_profile_changed {
+                                cb(profile_id, cx);
+                            } else {
+                                let settings_to_save = hub.settings.clone();
+                                hub.tokio_rt.spawn_blocking(move || {
+                                    let _ = tylos_workspace::save_settings(&settings_to_save);
+                                });
+                            }
                         }
                     });
                 });
@@ -1313,6 +1811,15 @@ impl AgentHubView {
                 window.defer(cx, move |_, cx| {
                     let _ = weak.update(cx, |hub, cx| {
                         hub.handle_select_model(profile_id, model_id, cx);
+                    });
+                });
+            }));
+            let w_mode = weak.clone();
+            chat.set_on_mode_changed(Rc::new(move |mode_id, window, cx| {
+                let weak = w_mode.clone();
+                window.defer(cx, move |_, cx| {
+                    let _ = weak.update(cx, |hub, cx| {
+                        hub.handle_set_mode(mode_id, cx);
                     });
                 });
             }));
@@ -1434,6 +1941,54 @@ impl AgentHubView {
                     }
                 });
             }));
+            let w_resync = weak.clone();
+            chat.set_on_resync_external(Rc::new(move |tid, window, cx| {
+                let weak = w_resync.clone();
+                window.defer(cx, move |_window, cx| {
+                    let _ = weak.update(cx, |hub, _cx| {
+                        hub.resync_external_task(tid, false);
+                    });
+                });
+            }));
+            let w_steer = weak.clone();
+            let w_fork = weak.clone();
+            let w_handoff = weak.clone();
+            let w_side = weak.clone();
+            chat.set_superpower_callbacks(
+                Rc::new(move |tid, prompt, window, cx| {
+                    let weak = w_steer.clone();
+                    window.defer(cx, move |_window, cx| {
+                        let _ = weak.update(cx, |hub, cx| {
+                            hub.steer_task_prompt(tid, prompt, cx);
+                        });
+                    });
+                }),
+                Rc::new(move |tid, msg_ix, window, cx| {
+                    let weak = w_fork.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |hub, cx| {
+                            hub.fork_task_from_message(tid, msg_ix, window, cx);
+                        });
+                    });
+                }),
+                Rc::new(move |tid, target_pid, mode, window, cx| {
+                    let weak = w_handoff.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |hub, cx| {
+                            hub.handoff_task_to_agent(tid, target_pid, mode, window, cx);
+                        });
+                    });
+                }),
+                Rc::new(move |tid, question, window, cx| {
+                    let weak = w_side.clone();
+                    window.defer(cx, move |_window, cx| {
+                        let _ = weak.update(cx, |hub, cx| {
+                            hub.ask_side_chat_question(tid, question, cx);
+                        });
+                    });
+                }),
+            );
+            chat.set_voice_dictation_cmd(self.settings.voice_dictation_cmd.clone());
             let w_open_at = weak.clone();
             let w_ins_code = weak.clone();
             let w_run_snip = weak.clone();
@@ -1662,6 +2217,15 @@ impl AgentHubView {
                     });
                 }),
             );
+            let w_ci = weak.clone();
+            rev.set_on_check_pr_ci(Rc::new(move |task_id, window, cx| {
+                let weak = w_ci.clone();
+                window.defer(cx, move |_, cx| {
+                    let _ = weak.update(cx, |hub, cx| {
+                        hub.inspect_task_pr_checks(task_id, cx);
+                    });
+                });
+            }));
         });
     }
 
@@ -1669,8 +2233,13 @@ impl AgentHubView {
         self.settings = settings.clone();
         self.agent_registry = AgentRegistry::from_settings(&settings);
         let selected_models = settings.selected_agent_models.clone();
-        self.chat_view
-            .update(cx, |chat, cx| chat.set_selected_models(selected_models, cx));
+        let next_default = settings.default_agent_profile.clone();
+        self.chat_view.update(cx, |chat, cx| {
+            chat.set_selected_models(selected_models, cx);
+            if !next_default.trim().is_empty() {
+                chat.set_default_profile_id(next_default, cx);
+            }
+        });
         let profs = self.agent_registry.profiles().to_vec();
         self.review_view
             .update(cx, |r, cx| r.set_profiles(profs, cx));
@@ -1966,7 +2535,11 @@ impl AgentHubView {
                         continue;
                     }
                     let live = self.live_statuses.get(&task.id).copied();
-                    let item = InboxItem::from_record(proj, task, live);
+                    let mut item = InboxItem::from_record(proj, task, live);
+                    item.active_ports = match_ports_for_workspace(&self.listening_ports, task.working_dir())
+                        .into_iter()
+                        .map(|p| p.port)
+                        .collect();
                     match item.bucket() {
                         InboxBucket::NeedsAttention => attn += 1,
                         InboxBucket::Running => running += 1,
@@ -1977,9 +2550,18 @@ impl AgentHubView {
             }
         }
 
+        // Hold OS keep-awake assertion whenever agents are actively working and setting is enabled.
+        let keep_awake = self.settings.keep_awake_while_agents_run && running > 0;
+        set_keep_awake(keep_awake);
+
         let sel = self.selected_task_id.clone();
-        self.inbox_view
-            .update(cx, |inbox, cx| inbox.set_items(items, sel, cx));
+        let card_style = self.settings.task_card_style;
+        let show_branch = self.settings.task_card_show_branch;
+        let show_ports = self.settings.task_card_show_ports;
+        self.inbox_view.update(cx, |inbox, cx| {
+            inbox.set_card_preferences(card_style, show_branch, show_ports);
+            inbox.set_items(items, sel, cx);
+        });
 
         if self.last_badge != (attn, running) {
             self.last_badge = (attn, running);
@@ -2215,6 +2797,7 @@ impl AgentHubView {
         });
 
         if let Some(t) = task_opt {
+            self.maybe_auto_resync_external_task(&t);
             let (wt_path, branch, base) = match &t.workspace_kind {
                 TaskWorkspaceKind::Worktree {
                     worktree_path,
@@ -2306,6 +2889,14 @@ impl AgentHubView {
             .settings
             .selected_model_for_profile(&profile_id)
             .map(String::from);
+        let initial_mode_id = self.chat_view.read(cx).interaction_mode.mode_id().to_string();
+        let active_editor_file_for_start = self
+            .chat_view
+            .read(cx)
+            .active_editor_file
+            .as_ref()
+            .map(|(_, p)| p.clone());
+        tylos_ai::set_default_reasoning_effort(&self.settings.reasoning_effort);
 
         if self.daemon_connected {
             let client = self.ipc_client.clone();
@@ -2325,6 +2916,8 @@ impl AgentHubView {
                     model_id: chosen_model_id,
                     base_branch: None,
                     use_worktree,
+                    active_file: active_editor_file_for_start,
+                    initial_mode: Some(initial_mode_id),
                     ..Default::default()
                 });
                 match client.request(req).await {
@@ -2537,7 +3130,33 @@ impl AgentHubView {
             ctx.sidecar = Some(sidecar);
             ctx.hardware = Some(hardware);
 
-            match start_agent_session(ctx).await {
+            let is_non_native = ctx.profile.tier != tylos_agent::AgentTier::NativeAi;
+            let cp_bus = bus.clone();
+            let cp_tid = task_id.clone();
+            let cp_thid = thread_id.clone();
+            let cp_prompt = prompt.clone();
+            let (session_res, _) = tokio::join!(
+                start_agent_session(ctx),
+                async move {
+                    if is_non_native {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(4),
+                            tylos_agent::capture_pre_turn_checkpoint(
+                                cp_root_start,
+                                cp_extra_start,
+                                cp_tid,
+                                cp_thid,
+                                1,
+                                &cp_prompt,
+                                &cp_bus,
+                            ),
+                        )
+                        .await;
+                    }
+                }
+            );
+
+            match session_res {
                 Ok(handle) => {
                     let pty_sess = handle.pty_session();
                     let ext_sid = handle.external_session_id();
@@ -2550,18 +3169,7 @@ impl AgentHubView {
                         pty_session: pty_sess,
                         external_session_id: ext_sid,
                     });
-                    if handle.tier() != tylos_agent::AgentTier::NativeAi {
-                        let _ = tylos_agent::capture_pre_turn_checkpoint(
-                            cp_root_start,
-                            cp_extra_start,
-                            task_id.clone(),
-                            thread_id.clone(),
-                            1,
-                            &prompt,
-                            &bus,
-                        )
-                        .await;
-                    }
+                    let _ = handle.set_mode(&initial_mode_id).await;
                     if let Err(err) = handle
                         .send_prompt_with_attachments(&prompt, &attachments)
                         .await
@@ -2641,17 +3249,58 @@ impl AgentHubView {
             .ok()
             .and_then(|g| g.get(&task_id).map(|h| !matches!(h.status(), AgentStatus::Exited | AgentStatus::Failed)))
             .unwrap_or(false);
+        let mut updated_view_mode: Option<AgentThreadMode> = None;
+        let profile_choices_for_handoff = if !has_live_session {
+            Some(Self::build_profile_choices(&self.agent_registry))
+        } else {
+            None
+        };
         let Some((project_id, task_clone, prior_history, prev_external_sid)) = ({
             if let Some((pid, task)) = self.find_task_mut(&task_id) {
                 // Allow seamless cross-agent handoff when user picks a different agent before continuing
-                // an imported or idle conversation!
-                if !has_live_session
-                    && !selected_profile_id.is_empty()
-                    && task.agent_profile_id != selected_profile_id
-                {
-                    task.agent_profile_id = selected_profile_id.clone();
-                    if let Some(thread) = task.threads.last_mut() {
-                        thread.external_session_id = None;
+                // an imported or idle conversation, and upgrade legacy imported `*-pty` Chat tasks
+                // to their ready `*-acp` sibling so they never open an unexpected CLI terminal.
+                if !has_live_session {
+                    let effective_target = if !selected_profile_id.is_empty()
+                        && task.agent_profile_id != selected_profile_id
+                    {
+                        Some(selected_profile_id.clone())
+                    } else if task.external_import_id.is_some()
+                        && task
+                            .threads
+                            .last()
+                            .is_some_and(|th| th.mode == AgentThreadMode::Chat)
+                        && let Some(ref choices) = profile_choices_for_handoff
+                    {
+                        upgrade_pty_sibling_to_ready_acp(&task.agent_profile_id, choices)
+                    } else {
+                        None
+                    };
+                    if let Some(target_prof) = effective_target {
+                        let next_mode = profile_choices_for_handoff
+                            .as_ref()
+                            .and_then(|choices| {
+                                choices
+                                    .iter()
+                                    .find(|c| c.profile.id == target_prof)
+                                    .map(|c| {
+                                        if c.profile.tier == AgentTier::ManagedPty {
+                                            AgentThreadMode::Pty
+                                        } else {
+                                            AgentThreadMode::Chat
+                                        }
+                                    })
+                            })
+                            .unwrap_or(AgentThreadMode::Chat);
+                        let profile_changed = task.agent_profile_id != target_prof;
+                        task.agent_profile_id = target_prof;
+                        if let Some(thread) = task.threads.last_mut() {
+                            thread.mode = next_mode;
+                            if profile_changed {
+                                thread.external_session_id = None;
+                            }
+                        }
+                        updated_view_mode = Some(next_mode);
                     }
                 }
                 let prior_history = task
@@ -2676,6 +3325,7 @@ impl AgentHubView {
                     thread.updated_at_unix = now;
                 }
                 task.status = PersistedTaskStatus::Running;
+                task.status_note = Some("Starting agent session...".to_string());
                 task.updated_at_unix = now;
                 let clone = task.clone();
                 Some((pid, clone, prior_history, prev_external_sid))
@@ -2689,6 +3339,9 @@ impl AgentHubView {
         self.persist_project_store(&project_id);
         self.live_statuses.insert(task_id.clone(), AgentStatus::Working);
         self.chat_view.update(cx, |chat, cx| {
+            if let Some(mode) = updated_view_mode {
+                chat.view_mode = mode;
+            }
             chat.append_user_message(&prompt, attachments.clone(), cx);
             chat.set_working_status("Thinking...", cx);
         });
@@ -2706,16 +3359,35 @@ impl AgentHubView {
         let tx = self.event_tx.clone();
 
         self.tokio_rt.spawn(async move {
+            let fallback_thread_id = task_clone
+                .threads
+                .last()
+                .map(|t| t.id.clone())
+                .unwrap_or_else(|| format!("th-{}", task_clone.id));
+            let cp_root_turn = match task_clone.workspace_kind.worktree_path() {
+                Some(wt) => wt.to_path_buf(),
+                None => proj_entry
+                    .as_ref()
+                    .map(|p| p.local_working_dir())
+                    .unwrap_or_else(|| task_clone.working_dir().to_path_buf()),
+            };
+            let cp_extra_turn = if task_clone.workspace_kind.worktree_path().is_some() {
+                Vec::new()
+            } else {
+                proj_entry
+                    .as_ref()
+                    .map(|p| p.effective_roots())
+                    .unwrap_or_default()
+            };
+            let next_turn_no = (task_clone.checkpoints.len() as u32).saturating_add(1);
+
             let existing = sessions.read().await.get(&task_id).cloned();
+            let mut checkpoint_captured = false;
             let handle_res = match existing {
                 Some(h) if !matches!(h.status(), AgentStatus::Exited | AgentStatus::Failed) => Ok(h),
                 _ => {
                     if let Some(profile) = registry.get(&task_clone.agent_profile_id).cloned() {
-                        let thread_id = task_clone
-                            .threads
-                            .last()
-                            .map(|t| t.id.clone())
-                            .unwrap_or_else(|| format!("th-{}", task_clone.id));
+                        let thread_id = fallback_thread_id.clone();
                         let working_dir = match task_clone.workspace_kind.worktree_path() {
                             Some(wt) => wt.to_path_buf(),
                             None => proj_entry
@@ -2723,9 +3395,10 @@ impl AgentHubView {
                                 .map(|p| p.local_working_dir())
                                 .unwrap_or_else(|| task_clone.working_dir().to_path_buf()),
                         };
+                        let is_non_native = profile.tier != tylos_agent::AgentTier::NativeAi;
                         let mut ctx = AgentSessionContext::new(
                             task_clone.id.clone(),
-                            thread_id,
+                            thread_id.clone(),
                             working_dir,
                             profile,
                             bus.clone(),
@@ -2736,7 +3409,16 @@ impl AgentHubView {
                             }
                             ctx.workspace_name = Some(proj.name.clone());
                         }
-                        ctx.initial_history = prior_history;
+                        let mut hydrated_history = Vec::with_capacity(prior_history.len() + 1);
+                        if let Some(handoff) = build_artifacts_and_plan_handoff_message(
+                            &task_clone.plan_steps,
+                            &task_clone.artifacts,
+                            12_000,
+                        ) {
+                            hydrated_history.push(handoff);
+                        }
+                        hydrated_history.extend(prior_history);
+                        ctx.initial_history = hydrated_history;
                         ctx.resume_session_id = prev_external_sid;
                         ctx.initial_checkpoint_count = task_clone.checkpoints.len();
                         ctx.permission_policy = settings.permission_policy.clone();
@@ -2754,7 +3436,34 @@ impl AgentHubView {
                             ctx.lsp_manager = Some(lsp);
                             ctx.diagnostics_cache = Some(diag);
                         }
-                        match start_agent_session(ctx).await {
+                        let cp_root_bg = cp_root_turn.clone();
+                        let cp_extra_bg = cp_extra_turn.clone();
+                        let cp_tid_bg = task_id.clone();
+                        let cp_th_bg = thread_id.clone();
+                        let cp_prompt_bg = prompt.clone();
+                        let cp_bus_bg = bus.clone();
+                        let (started, _) = tokio::join!(
+                            start_agent_session(ctx),
+                            async move {
+                                if is_non_native {
+                                    let _ = tokio::time::timeout(
+                                        std::time::Duration::from_secs(4),
+                                        tylos_agent::capture_pre_turn_checkpoint(
+                                            cp_root_bg,
+                                            cp_extra_bg,
+                                            cp_tid_bg,
+                                            cp_th_bg,
+                                            next_turn_no,
+                                            &cp_prompt_bg,
+                                            &cp_bus_bg,
+                                        ),
+                                    )
+                                    .await;
+                                }
+                            }
+                        );
+                        checkpoint_captured = is_non_native;
+                        match started {
                             Ok(h) => {
                                 let pty_sess = h.pty_session();
                                 let ext_sid = h.external_session_id();
@@ -2773,34 +3482,21 @@ impl AgentHubView {
                     }
                 }
             };
-            let cp_root_turn = match task_clone.workspace_kind.worktree_path() {
-                Some(wt) => wt.to_path_buf(),
-                None => proj_entry
-                    .as_ref()
-                    .map(|p| p.local_working_dir())
-                    .unwrap_or_else(|| task_clone.working_dir().to_path_buf()),
-            };
-            let cp_extra_turn = if task_clone.workspace_kind.worktree_path().is_some() {
-                Vec::new()
-            } else {
-                proj_entry
-                    .as_ref()
-                    .map(|p| p.effective_roots())
-                    .unwrap_or_default()
-            };
-            let next_turn_no = (task_clone.checkpoints.len() as u32).saturating_add(1);
             match handle_res {
                 Ok(h) => {
                     let th_id = h.thread_id().to_string();
-                    if h.tier() != tylos_agent::AgentTier::NativeAi {
-                        let _ = tylos_agent::capture_pre_turn_checkpoint(
-                            cp_root_turn,
-                            cp_extra_turn,
-                            task_id.clone(),
-                            th_id.clone(),
-                            next_turn_no,
-                            &prompt,
-                            &bus,
+                    if !checkpoint_captured && h.tier() != tylos_agent::AgentTier::NativeAi {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(4),
+                            tylos_agent::capture_pre_turn_checkpoint(
+                                cp_root_turn,
+                                cp_extra_turn,
+                                task_id.clone(),
+                                th_id.clone(),
+                                next_turn_no,
+                                &prompt,
+                                &bus,
+                            ),
                         )
                         .await;
                     }
@@ -2825,9 +3521,16 @@ impl AgentHubView {
                 Err(err) => {
                     bus.emit(AgentEvent::Error {
                         task_id: task_id.clone(),
-                        thread_id: String::new(),
+                        thread_id: fallback_thread_id.clone(),
                         message: format!("{err:#}"),
                     });
+                    bus.set_status(
+                        task_id,
+                        fallback_thread_id,
+                        AgentStatus::Failed,
+                        Some(err.to_string()),
+                    )
+                    .await;
                 }
             }
         });
@@ -3385,6 +4088,18 @@ impl AgentHubView {
                 .collect(),
             sidecar: Some(self.sidecar.clone()),
             hardware: Some(self.hardware.clone()),
+            permission_policy: self.settings.permission_policy.clone(),
+            lsp_manager: if self.settings.lsp_enabled {
+                Some(Arc::clone(&self.lsp_manager))
+            } else {
+                None
+            },
+            diagnostics_cache: if self.settings.lsp_enabled {
+                Some(Arc::clone(&self.diagnostics_cache))
+            } else {
+                None
+            },
+            model_override: None,
         };
 
         let tx = self.event_tx.clone();
@@ -3542,6 +4257,7 @@ impl AgentHubView {
                     _ => {}
                 }
 
+                let notifications_enabled = self.settings.notifications_enabled;
                 if let Some((pid, task)) = self.find_task_mut(&task_id) {
                     match &agent_ev {
                         AgentEvent::StatusChanged { status, reason, .. } => {
@@ -3615,12 +4331,18 @@ impl AgentHubView {
                                 persist_pid = Some(pid);
                             }
                         }
-                        AgentEvent::PermissionRequired { .. } => {
+                        AgentEvent::PermissionRequired { tool_name, .. } => {
                             task.status = PersistedTaskStatus::WaitingForInput;
                             task.updated_at_unix = now;
                             persist_pid = Some(pid);
                             should_refresh_inbox = true;
                             crate::terminal_panel::notify_agent_attention_sound();
+                            if notifications_enabled {
+                                send_os_notification(
+                                    &format!("Tylos: {} needs approval", task.title),
+                                    &format!("Agent requested permission to run `{tool_name}`."),
+                                );
+                            }
                         }
                         AgentEvent::TurnCompleted { summary, .. } => {
                             if let Some(s) = summary
@@ -3636,6 +4358,12 @@ impl AgentHubView {
                             should_refresh_inbox = true;
                             should_refresh_diff = true;
                             crate::terminal_panel::notify_agent_attention_sound();
+                            if notifications_enabled {
+                                send_os_notification(
+                                    &format!("Tylos: {} finished", task.title),
+                                    summary.as_deref().unwrap_or("Coding agent completed its turn."),
+                                );
+                            }
                         }
                         AgentEvent::UsageUpdated {
                             input_tokens,
@@ -3697,6 +4425,33 @@ impl AgentHubView {
                 }
                 if should_refresh_diff {
                     self.refresh_task_diff(task_id.clone(), cx);
+                }
+                // Automatic Account Failover when an agent hits a rate limit / quota error.
+                if let AgentEvent::Error { ref message, .. } = agent_ev
+                    && detect_rate_limit_error(message).is_some()
+                    && self.settings.auto_switch_accounts
+                    && let Some((_, task)) = self.find_task(&task_id)
+                    && let Some(prov) = AgentAccountProvider::from_profile_id(&task.agent_profile_id)
+                    && let Some(next_acct_opt) =
+                        pick_next_failover_account(&self.settings, &self.account_quotas, prov)
+                {
+                    let (next_id, next_label) = match next_acct_opt {
+                        Some(a) => (Some(a.id.clone()), a.label.clone()),
+                        None => (None, "System Default".to_string()),
+                    };
+                    if let Some(ref switch_cb) = self.on_switch_account {
+                        switch_cb(prov, next_id, cx);
+                    }
+                    if let Some(ref notice_cb) = self.on_notice {
+                        notice_cb(
+                            format!(
+                                "Rate limit hit — auto-switched {} to '{next_label}'. Click Retry to continue.",
+                                prov.display_name()
+                            ),
+                            false,
+                            cx,
+                        );
+                    }
                 }
                 if matches!(agent_ev, AgentEvent::TurnCompleted { .. })
                     && let Some(ref cb) = self.on_refresh_quotas
@@ -4074,15 +4829,110 @@ impl AgentHubView {
                 cx.notify();
             }
             RuntimeHubEvent::CheckpointRestored { task_id } => {
-                self.refresh_task_diff(task_id, cx);
+                self.refresh_task_diff(task_id.clone(), cx);
+                if self.selected_task_id.as_deref() == Some(task_id.as_str()) {
+                    if self.daemon_connected {
+                        let client = self.ipc_client.clone();
+                        let tx = self.event_tx.clone();
+                        let tid = task_id.clone();
+                        self.tokio_rt.spawn(async move {
+                            if let Ok(DaemonResponse::TaskDetail {
+                                task,
+                                live_status,
+                                pending_permissions,
+                            }) = client.request(DaemonRequest::GetTask { task_id: tid }).await
+                            {
+                                let _ = tx.unbounded_send(RuntimeHubEvent::DaemonTaskHydrated {
+                                    task,
+                                    live_status,
+                                    pending_permissions,
+                                });
+                            }
+                        });
+                    } else {
+                        self.sync_selected_task_to_children(window, cx);
+                    }
+                }
                 if let Some(ref cb) = self.on_notice {
-                    cb("Rewound working tree to checkpoint".to_string(), false, cx);
+                    cb("Rewound working tree & chat history to checkpoint".to_string(), false, cx);
                 }
                 cx.notify();
             }
+            RuntimeHubEvent::PrChecksResult { task_id, output } => {
+                self.review_view.update(cx, |rev, cx| {
+                    rev.set_busy(None, cx);
+                    if rev.task_id.as_deref() == Some(task_id.as_str()) {
+                        rev.set_pr_checks_output(Some(output), cx);
+                    }
+                });
+                cx.notify();
+            }
+            RuntimeHubEvent::CompactFallbackPrompt { task_id } => {
+                let profile = self
+                    .find_task(&task_id)
+                    .map(|(_, t)| t.agent_profile_id.clone())
+                    .unwrap_or_else(|| self.settings.default_agent_profile.clone());
+                self.send_prompt_to_existing_task(
+                    task_id,
+                    "Produce a crisp summary of everything accomplished so far, remaining work, and key file paths so the session context stays compact.".to_string(),
+                    Vec::new(),
+                    profile,
+                    window,
+                    cx,
+                );
+            }
             RuntimeHubEvent::ProfilesRefreshed(choices) => {
+                let resolved_default = resolve_preferred_default_profile(
+                    &self.settings.default_agent_profile,
+                    &choices,
+                    &self.agent_registry,
+                );
+                self.chat_view.update(cx, |c, cx| {
+                    c.set_profiles(choices, None, cx);
+                    c.set_default_profile_id(resolved_default, cx);
+                });
+                cx.notify();
+            }
+            RuntimeHubEvent::ExternalTranscriptResynced {
+                project_id,
+                task_id,
+                transcript,
+                silent,
+            } => {
+                if let Some(proj) = self.registry.get(&project_id).cloned() {
+                    let art_count = transcript.artifacts.len();
+                    let plan_count = transcript.plan_steps.len();
+                    let active_profile_id = self.chat_view.read(cx).selected_profile_id.clone();
+                    let (_, _, msg_count, title) = self.upsert_external_transcript_record(
+                        &proj,
+                        *transcript,
+                        true,
+                        &active_profile_id,
+                    );
+                    self.persist_project_store(&project_id);
+                    if self.selected_task_id.as_deref() == Some(task_id.as_str()) {
+                        self.sync_selected_task_to_children(window, cx);
+                    }
+                    self.sync_recent_tasks_to_chat(cx);
+                    self.refresh_inbox(cx);
+                    if !silent
+                        && let Some(ref cb) = self.on_notice
+                    {
+                        let mut parts = vec![format!("{msg_count} messages")];
+                        if art_count > 0 {
+                            parts.push(format!("{art_count} artifact(s)"));
+                        }
+                        if plan_count > 0 {
+                            parts.push(format!("{plan_count} plan steps"));
+                        }
+                        cb(format!("Synced '{title}' ({})", parts.join(", ")), false, cx);
+                    }
+                    cx.notify();
+                }
+            }
+            RuntimeHubEvent::SideChatReplied(reply) => {
                 self.chat_view
-                    .update(cx, |c, cx| c.set_profiles(choices, None, cx));
+                    .update(cx, |c, cx| c.receive_side_chat_reply(reply, cx));
                 cx.notify();
             }
             RuntimeHubEvent::Notice(msg, is_err) => {
@@ -4234,7 +5084,7 @@ impl AgentHubView {
             return;
         }
 
-        let Some((_, task)) = self.find_task(&task_id) else {
+        let Some((pid, task)) = self.find_task(&task_id) else {
             return;
         };
         let Some(cp) = task.checkpoints.iter().find(|c| c.id == checkpoint_id) else {
@@ -4242,6 +5092,37 @@ impl AgentHubView {
         };
         let wd = task.working_dir().to_path_buf();
         let sha = cp.tree_sha.clone();
+        let cp_created = cp.created_at_unix;
+        let cp_label = cp.label.clone();
+        let pid_owned = pid.to_string();
+
+        // Trim persisted conversation turns created after the checkpoint so chat matches files.
+        let now = unix_timestamp_secs();
+        if let Some(store) = self.stores.get_mut(&pid_owned)
+            && let Some(task_mut) = store.find_task_mut(&task_id)
+        {
+            if let Some(thread) = task_mut.threads.first_mut() {
+                if cp_created > 0 {
+                    thread.messages.retain(|m| m.timestamp_unix <= cp_created);
+                }
+                thread.messages.push(PersistedMessage {
+                    id: format!("rewind-{now}"),
+                    role: PersistedMessageRole::System,
+                    content: format!(
+                        "[Rewound workspace files and conversation history to checkpoint '{cp_label}']"
+                    ),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    attachments: Vec::new(),
+                    timestamp_unix: now,
+                });
+                thread.updated_at_unix = now;
+            }
+            task_mut.checkpoints.retain(|c| c.created_at_unix <= cp_created);
+            task_mut.updated_at_unix = now;
+            self.persist_project_store(&pid_owned);
+        }
+
         let tx = self.event_tx.clone();
         let tid_done = task_id.clone();
         self.tokio_rt.spawn(async move {
@@ -4262,6 +5143,64 @@ impl AgentHubView {
                 Err(err) => {
                     let _ = tx.unbounded_send(RuntimeHubEvent::Notice(
                         format!("Rewind panicked: {err}"),
+                        true,
+                    ));
+                }
+            }
+        });
+    }
+
+    pub fn handle_set_mode(&mut self, mode_id: String, _cx: &mut Context<Self>) {
+        let Some(tid) = self.selected_task_id.clone() else {
+            return;
+        };
+        if self.daemon_connected {
+            let client = self.ipc_client.clone();
+            self.tokio_rt.spawn(async move {
+                let _ = client
+                    .request(DaemonRequest::SetMode {
+                        task_id: tid,
+                        mode_id,
+                    })
+                    .await;
+            });
+        } else {
+            let sessions = Arc::clone(&self.in_process_sessions);
+            self.tokio_rt.spawn(async move {
+                if let Some(handle) = sessions.read().await.get(&tid).cloned() {
+                    let _ = handle.set_mode(&mode_id).await;
+                }
+            });
+        }
+    }
+
+    pub fn inspect_task_pr_checks(&mut self, task_id: String, cx: &mut Context<Self>) {
+        let Some((_, task)) = self.find_task(&task_id) else {
+            return;
+        };
+        let wd = task.working_dir().to_path_buf();
+        self.review_view
+            .update(cx, |r, cx| r.set_busy(Some("Checking PR CI...".into()), cx));
+        let tx = self.event_tx.clone();
+        self.tokio_rt.spawn(async move {
+            match tokio::task::spawn_blocking(move || tylos_git::inspect_pr_checks(&wd)).await {
+                Ok(Ok(out)) => {
+                    let output = if out.trim().is_empty() {
+                        "No CI checks reported for this PR yet.".to_string()
+                    } else {
+                        out
+                    };
+                    let _ = tx.unbounded_send(RuntimeHubEvent::PrChecksResult { task_id, output });
+                }
+                Ok(Err(err)) => {
+                    let _ = tx.unbounded_send(RuntimeHubEvent::Notice(
+                        format!("PR CI check failed: {err}"),
+                        true,
+                    ));
+                }
+                Err(err) => {
+                    let _ = tx.unbounded_send(RuntimeHubEvent::Notice(
+                        format!("PR CI check panicked: {err}"),
                         true,
                     ));
                 }
@@ -4534,11 +5473,13 @@ impl AgentHubView {
         });
         v_flex()
             .size_full()
+            .min_w_0()
             .min_h_0()
+            .overflow_hidden()
             .bg(bg_sidebar())
             .border_l_1()
             .border_color(border_subtle())
-            .child(div().flex_1().min_h_0().w_full().child(self.chat_view.clone()))
+            .child(div().flex_1().min_w_0().min_h_0().w_full().child(self.chat_view.clone()))
             .into_any_element()
     }
 }
@@ -4607,44 +5548,33 @@ impl Render for AgentHubView {
                                     .child("Agents"),
                             )
                             .child(
-                                h_flex()
-                                    .id("hub-daemon-status")
-                                    .h(gpui_kit::rems(1.75))
-                                    .px_2p5()
-                                    .gap_1p5()
-                                    .rounded(px(99.))
-                                    .bg(bg_surface())
-                                    .border_1()
-                                    .border_color(border_subtle())
-                                    .hover(|s| s.border_color(border_strong()))
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if !this.daemon_connected {
-                                            this.connect_daemon(true, cx);
-                                        }
-                                    }))
-                                    .child(
-                                        div()
-                                            .w(px(6.))
-                                            .h(px(6.))
-                                            .rounded(px(99.))
-                                            .bg(if self.daemon_connected {
+                                Button::new("hub-daemon-status")
+                                    .ghost()
+                                    .small()
+                                    .tooltip(if self.daemon_connected {
+                                        "Background daemon (tylosd) connected — agent tasks survive app restarts"
+                                    } else {
+                                        "Running locally in-process — click to start background sync daemon (tylosd)"
+                                    })
+                                    .icon(
+                                        Icon::new(LucideIcon::Activity)
+                                            .size(icon_xs())
+                                            .text_color(if self.daemon_connected {
                                                 success()
                                             } else {
                                                 text_muted()
                                             }),
                                     )
-                                    .child(
-                                        div()
-                                            .text_size(text_meta())
-                                            .text_color(if self.daemon_connected {
-                                                text_primary()
-                                            } else {
-                                                text_secondary()
-                                            })
-                                            .child(SharedString::from(self.daemon_status_label.clone())),
-                                    ),
+                                    .label(if self.daemon_connected {
+                                        "Background Sync"
+                                    } else {
+                                        "Local Mode"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !this.daemon_connected {
+                                            this.connect_daemon(true, cx);
+                                        }
+                                    })),
                             ),
                     )
                     .child(
@@ -4789,21 +5719,6 @@ impl Render for AgentHubView {
                                                     h_flex()
                                                         .gap_1()
                                                         .items_center()
-                                                        .when_some(
-                                                            self.on_open_external_history.clone(),
-                                                            |el, cb| {
-                                                                el.child(
-                                                                    Button::new("hub-sidebar-import-hist")
-                                                                        .ghost()
-                                                                        .small()
-                                                                        .icon(LucideIcon::Clock)
-                                                                        .tooltip("Import chat history from Antigravity, Cursor, Codex, Claude… (Ctrl+Alt+H)")
-                                                                        .on_click(move |_, window, cx| {
-                                                                            cb(window, cx);
-                                                                        }),
-                                                                )
-                                                            },
-                                                        )
                                                         .child(
                                                             Button::new("hub-add-proj")
                                                                 .ghost()
@@ -4849,6 +5764,47 @@ impl Render for AgentHubView {
                                                 .child(
                                                     v_flex()
                                                         .gap_1()
+                                                        .when(projects.is_empty(), |col| {
+                                                            let weak_hub = cx.entity().downgrade();
+                                                            col.child(crate::primitives::render_empty_state_box(
+                                                                "hub-empty-projects",
+                                                                LucideIcon::FolderPlus,
+                                                                "No projects yet",
+                                                                "Add a repository folder to launch isolated agent tasks.",
+                                                                Some((
+                                                                    "Add Project Folder",
+                                                                    Rc::new(move |window, cx| {
+                                                                        let rx = cx.prompt_for_paths(PathPromptOptions {
+                                                                            files: false,
+                                                                            directories: true,
+                                                                            multiple: false,
+                                                                            prompt: Some("Register Project Folder".into()),
+                                                                        });
+                                                                        let weak = weak_hub.clone();
+                                                                        window.spawn(cx, async move |cx| {
+                                                                            if let Ok(Ok(Some(paths))) = rx.await
+                                                                                && let Some(folder) = paths.into_iter().next()
+                                                                            {
+                                                                                let _ = cx.update(|window, cx| {
+                                                                                    let _ = weak.update(cx, |hub, cx| {
+                                                                                        let canon = dunce_canonicalize(&folder);
+                                                                                        hub.sync_workspace_root(
+                                                                                            canon.clone(),
+                                                                                            None,
+                                                                                            None,
+                                                                                            vec![canon],
+                                                                                            window,
+                                                                                            cx,
+                                                                                        );
+                                                                                    });
+                                                                                });
+                                                                            }
+                                                                        })
+                                                                        .detach();
+                                                                    }),
+                                                                )),
+                                                            ))
+                                                        })
                                                         .children(projects.into_iter().enumerate().map(|(pix, (pid, proj_name))| {
                                                             let is_proj_sel = selected_pid.as_deref() == Some(pid.as_str());
                                                             v_flex()
@@ -5516,9 +6472,23 @@ impl AgentHubView {
                                 .text_color(text_muted())
                                 .child(format!("ARTIFACTS ({})", task.artifacts.len())),
                         )
-                        .children(task.artifacts.iter().map(|art| {
+                        .children(task.artifacts.iter().enumerate().map(|(aix, art)| {
                             let preview: String =
-                                art.content_markdown.chars().take(180).collect();
+                                art.content_markdown.chars().take(240).collect();
+                            let kind_label = match art.kind {
+                                TaskArtifactKind::Plan => "Plan",
+                                TaskArtifactKind::Report => "Report",
+                                TaskArtifactKind::DiffSummary => "Diff",
+                                TaskArtifactKind::TestLog => "Test",
+                                TaskArtifactKind::Custom => "Doc",
+                            };
+                            let chars_kb = (art.content_markdown.len() / 1024).max(1);
+                            let file_path_opt = art
+                                .file_path
+                                .as_deref()
+                                .map(PathBuf::from)
+                                .filter(|p| p.is_file());
+                            let open_cb = self.on_open_file_in_editor.clone();
                             v_flex()
                                 .p_2()
                                 .gap_1()
@@ -5527,11 +6497,64 @@ impl AgentHubView {
                                 .border_1()
                                 .border_color(border_subtle())
                                 .child(
-                                    div()
-                                        .text_size(text_body())
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(accent())
-                                        .child(SharedString::from(art.title.clone())),
+                                    h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_1p5()
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .child(
+                                                    div()
+                                                        .px_1()
+                                                        .py_0p5()
+                                                        .rounded(px(3.))
+                                                        .bg(accent_bg())
+                                                        .text_size(text_badge())
+                                                        .text_color(accent())
+                                                        .flex_shrink_0()
+                                                        .child(kind_label),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(text_body())
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_color(text_primary())
+                                                        .truncate()
+                                                        .child(SharedString::from(
+                                                            art.title.clone(),
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .flex_shrink_0()
+                                                .child(
+                                                    div()
+                                                        .text_size(text_badge())
+                                                        .text_color(text_muted())
+                                                        .child(format!("{chars_kb} KB")),
+                                                )
+                                                .when_some(file_path_opt, |r, fp| {
+                                                    let cb_opt = open_cb.clone();
+                                                    r.child(
+                                                        Button::new(("aux-art-open", aix))
+                                                            .ghost()
+                                                            .small()
+                                                            .label("Open")
+                                                            .on_click(move |_, window, cx| {
+                                                                if let Some(ref cb) = cb_opt {
+                                                                    cb(fp.clone(), window, cx);
+                                                                }
+                                                            }),
+                                                    )
+                                                }),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -6258,6 +7281,151 @@ fn derive_short_title(prompt: &str) -> String {
     out
 }
 
+fn acp_sibling_for_pty_profile(profile_id: &str) -> Option<&'static str> {
+    match profile_id {
+        "agy-pty" => Some("agy-acp"),
+        "codex-pty" => Some("codex-acp"),
+        "claude-pty" => Some("claude-acp"),
+        "opencode-pty" => Some("opencode-acp"),
+        _ => None,
+    }
+}
+
+/// Returns the ready ACP sibling profile ID (e.g. `"agy-acp"`) when `profile_id` is a legacy
+/// `*-pty` profile (e.g. `"agy-pty"`) and the ACP adapter is available.
+fn upgrade_pty_sibling_to_ready_acp(
+    profile_id: &str,
+    choices: &[ChatProfileChoice],
+) -> Option<String> {
+    let acp_id = acp_sibling_for_pty_profile(profile_id)?;
+    choices
+        .iter()
+        .find(|c| c.profile.id == acp_id && c.availability.available)
+        .map(|c| c.profile.id.clone())
+}
+
+/// Resolves the startup/default profile ID, preferring the user's configured default when ready,
+/// then any ready ACP profile before Native AI or Managed PTY CLI fallbacks.
+fn resolve_preferred_default_profile(
+    configured: &str,
+    choices: &[ChatProfileChoice],
+    registry: &AgentRegistry,
+) -> String {
+    let configured_ready = choices
+        .iter()
+        .find(|c| c.profile.id == configured && c.availability.available)
+        .map(|c| c.profile.id.clone());
+    if let Some(id) = configured_ready {
+        return id;
+    }
+    if let Some(upgraded) = upgrade_pty_sibling_to_ready_acp(configured, choices) {
+        return upgraded;
+    }
+    let tier_rank = |tier: AgentTier| -> u8 {
+        match tier {
+            AgentTier::Acp => 0,
+            AgentTier::NativeAi => 1,
+            AgentTier::ManagedPty => 2,
+        }
+    };
+    let first_ready = choices
+        .iter()
+        .filter(|c| c.availability.available)
+        .min_by_key(|c| tier_rank(c.profile.tier))
+        .map(|c| c.profile.id.clone());
+    first_ready
+        .or_else(|| registry.get(configured).map(|p| p.id.clone()))
+        .unwrap_or_else(|| "tylos-native".to_string())
+}
+
+/// Resolves the best agent profile to stamp onto an imported external conversation,
+/// always preferring a matching ready ACP profile (e.g. `agy-acp`) over a `*-pty` CLI profile.
+fn resolve_profile_for_external_import(
+    source: ExternalHistorySource,
+    active_profile_id: &str,
+    default_profile_id: &str,
+    choices: &[ChatProfileChoice],
+) -> String {
+    // 1. Prefer a ready ACP adapter that natively matches the imported source.
+    if let Some(acp_match) = choices.iter().find(|c| {
+        c.availability.available
+            && c.profile.tier == AgentTier::Acp
+            && source.matches_profile_id(&c.profile.id)
+    }) {
+        return acp_match.profile.id.clone();
+    }
+    // 2. If active profile is a `*-pty` whose `*-acp` sibling is ready, upgrade it.
+    if let Some(upgraded) = upgrade_pty_sibling_to_ready_acp(active_profile_id, choices) {
+        return upgraded;
+    }
+    // 3. Otherwise keep active profile if ready, or fall back to preferred default.
+    if !active_profile_id.trim().is_empty()
+        && choices
+            .iter()
+            .any(|c| c.profile.id == active_profile_id && c.availability.available)
+    {
+        return active_profile_id.to_string();
+    }
+    default_profile_id.to_string()
+}
+
+fn is_imported_message_id(id: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "agy-", "codex-", "cur-", "cld-", "oc-", "gem-", "cgpt-", "cweb-", "gen-", "md-", "ext-",
+    ];
+    PREFIXES.iter().any(|p| id.starts_with(p))
+}
+
+/// Merges freshly reloaded external transcript messages into an existing thread while:
+/// 1. Removing legacy `ext-art-*` synthetic System artifact messages created by older Tylos versions,
+/// 2. Upgrading truncated turns whenever the refreshed source has more turns or richer content, and
+/// 3. Preserving any local follow-up messages the user has already sent inside Tylos.
+fn merge_refreshed_external_messages(
+    existing: &[PersistedMessage],
+    refreshed: Vec<PersistedMessage>,
+) -> (Vec<PersistedMessage>, bool) {
+    if refreshed.is_empty() {
+        return (existing.to_vec(), false);
+    }
+    let had_legacy_ext_art = existing.iter().any(|m| m.id.starts_with("ext-art-"));
+    let existing_imported: Vec<&PersistedMessage> = existing
+        .iter()
+        .filter(|m| is_imported_message_id(&m.id))
+        .collect();
+    let local_tail: Vec<PersistedMessage> = existing
+        .iter()
+        .filter(|m| !is_imported_message_id(&m.id))
+        .cloned()
+        .collect();
+
+    let existing_non_legacy_count = existing_imported
+        .iter()
+        .filter(|m| !m.id.starts_with("ext-art-"))
+        .count();
+    let existing_non_legacy_chars: usize = existing_imported
+        .iter()
+        .filter(|m| !m.id.starts_with("ext-art-"))
+        .map(|m| m.content.len() + m.thinking.as_ref().map_or(0, String::len))
+        .sum();
+    let refreshed_chars: usize = refreshed
+        .iter()
+        .map(|m| m.content.len() + m.thinking.as_ref().map_or(0, String::len))
+        .sum();
+
+    let should_upgrade = had_legacy_ext_art
+        || refreshed.len() > existing_non_legacy_count
+        || refreshed_chars > existing_non_legacy_chars;
+
+    if !should_upgrade {
+        return (existing.to_vec(), false);
+    }
+
+    let mut merged = refreshed;
+    merged.extend(local_tail);
+    let changed = merged != existing;
+    (merged, changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6285,5 +7453,97 @@ mod tests {
         // Toggle AI drawer off
         assert!(!mode.toggle_ai_drawer());
         assert!(!mode.ai_drawer_visible);
+    }
+
+    #[test]
+    fn merge_refreshed_external_messages_upgrades_legacy_truncated_and_keeps_local_turns() {
+        let mk = |id: &str, role: PersistedMessageRole, content: &str| PersistedMessage {
+            id: id.to_string(),
+            role,
+            content: content.to_string(),
+            thinking: None,
+            tool_calls: Vec::new(),
+            attachments: Vec::new(),
+            timestamp_unix: 1,
+        };
+        let existing = vec![
+            mk("agy-u-1", PersistedMessageRole::User, "Design module"),
+            mk("agy-a-2", PersistedMessageRole::Assistant, "Truncated reply..."),
+            mk("ext-art-999", PersistedMessageRole::System, "Cut off plan..."),
+            mk("msg-u-1", PersistedMessageRole::User, "Local follow-up in Tylos"),
+        ];
+        let refreshed = vec![
+            mk("agy-u-1", PersistedMessageRole::User, "Design module"),
+            mk(
+                "agy-a-2",
+                PersistedMessageRole::Assistant,
+                "Full untruncated reply with complete details and tables.",
+            ),
+        ];
+
+        let (merged, changed) = merge_refreshed_external_messages(&existing, refreshed);
+        assert!(changed);
+        assert_eq!(merged.len(), 3);
+        assert!(merged.iter().all(|m| !m.id.starts_with("ext-art-")));
+        assert!(merged[1].content.contains("Full untruncated reply"));
+        assert_eq!(merged[2].id, "msg-u-1");
+        assert_eq!(merged[2].content, "Local follow-up in Tylos");
+    }
+
+    #[test]
+    fn preferred_default_and_external_import_prefer_acp_over_pty() {
+        let mk = |id: &str, tier: AgentTier, avail: bool| ChatProfileChoice {
+            profile: tylos_agent::AgentProfile {
+                id: id.to_string(),
+                name: id.to_string(),
+                tier,
+                command: None,
+                args: Vec::new(),
+                env: HashMap::new(),
+                llm_config: None,
+                is_builtin: true,
+                available_hint: None,
+            },
+            availability: tylos_agent::DetectedAgentProfile {
+                profile_id: id.to_string(),
+                available: avail,
+                resolved_program: None,
+                reason: String::new(),
+            },
+        };
+        let registry = AgentRegistry::default();
+        // Even if PTY profiles appear before ACP in the list, ACP must win over PTY when
+        // configured default (`tylos-native`) is unavailable.
+        let choices = vec![
+            mk("tylos-native", AgentTier::NativeAi, false),
+            mk("codex-pty", AgentTier::ManagedPty, true),
+            mk("agy-pty", AgentTier::ManagedPty, true),
+            mk("agy-acp", AgentTier::Acp, true),
+        ];
+        assert_eq!(
+            resolve_preferred_default_profile("tylos-native", &choices, &registry),
+            "agy-acp"
+        );
+        assert_eq!(
+            resolve_preferred_default_profile("agy-acp", &choices, &registry),
+            "agy-acp"
+        );
+        // Importing an Antigravity conversation while `agy-pty` was accidentally selected
+        // must stamp `agy-acp`, never `agy-pty`.
+        assert_eq!(
+            resolve_profile_for_external_import(
+                ExternalHistorySource::Antigravity,
+                "agy-pty",
+                "agy-acp",
+                &choices,
+            ),
+            "agy-acp"
+        );
+        assert_eq!(
+            upgrade_pty_sibling_to_ready_acp("agy-pty", &choices).as_deref(),
+            Some("agy-acp")
+        );
+        // Codex has no ready `codex-acp` in this list, so `codex-pty` does not falsely upgrade.
+        assert_eq!(upgrade_pty_sibling_to_ready_acp("codex-pty", &choices), None);
     }
 }

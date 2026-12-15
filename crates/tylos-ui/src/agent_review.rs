@@ -187,6 +187,7 @@ pub struct AgentReviewView {
     pub viewed_files: HashSet<String>,
     pub verification_passed: Option<bool>,
     pub pr_url: Option<String>,
+    pub pr_checks_output: Option<String>,
     pub busy_label: Option<String>,
 
     // Fan-out / Compare Agents
@@ -211,6 +212,7 @@ pub struct AgentReviewView {
     on_pick_winner: Option<PickFanOutWinnerCallback>,
     on_create_pr: Option<CreatePrCallback>,
     on_run_verification: Option<RunReviewVerifyCallback>,
+    on_check_pr_ci: Option<RunReviewVerifyCallback>,
 }
 
 impl AgentReviewView {
@@ -263,6 +265,7 @@ impl AgentReviewView {
             viewed_files: HashSet::new(),
             verification_passed: None,
             pr_url: None,
+            pr_checks_output: None,
             busy_label: None,
             available_profiles: profiles,
             selected_fan_out_profiles,
@@ -283,6 +286,7 @@ impl AgentReviewView {
             on_pick_winner: None,
             on_create_pr: None,
             on_run_verification: None,
+            on_check_pr_ci: None,
         }
     }
 
@@ -319,6 +323,15 @@ impl AgentReviewView {
     ) {
         self.on_create_pr = Some(on_create_pr);
         self.on_run_verification = Some(on_run_verification);
+    }
+
+    pub fn set_on_check_pr_ci(&mut self, on_check_pr_ci: RunReviewVerifyCallback) {
+        self.on_check_pr_ci = Some(on_check_pr_ci);
+    }
+
+    pub fn set_pr_checks_output(&mut self, output: Option<String>, cx: &mut Context<Self>) {
+        self.pr_checks_output = output;
+        cx.notify();
     }
 
     pub fn set_task_metadata(
@@ -389,6 +402,7 @@ impl AgentReviewView {
         self.base_branch = base_branch.clone();
         self.annotations = ReviewAnnotationModel::from_vec(annotations);
         self.draft_target = None;
+        self.pr_checks_output = None;
         self.target_branch_input
             .update(cx, |inp, cx| inp.set_value(base_branch, window, cx));
         self.apply_diff_summary(diff_summary, cx);
@@ -1048,6 +1062,21 @@ impl AgentReviewView {
                                                         let _ = crate::terminal_panel::open_url_in_default_browser(&url_open);
                                                     }),
                                             )
+                                            .child(
+                                                Button::new("rev-check-pr-ci")
+                                                    .secondary()
+                                                    .small()
+                                                    .icon(LucideIcon::RefreshCw)
+                                                    .label("Check CI")
+                                                    .tooltip("Inspect GitHub PR CI checks via gh CLI")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        if let Some(ref tid) = this.task_id
+                                                            && let Some(ref cb) = this.on_check_pr_ci
+                                                        {
+                                                            cb(tid.clone(), window, cx);
+                                                        }
+                                                    })),
+                                            )
                                         })
                                         .child(
                                             Button::new("rev-archive-wt")
@@ -1064,6 +1093,90 @@ impl AgentReviewView {
                                                 })),
                                         ),
                                 ),
+                        ),
+                )
+            })
+            // Inline PR CI checks banner when `Check CI` has output
+            .when_some(self.pr_checks_output.clone(), |el, checks_out| {
+                let lower = checks_out.to_ascii_lowercase();
+                let has_failure = lower.contains("fail") || lower.contains("error");
+                let checks_for_fix = checks_out.clone();
+                el.child(
+                    v_flex()
+                        .px_3()
+                        .py_2()
+                        .gap_1p5()
+                        .bg(bg_elevated())
+                        .border_t_1()
+                        .border_color(if has_failure { danger() } else { border_subtle() })
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(text_meta())
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(if has_failure { danger() } else { success() })
+                                        .child(if has_failure {
+                                            "PR CI Checks (Failures Detected)"
+                                        } else {
+                                            "PR CI Checks"
+                                        }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .when(has_failure, |row| {
+                                            row.child(
+                                                Button::new("rev-fix-ci-agent")
+                                                    .primary()
+                                                    .small()
+                                                    .icon(LucideIcon::Sparkles)
+                                                    .label("Fix Failed CI with Agent")
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        if let Some(ref tid) = this.task_id
+                                                            && let Some(ref cb) = this.on_send_review_prompt
+                                                        {
+                                                            let clipped: String = checks_for_fix.chars().take(4000).collect();
+                                                            cb(
+                                                                tid.clone(),
+                                                                format!(
+                                                                    "The PR CI checks failed with the following output. Investigate the root cause, fix the failures, and verify locally:\n\n```\n{clipped}\n```"
+                                                                ),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    })),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new("rev-dismiss-ci")
+                                                .ghost()
+                                                .small()
+                                                .icon(LucideIcon::X)
+                                                .tooltip("Dismiss CI checks output")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.pr_checks_output = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("rev-pr-checks-scroll")
+                                .max_h(px(140.))
+                                .overflow_y_scroll()
+                                .p_2()
+                                .rounded(px(4.))
+                                .bg(bg_canvas())
+                                .font_family(mono_font_family())
+                                .text_size(text_meta())
+                                .text_color(text_secondary())
+                                .child(SharedString::from(checks_out)),
                         ),
                 )
             })

@@ -2,7 +2,8 @@
 
 use gpui_kit::component::input::{GoToDefinition, Redo, ShowCompletions, ShowHover, ToggleCodeActions};
 use gpui_kit::{App, KeyBinding, actions};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
 
 actions!(
     tylos,
@@ -15,6 +16,7 @@ actions!(
         SaveAll,
         CloseTab,
         CloseAllTabs,
+        ReopenClosedTab,
         NextTab,
         PrevTab,
         // Navigation & View
@@ -45,6 +47,10 @@ actions!(
         ToggleAgentHub,
         ToggleAiDrawer,
         OpenExternalHistory,
+        OpenJumpPalette,
+        OpenResourceManager,
+        ToggleFloatingDashboard,
+        OpenGitPipelines,
         InlineEdit,
         AddSelectionToChat,
         ExplainSelection,
@@ -81,8 +87,50 @@ actions!(
         // App
         OpenSettings,
         DismissOverlay,
+        // Integrated Terminal / PTY direct keys (take precedence over Root focus-tab/copy/escape)
+        TerminalTabKey,
+        TerminalBackTabKey,
+        TerminalInterruptOrCopy,
+        TerminalEscapeKey,
+        TerminalPrevPane,
+        TerminalNextPane,
     ]
 );
+
+fn intern_key_str(s: String) -> &'static str {
+    static POOL: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut guard) = pool.lock() {
+        if let Some(&existing) = guard.get(s.as_str()) {
+            return existing;
+        }
+        let leaked: &'static str = Box::leak(s.into_boxed_str());
+        guard.insert(leaked);
+        return leaked;
+    }
+    Box::leak(s.into_boxed_str())
+}
+
+fn platform_shortcut(spec: &'static str) -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        // Map primary Ctrl shortcuts to macOS Cmd, while preserving Unix/terminal ctrl-tab / ctrl-`.
+        if matches!(
+            spec,
+            "ctrl-tab" | "ctrl-shift-tab" | "ctrl-`" | "ctrl-shift-`" | "ctrl-space"
+        ) {
+            return spec;
+        }
+        if spec.contains("ctrl-") {
+            return intern_key_str(spec.replace("ctrl-", "cmd-"));
+        }
+        spec
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        spec
+    }
+}
 
 fn key_for(
     custom: &HashMap<String, String>,
@@ -90,12 +138,13 @@ fn key_for(
     default: &'static str,
 ) -> &'static str {
     match custom.get(id) {
-        Some(s) if !s.trim().is_empty() => Box::leak(s.trim().to_string().into_boxed_str()),
-        _ => default,
+        Some(s) if !s.trim().is_empty() => intern_key_str(s.trim().to_string()),
+        _ => platform_shortcut(default),
     }
 }
 
-/// Registers Tylos global and VS Code-style editor keyboard shortcuts, honoring user/extension overrides.
+/// Registers Tylos global and VS Code-style editor keyboard shortcuts, honoring user/extension overrides
+/// and mapping primary shortcuts to `Cmd` on macOS (`Ctrl` on Windows/Linux).
 pub fn register_keybindings_with_overrides(
     cx: &mut App,
     custom: &HashMap<String, String>,
@@ -109,10 +158,11 @@ pub fn register_keybindings_with_overrides(
         KeyBinding::new(key_for(custom, "save_file", "ctrl-s"), SaveFile, None),
         KeyBinding::new(key_for(custom, "save_as", "ctrl-shift-s"), SaveAs, None),
         KeyBinding::new(key_for(custom, "save_all", "ctrl-k s"), SaveAll, None),
-        KeyBinding::new("ctrl-alt-s", SaveAll, None),
+        KeyBinding::new(platform_shortcut("ctrl-alt-s"), SaveAll, None),
         KeyBinding::new(key_for(custom, "close_tab", "ctrl-w"), CloseTab, None),
         KeyBinding::new("ctrl-f4", CloseTab, None),
         KeyBinding::new(key_for(custom, "close_all_tabs", "ctrl-k w"), CloseAllTabs, None),
+        KeyBinding::new(key_for(custom, "reopen_closed_tab", "ctrl-shift-t"), ReopenClosedTab, None),
         KeyBinding::new(key_for(custom, "next_tab", "ctrl-tab"), NextTab, None),
         KeyBinding::new("ctrl-pagedown", NextTab, None),
         KeyBinding::new(key_for(custom, "prev_tab", "ctrl-shift-tab"), PrevTab, None),
@@ -151,8 +201,8 @@ pub fn register_keybindings_with_overrides(
         ),
         KeyBinding::new(key_for(custom, "toggle_soft_wrap", "alt-z"), ToggleSoftWrap, None),
         KeyBinding::new(key_for(custom, "zoom_in", "ctrl-="), ZoomIn, None),
-        KeyBinding::new("ctrl-+", ZoomIn, None),
-        KeyBinding::new("ctrl-shift-=", ZoomIn, None),
+        KeyBinding::new(platform_shortcut("ctrl-+"), ZoomIn, None),
+        KeyBinding::new(platform_shortcut("ctrl-shift-="), ZoomIn, None),
         KeyBinding::new(key_for(custom, "zoom_out", "ctrl--"), ZoomOut, None),
         KeyBinding::new(key_for(custom, "zoom_reset", "ctrl-0"), ZoomReset, None),
 
@@ -181,6 +231,26 @@ pub fn register_keybindings_with_overrides(
         KeyBinding::new(
             key_for(custom, "open_external_history", "ctrl-alt-h"),
             OpenExternalHistory,
+            None,
+        ),
+        KeyBinding::new(
+            key_for(custom, "open_jump_palette", "ctrl-alt-j"),
+            OpenJumpPalette,
+            None,
+        ),
+        KeyBinding::new(
+            key_for(custom, "open_resource_manager", "ctrl-alt-m"),
+            OpenResourceManager,
+            None,
+        ),
+        KeyBinding::new(
+            key_for(custom, "toggle_floating_dashboard", "ctrl-alt-d"),
+            ToggleFloatingDashboard,
+            None,
+        ),
+        KeyBinding::new(
+            key_for(custom, "open_git_pipelines", "ctrl-alt-p"),
+            OpenGitPipelines,
             None,
         ),
         KeyBinding::new(
@@ -277,8 +347,8 @@ pub fn register_keybindings_with_overrides(
             EditorSelectAllOccurrences,
             Some("Input && mode == editor"),
         ),
-        // VS Code Redo alias (Ctrl+Shift+Z alongside Ctrl+Y)
-        KeyBinding::new("ctrl-shift-z", Redo, Some("Input")),
+        // VS Code Redo alias (Ctrl+Shift+Z / Cmd+Shift+Z alongside Ctrl+Y)
+        KeyBinding::new(platform_shortcut("ctrl-shift-z"), Redo, Some("Input")),
 
         // ---------------------------------------------------------------------
         // LSP & Formatting
@@ -350,6 +420,18 @@ pub fn register_keybindings_with_overrides(
         ),
         KeyBinding::new(key_for(custom, "open_settings", "ctrl-,"), OpenSettings, None),
         KeyBinding::new("escape", DismissOverlay, None),
+
+        // ---------------------------------------------------------------------
+        // Integrated Terminal / PTY Direct Key Bindings (context = "Terminal")
+        // Override Root's Tab/Shift-Tab focus traversal, Ctrl+C Copy, Escape,
+        // and Ctrl+PageUp/PageDown editor tab cycling whenever a terminal has focus.
+        // ---------------------------------------------------------------------
+        KeyBinding::new("tab", TerminalTabKey, Some("Terminal")),
+        KeyBinding::new("shift-tab", TerminalBackTabKey, Some("Terminal")),
+        KeyBinding::new("ctrl-c", TerminalInterruptOrCopy, Some("Terminal")),
+        KeyBinding::new("escape", TerminalEscapeKey, Some("Terminal")),
+        KeyBinding::new("ctrl-pageup", TerminalPrevPane, Some("Terminal")),
+        KeyBinding::new("ctrl-pagedown", TerminalNextPane, Some("Terminal")),
     ]);
 }
 

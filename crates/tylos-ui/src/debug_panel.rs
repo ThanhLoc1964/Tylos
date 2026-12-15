@@ -85,6 +85,37 @@ impl TylosAppView {
                                                     })),
                                             ),
                                     )
+                                    .when(!self.launch_configs.is_empty(), |el| {
+                                        el.child(
+                                            h_flex()
+                                                .gap_1()
+                                                .flex_wrap()
+                                                .children(self.launch_configs.iter().enumerate().map(|(lix, cfg)| {
+                                                    let is_sel = self.selected_launch_config == Some(lix);
+                                                    let lbl = format!(
+                                                        "{} ({})",
+                                                        cfg.name,
+                                                        if cfg.request == "attach" { "attach" } else { &cfg.adapter }
+                                                    );
+                                                    Button::new(("dbg-launch-cfg", lix))
+                                                        .small()
+                                                        .with_variant(if is_sel {
+                                                            gpui_kit::component::button::ButtonVariant::Primary
+                                                        } else {
+                                                            gpui_kit::component::button::ButtonVariant::Secondary
+                                                        })
+                                                        .label(SharedString::from(lbl))
+                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                            let next = if this.selected_launch_config == Some(lix) {
+                                                                None
+                                                            } else {
+                                                                Some(lix)
+                                                            };
+                                                            this.apply_launch_config_preset(next, window, cx);
+                                                        }))
+                                                })),
+                                        )
+                                    })
                                     .child(Input::new(&self.debug_program_input))
                                     .child(Input::new(&self.debug_args_input))
                                     .child(
@@ -178,6 +209,8 @@ impl TylosAppView {
                                         )
                                         .children(self.dap_frames.iter().enumerate().map(
                                             |(ix, frame)| {
+                                                let frame_id = frame.id;
+                                                let is_selected = self.dap_selected_frame_id == Some(frame_id);
                                                 let name = frame.name.clone();
                                                 let line = frame.line as usize;
                                                 let col = frame.column as usize;
@@ -187,11 +220,13 @@ impl TylosAppView {
                                                     .px_1p5()
                                                     .py_1()
                                                     .rounded(px(4.))
+                                                    .bg(if is_selected { accent_bg() } else { bg_surface() })
                                                     .justify_between()
                                                     .cursor_pointer()
                                                     .hover(|s| s.bg(bg_elevated()))
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
+                                                            this.debug_select_frame(frame_id, window, cx);
                                                             if let Some(p) = &path_opt {
                                                                 this.open_file_in_tab_at(
                                                                     p.clone(),
@@ -205,7 +240,7 @@ impl TylosAppView {
                                                     .child(
                                                         div()
                                                             .text_size(text_body())
-                                                            .text_color(text_primary())
+                                                            .text_color(if is_selected { accent() } else { text_primary() })
                                                             .truncate()
                                                             .child(SharedString::from(name)),
                                                     )
@@ -219,8 +254,27 @@ impl TylosAppView {
                                         )),
                                 )
                             })
-                            // Section 3: Variables
+                            // Section 3: Expandable Variables Tree
                             .when(!self.dap_variables.is_empty(), |el| {
+                                let mut flat_vars: Vec<(usize, tylos_debug::DapVariable)> = Vec::new();
+                                fn flatten_vars(
+                                    vars: &[tylos_debug::DapVariable],
+                                    depth: usize,
+                                    expanded: &std::collections::HashMap<i64, Vec<tylos_debug::DapVariable>>,
+                                    out: &mut Vec<(usize, tylos_debug::DapVariable)>,
+                                ) {
+                                    for v in vars.iter().take(40) {
+                                        out.push((depth, v.clone()));
+                                        if depth < 3
+                                            && v.variables_reference > 0
+                                            && let Some(children) = expanded.get(&v.variables_reference)
+                                        {
+                                            flatten_vars(children, depth + 1, expanded, out);
+                                        }
+                                    }
+                                }
+                                flatten_vars(&self.dap_variables, 0, &self.dap_expanded_vars, &mut flat_vars);
+
                                 el.child(
                                     v_flex()
                                         .gap_1()
@@ -234,12 +288,46 @@ impl TylosAppView {
                                                 .text_color(text_muted())
                                                 .child("VARIABLES"),
                                         )
-                                        .children(self.dap_variables.iter().take(30).enumerate().map(
-                                            |(ix, var)| {
+                                        .children(flat_vars.into_iter().enumerate().map(
+                                            |(ix, (depth, var))| {
+                                                let vref = var.variables_reference;
+                                                let expandable = vref > 0;
+                                                let is_expanded = expandable
+                                                    && self.dap_expanded_vars.contains_key(&vref);
+                                                let is_loading = expandable
+                                                    && self.dap_loading_vrefs.contains(&vref);
+                                                let indent_px = (depth as f32) * 14.0;
                                                 h_flex()
                                                     .id(("dbg-var", ix))
-                                                    .gap_1p5()
+                                                    .pl(px(indent_px))
+                                                    .py_0p5()
+                                                    .gap_1()
+                                                    .items_center()
+                                                    .rounded(px(4.))
                                                     .text_size(text_body())
+                                                    .when(expandable, |row| {
+                                                        row.cursor_pointer()
+                                                            .hover(|s| s.bg(bg_elevated()))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.debug_toggle_variable_expand(
+                                                                        vref, window, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                    })
+                                                    .child(if expandable {
+                                                        Icon::new(if is_expanded {
+                                                            LucideIcon::ChevronDown
+                                                        } else {
+                                                            LucideIcon::ChevronRight
+                                                        })
+                                                        .size(icon_xs())
+                                                        .text_color(text_muted())
+                                                        .into_any_element()
+                                                    } else {
+                                                        div().w(px(12.)).into_any_element()
+                                                    })
                                                     .child(
                                                         div()
                                                             .text_color(accent())
@@ -254,14 +342,106 @@ impl TylosAppView {
                                                             .min_w_0()
                                                             .text_color(text_primary())
                                                             .truncate()
-                                                            .child(SharedString::from(
-                                                                var.value.clone(),
-                                                            )),
+                                                            .child(SharedString::from(if is_loading {
+                                                                "loading...".to_string()
+                                                            } else {
+                                                                var.value.clone()
+                                                            })),
                                                     )
                                             },
                                         )),
                                 )
                             })
+                            // Section 3.5: Watch Expressions
+                            .child(
+                                v_flex()
+                                    .gap_1()
+                                    .pb_2p5()
+                                    .border_b_1()
+                                    .border_color(border_subtle())
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(text_meta())
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(text_muted())
+                                                    .child(SharedString::from(format!(
+                                                        "WATCH ({})",
+                                                        self.debug_watches.len()
+                                                    ))),
+                                            )
+                                            .when(!self.debug_watches.is_empty() && dap_running, |row| {
+                                                row.child(
+                                                    Button::new("dbg-watch-refresh")
+                                                        .ghost()
+                                                        .small()
+                                                        .icon(LucideIcon::RefreshCw)
+                                                        .tooltip("Re-evaluate Watches")
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.debug_refresh_watches(window, cx);
+                                                        })),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(Input::new(&self.debug_watch_input).small()),
+                                            )
+                                            .child(
+                                                Button::new("dbg-watch-add")
+                                                    .secondary()
+                                                    .small()
+                                                    .icon(LucideIcon::Plus)
+                                                    .tooltip("Add Watch Expression")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.debug_add_watch(window, cx);
+                                                    })),
+                                            ),
+                                    )
+                                    .children(self.debug_watches.iter().enumerate().map(
+                                        |(wix, (expr, val))| {
+                                            h_flex()
+                                                .id(("dbg-watch-row", wix))
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .gap_1()
+                                                .items_center()
+                                                .text_size(text_body())
+                                                .child(
+                                                    div()
+                                                        .text_color(accent())
+                                                        .child(SharedString::from(expr.clone())),
+                                                )
+                                                .child(div().text_color(text_muted()).child("="))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_color(text_primary())
+                                                        .truncate()
+                                                        .child(SharedString::from(val.clone())),
+                                                )
+                                                .child(
+                                                    Button::new(("dbg-watch-rm", wix))
+                                                        .ghost()
+                                                        .small()
+                                                        .icon(Icon::new(LucideIcon::X).size(icon_xs()))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.debug_remove_watch(wix, cx);
+                                                        })),
+                                                )
+                                        },
+                                    )),
+                            )
                             // Section 4: Breakpoints
                             .child(
                                 v_flex()

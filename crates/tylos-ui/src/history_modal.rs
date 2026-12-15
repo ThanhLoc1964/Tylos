@@ -26,11 +26,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tylos_agent::{
-    ExternalChatSessionSummary, ExternalChatTranscript, ExternalHistorySource,
-    discover_all_external_sessions, group_sessions_by_project, load_external_transcript,
-    parse_export_file_transcripts,
+    ExternalChatSessionSummary, ExternalChatTranscript, ExternalHistorySource, SessionSearchIndex,
+    discover_all_external_sessions_with_options, group_sessions_by_project,
+    load_external_transcript, parse_export_file_transcripts,
 };
-use tylos_workspace::PersistedMessageRole;
+use tylos_workspace::{PersistedMessageRole, save_settings};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BulkExternalAction {
@@ -69,16 +69,24 @@ impl TylosAppView {
         self.ext_history_loading = true;
         cx.notify();
 
+        let include_wsl = self.settings.wsl_history_enabled;
         let rt = Arc::clone(&self.tokio_rt);
         cx.spawn(async move |this, cx| {
-            let discovered = rt
-                .spawn_blocking(discover_all_external_sessions)
+            let (discovered, fts_stats) = rt
+                .spawn_blocking(move || {
+                    let list = discover_all_external_sessions_with_options(include_wsl);
+                    let stats = SessionSearchIndex::open_default()
+                        .map(|idx| idx.stats())
+                        .unwrap_or_default();
+                    (list, stats)
+                })
                 .await
                 .unwrap_or_default();
             let _ = this.update(cx, |view, cx| {
                 view.ext_history_loading = false;
                 view.ext_history_last_scan = Some(Instant::now());
                 view.ext_history_sessions = discovered;
+                view.ext_history_fts_stats = fts_stats;
 
                 // Default to "This Workspace" when at least 1 session matches active roots,
                 // otherwise fall back smoothly to "All Projects" so the modal is immediately useful.
@@ -98,6 +106,100 @@ impl TylosAppView {
             });
         })
         .detach();
+    }
+
+    /// Runs an instant SQLite FTS5 full-text search across indexed past chat transcripts.
+    pub fn run_external_history_fts_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.ext_history_query.trim().to_string();
+        if query.is_empty() {
+            self.ext_history_fts_hits.clear();
+            cx.notify();
+            return;
+        }
+        let rt = Arc::clone(&self.tokio_rt);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || {
+                    let idx = SessionSearchIndex::open_default()?;
+                    let stats = idx.stats();
+                    let hits = idx.search(&query, None, 40)?;
+                    Ok::<_, anyhow::Error>((hits, stats))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if let Ok(Ok((hits, stats))) = res {
+                    view.ext_history_fts_hits = hits;
+                    view.ext_history_fts_stats = stats;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Incrementally indexes discovered sessions into `%APPDATA%\Tylos\session_search.db` (SQLite FTS5).
+    pub fn index_external_history_fts(&mut self, cx: &mut Context<Self>) {
+        if self.ext_history_fts_indexing {
+            return;
+        }
+        let summaries = self.all_external_session_summaries();
+        if summaries.is_empty() {
+            self.set_notice("No discovered chats to index yet", false, cx);
+            return;
+        }
+        self.ext_history_fts_indexing = true;
+        cx.notify();
+
+        let rt = Arc::clone(&self.tokio_rt);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || {
+                    let mut idx = SessionSearchIndex::open_default()?;
+                    let (indexed, _skipped) = idx.index_summaries_incremental(&summaries, 120)?;
+                    let stats = idx.stats();
+                    Ok::<_, anyhow::Error>((indexed, stats))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.ext_history_fts_indexing = false;
+                match res {
+                    Ok(Ok((newly, stats))) => {
+                        view.ext_history_fts_stats = stats;
+                        view.set_notice(
+                            format!(
+                                "FTS5 index ready: {} chats indexed ({newly} updated)",
+                                stats.indexed_sessions
+                            ),
+                            false,
+                            cx,
+                        );
+                        if view.ext_history_fts_mode && !view.ext_history_query.trim().is_empty() {
+                            view.run_external_history_fts_search(cx);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        view.set_notice(format!("FTS5 indexing failed: {err}"), true, cx);
+                    }
+                    Err(err) => {
+                        view.set_notice(format!("FTS5 indexing task failed: {err}"), true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Toggles Windows WSL distro history scanning (`\\wsl.localhost\<distro>`).
+    pub fn toggle_wsl_history_scan(&mut self, cx: &mut Context<Self>) {
+        self.settings.wsl_history_enabled = !self.settings.wsl_history_enabled;
+        self.sync_shared_settings();
+        let s = self.settings.clone();
+        self.tokio_rt.spawn_blocking(move || {
+            let _ = save_settings(&s);
+        });
+        self.refresh_external_history_sessions(cx);
+        cx.notify();
     }
 
     fn active_workspace_root_paths(&self) -> Vec<PathBuf> {
@@ -522,7 +624,11 @@ impl TylosAppView {
         .detach();
     }
 
-    pub fn render_external_history_modal(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn render_external_history_modal(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         self.ensure_external_history_cache();
         let has_active_roots = !self.ext_history_cache.last_roots.is_empty();
         let total_count = self.ext_history_cache.total_count;
@@ -593,9 +699,8 @@ impl TylosAppView {
 
         v_flex()
             .id("ext-history-modal")
-            .w(gpui_kit::rems(68.))
-            .h(gpui_kit::rems(46.))
-            .max_w(gpui_kit::rems(78.))
+            .w(crate::primitives::modal_viewport_size(window, 68.0, 46.0).0)
+            .h(crate::primitives::modal_viewport_size(window, 68.0, 46.0).1)
             .rounded(px(10.))
             .bg(bg_canvas())
             .border_1()
@@ -745,6 +850,24 @@ impl TylosAppView {
                                 )
                             })
                             .child(
+                                Button::new("ext-hist-wsl-toggle")
+                                    .small()
+                                    .with_variant(if self.settings.wsl_history_enabled {
+                                        gpui_kit::component::button::ButtonVariant::Secondary
+                                    } else {
+                                        gpui_kit::component::button::ButtonVariant::Ghost
+                                    })
+                                    .label(if self.settings.wsl_history_enabled {
+                                        "WSL: ON"
+                                    } else {
+                                        "WSL: OFF"
+                                    })
+                                    .tooltip("Scan Claude/Codex/Gemini histories inside Windows WSL distros")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_wsl_history_scan(cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new("ext-hist-import-file")
                                     .secondary()
                                     .small()
@@ -788,7 +911,48 @@ impl TylosAppView {
                     .bg(bg_surface())
                     .border_b_1()
                     .border_color(border_subtle())
-                    .child(Input::new(&self.ext_history_search_input).cleanable(true))
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(div().flex_1().min_w_0().child(Input::new(&self.ext_history_search_input).cleanable(true)))
+                            .child(
+                                Button::new("ext-hist-fts-mode")
+                                    .small()
+                                    .with_variant(if self.ext_history_fts_mode {
+                                        gpui_kit::component::button::ButtonVariant::Primary
+                                    } else {
+                                        gpui_kit::component::button::ButtonVariant::Secondary
+                                    })
+                                    .icon(LucideIcon::Search)
+                                    .label("Full-Text (FTS5)")
+                                    .tooltip("Search inside full message & artifact bodies using SQLite FTS5")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ext_history_fts_mode = !this.ext_history_fts_mode;
+                                        if this.ext_history_fts_mode {
+                                            if this.ext_history_fts_stats.indexed_sessions == 0 {
+                                                this.index_external_history_fts(cx);
+                                            }
+                                            this.run_external_history_fts_search(cx);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("ext-hist-fts-index-btn")
+                                    .secondary()
+                                    .small()
+                                    .loading(self.ext_history_fts_indexing)
+                                    .label(SharedString::from(format!(
+                                        "Index ({})",
+                                        self.ext_history_fts_stats.indexed_sessions
+                                    )))
+                                    .tooltip("Incrementally build/update the local SQLite FTS5 full-text search index")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.index_external_history_fts(cx);
+                                    })),
+                            ),
+                    )
                     .child(
                         h_flex()
                             .gap_1()
@@ -1082,7 +1246,96 @@ impl TylosAppView {
                                         }),
                                 )
                             })
-                            .child(if self.ext_history_loading && total_count == 0 {
+                            .child(if self.ext_history_fts_mode && !self.ext_history_query.trim().is_empty() {
+                                let hits = self.ext_history_fts_hits.clone();
+                                if hits.is_empty() {
+                                    v_flex()
+                                        .flex_1()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap_2()
+                                        .p_6()
+                                        .child(
+                                            div()
+                                                .text_size(text_body())
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(text_secondary())
+                                                .child("No FTS5 full-text matches"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(text_meta())
+                                                .text_color(text_muted())
+                                                .child("Click 'Index' above to index newly discovered transcripts."),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .id("ext-history-fts-scroll")
+                                        .flex_1()
+                                        .min_h_0()
+                                        .overflow_y_scrollbar()
+                                        .p_1p5()
+                                        .child(
+                                            v_flex()
+                                                .gap_1()
+                                                .children(hits.into_iter().enumerate().map(|(hix, hit)| {
+                                                    let is_sel = selected_id.as_deref()
+                                                        == Some(hit.session_id.as_str());
+                                                    let sid = hit.session_id.clone();
+                                                    v_flex()
+                                                        .id(("ext-fts-hit", hix))
+                                                        .px_2p5()
+                                                        .py_2()
+                                                        .gap_1()
+                                                        .rounded(px(6.))
+                                                        .cursor_pointer()
+                                                        .bg(if is_sel { bg_elevated() } else { bg_canvas() })
+                                                        .border_1()
+                                                        .border_color(if is_sel { accent() } else { border_subtle() })
+                                                        .hover(|s| s.bg(bg_elevated()))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            if let Some(summary) = this
+                                                                .all_external_session_summaries()
+                                                                .into_iter()
+                                                                .find(|s| s.id == sid)
+                                                            {
+                                                                this.select_external_session_for_preview(summary, cx);
+                                                            }
+                                                        }))
+                                                        .child(
+                                                            h_flex()
+                                                                .gap_1p5()
+                                                                .items_center()
+                                                                .child(
+                                                                    div()
+                                                                        .px_1p5()
+                                                                        .rounded(px(4.))
+                                                                        .bg(accent_bg())
+                                                                        .text_size(text_badge())
+                                                                        .text_color(accent())
+                                                                        .child(SharedString::from(hit.source)),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(text_body())
+                                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                        .text_color(text_primary())
+                                                                        .truncate()
+                                                                        .child(SharedString::from(hit.title)),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(text_meta())
+                                                                .text_color(text_secondary())
+                                                                .child(SharedString::from(hit.snippet)),
+                                                        )
+                                                })),
+                                        )
+                                        .into_any_element()
+                                }
+                            } else if self.ext_history_loading && total_count == 0 {
                                 v_flex()
                                     .flex_1()
                                     .items_center()
@@ -1453,8 +1706,17 @@ impl TylosAppView {
                                 let art_names: Vec<String> = transcript
                                     .artifacts
                                     .iter()
-                                    .map(|(n, _)| n.clone())
+                                    .map(|a| {
+                                        let kb = (a.content.len() / 1024).max(1);
+                                        format!("{} ({kb} KB)", a.name)
+                                    })
                                     .collect();
+                                let plan_step_total = transcript.plan_steps.len();
+                                let plan_step_done = transcript
+                                    .plan_steps
+                                    .iter()
+                                    .filter(|s| s.status == tylos_workspace::PlanStepStatus::Done)
+                                    .count();
                                 let ws_meta = sum
                                     .workspace_paths
                                     .first()
@@ -1505,6 +1767,13 @@ impl TylosAppView {
                                                     .child(SharedString::from(format!(
                                                         "{msg_count} messages"
                                                     )))
+                                                    .when(plan_step_total > 0, |el2| {
+                                                        el2.child("·").child(SharedString::from(
+                                                            format!(
+                                                                "Plan ({plan_step_done}/{plan_step_total})"
+                                                            ),
+                                                        ))
+                                                    })
                                                     .when_some(sum.model.clone(), |el2, m| {
                                                         el2.child("·")
                                                             .child(SharedString::from(m))
@@ -1600,11 +1869,11 @@ impl TylosAppView {
                                                             let is_sys = msg.role
                                                                 == PersistedMessageRole::System;
                                                             let snippet: String =
-                                                                msg.content.chars().take(700).collect();
+                                                                msg.content.chars().take(1_200).collect();
                                                             let more =
-                                                                msg.content.chars().count() > 700;
+                                                                msg.content.chars().count() > 1_200;
                                                             let display = if more {
-                                                                format!("{snippet}…")
+                                                                format!("{snippet}… (full text preserved on import)")
                                                             } else {
                                                                 snippet
                                                             };

@@ -6,7 +6,7 @@
 cask "tylos" do
   arch arm: "arm64", intel: "x64"
 
-  version "0.1.0"
+  version "0.2.0"
   sha256 arm:   "REPLACE_ARM64_SHA256",
          intel: "REPLACE_X64_SHA256"
 

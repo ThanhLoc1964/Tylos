@@ -307,16 +307,21 @@ pub fn search_workspace(roots: &[WorkspaceRoot], opts: &SearchOptions) -> Result
 
                     let mut local_hits = Vec::new();
                     for (idx, line) in text.lines().enumerate() {
-                        if let Some(m) = regex.find(line) {
+                        let preview = line.trim();
+                        let mut clipped: Option<String> = None;
+                        for m in regex.find_iter(line) {
                             let column = line[..m.start()].chars().count() + 1;
-                            let match_len = m.as_str().chars().count();
-                            let preview = line.trim();
-                            let clipped = if preview.chars().count() > 160 {
-                                let head: String = preview.chars().take(160).collect();
-                                format!("{head}…")
-                            } else {
-                                preview.to_string()
-                            };
+                            let match_len = m.as_str().chars().count().max(1);
+                            let line_text = clipped
+                                .get_or_insert_with(|| {
+                                    if preview.chars().count() > 160 {
+                                        let head: String = preview.chars().take(160).collect();
+                                        format!("{head}…")
+                                    } else {
+                                        preview.to_string()
+                                    }
+                                })
+                                .clone();
                             local_hits.push(SearchMatch {
                                 root_name: root_name.clone(),
                                 full_path: path.to_path_buf(),
@@ -324,12 +329,14 @@ pub fn search_workspace(roots: &[WorkspaceRoot], opts: &SearchOptions) -> Result
                                 line_number: idx + 1,
                                 column,
                                 match_len,
-                                line_text: clipped,
+                                line_text,
                             });
-                            if hit_count.load(Ordering::Relaxed) + local_hits.len() >= max_results
-                            {
+                            if hit_count.load(Ordering::Relaxed) + local_hits.len() >= max_results {
                                 break;
                             }
+                        }
+                        if hit_count.load(Ordering::Relaxed) + local_hits.len() >= max_results {
+                            break;
                         }
                     }
 
@@ -427,11 +434,108 @@ pub fn replace_in_file(
     Ok(count)
 }
 
+/// Replaces all matches of `opts` inside an in-memory string (used for dirty open editor tabs).
+pub fn replace_in_text(
+    text: &str,
+    opts: &SearchOptions,
+    replacement: &str,
+) -> Result<(String, usize)> {
+    if opts.query.trim().is_empty() {
+        return Ok((text.to_string(), 0));
+    }
+    let regex = compile_search_regex(opts)?;
+    let count = regex.find_iter(text).count();
+    if count == 0 {
+        return Ok((text.to_string(), 0));
+    }
+    let replaced = if opts.use_regex {
+        regex.replace_all(text, replacement).into_owned()
+    } else {
+        regex
+            .replace_all(text, regex::NoExpand(replacement))
+            .into_owned()
+    };
+    Ok((replaced, count))
+}
+
+/// Replaces all matches of `opts` in a single file on disk, returning the replacement count.
+pub fn replace_in_single_file(
+    path: &Path,
+    opts: &SearchOptions,
+    replacement: &str,
+) -> Result<usize> {
+    if opts.query.trim().is_empty() {
+        return Ok(0);
+    }
+    let regex = compile_search_regex(opts)?;
+    replace_in_file(path, &regex, opts.use_regex, replacement)
+}
+
+/// Replaces a single specific occurrence at 1-based `(line_number, column)` with char length `match_len`.
+pub fn replace_single_match_in_file(
+    path: &Path,
+    line_number: usize,
+    column: usize,
+    match_len: usize,
+    replacement: &str,
+) -> Result<bool> {
+    let bytes = fs::read(path)?;
+    let text = String::from_utf8(bytes)?;
+    let has_crlf = text.contains("\r\n");
+    let normalized = text.replace("\r\n", "\n");
+    let mut lines: Vec<String> = normalized.split('\n').map(ToString::to_string).collect();
+    let idx = line_number.saturating_sub(1);
+    if idx >= lines.len() {
+        return Ok(false);
+    }
+    let line = &lines[idx];
+    let start_char = column.saturating_sub(1);
+    let end_char = start_char.saturating_add(match_len);
+    let start_byte = line
+        .char_indices()
+        .nth(start_char)
+        .map(|(b, _)| b)
+        .unwrap_or(line.len());
+    let end_byte = line
+        .char_indices()
+        .nth(end_char)
+        .map(|(b, _)| b)
+        .unwrap_or(line.len());
+    if start_byte > end_byte || end_byte > line.len() {
+        return Ok(false);
+    }
+    let mut updated_line = String::with_capacity(line.len() + replacement.len());
+    updated_line.push_str(&line[..start_byte]);
+    updated_line.push_str(replacement);
+    updated_line.push_str(&line[end_byte..]);
+    lines[idx] = updated_line;
+
+    let joined = lines.join("\n");
+    let final_text = if has_crlf {
+        joined.replace('\n', "\r\n")
+    } else {
+        joined
+    };
+    fs::write(path, final_text.as_bytes())?;
+    Ok(true)
+}
+
 /// Replaces all workspace matches for `opts` with `replacement`, returning counts.
 pub fn replace_in_workspace(
     roots: &[WorkspaceRoot],
     opts: &SearchOptions,
     replacement: &str,
+) -> Result<ReplaceSummary> {
+    replace_in_workspace_excluding(roots, opts, replacement, &HashSet::new())
+}
+
+/// Replaces all workspace matches for `opts` with `replacement`, skipping any paths in `skip_paths`
+/// (e.g., dirty open tabs handled in-memory by the editor).
+pub fn replace_in_workspace_excluding(
+    roots: &[WorkspaceRoot],
+    opts: &SearchOptions,
+    replacement: &str,
+    skip_paths: &HashSet<PathBuf>,
 ) -> Result<ReplaceSummary> {
     if opts.query.trim().is_empty() {
         return Ok(ReplaceSummary::default());
@@ -452,6 +556,9 @@ pub fn replace_in_workspace(
         for dent in walker.flatten() {
             let path = dent.path();
             if !path.is_file() || !visited.insert(path.to_path_buf()) {
+                continue;
+            }
+            if skip_paths.contains(path) {
                 continue;
             }
             let rel = path

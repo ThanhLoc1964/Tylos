@@ -15,7 +15,8 @@ pub use agent_loop::{
     AgentCancellation, AgentLoopConfig, AgentLoopEvent, AgentLoopResult, ApprovalDecision,
     AutoApproveGate, BoxFuture, BuiltinWorkspaceTools, CompositeToolExecutor, DenyAllGate,
     DiagnosticsCache, PermissionGate, ToolExecutor, compact_conversation_history,
-    estimate_messages_tokens, run_agent_loop,
+    compact_conversation_with_llm, estimate_messages_tokens, fetch_url_readable, run_agent_loop,
+    strip_html_to_readable_text,
 };
 pub use diff_prep::{PreparedDiff, prepare_diff_for_prompt};
 pub use engine::{AiCommitRequest, AiStreamEvent, generate_commit_streaming};
@@ -30,8 +31,9 @@ pub use prompt::{
 };
 pub use providers::{
     ChatMessage, ChatRole, ImageAttachment, LlmCompletion, LlmProviderConfig, LlmProviderKind,
-    LlmStreamDelta, ToolCallRequest, ToolDefinition, estimate_cost_micros_usd,
-    sanitize_gemini_schema, stream_llm_chat,
+    LlmStreamDelta, ToolCallRequest, ToolDefinition, default_reasoning_effort,
+    estimate_cost_micros_usd, sanitize_gemini_schema, set_default_reasoning_effort,
+    stream_llm_chat,
 };
 pub use sandbox::{
     ToolPolicyDecision, evaluate_tool_policy, is_protected_write_path, matches_command_pattern,

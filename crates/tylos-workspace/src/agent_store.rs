@@ -804,6 +804,124 @@ pub struct ScheduledTaskRecord {
     pub last_task_id: Option<String>,
 }
 
+fn civil_from_unix_secs(unix: u64) -> (u32, u32, u32, u32, u32) {
+    let total_mins = unix / 60;
+    let minute = (total_mins % 60) as u32;
+    let total_hours = total_mins / 60;
+    let hour = (total_hours % 24) as u32;
+    let days = (total_hours / 24) as i64;
+    let dow = ((days + 4).rem_euclid(7)) as u32;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (minute, hour, day, month, dow)
+}
+
+fn cron_field_matches(field: &str, value: u32, min: u32, max: u32, is_dow: bool) -> bool {
+    let trimmed = field.trim();
+    if trimmed == "*" {
+        return true;
+    }
+    let norm = |v: u32| -> u32 { if is_dow && v == 7 { 0 } else { v } };
+    let target = norm(value);
+    for part in trimmed.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let (range_part, step) = if let Some((lhs, rhs)) = p.split_once('/') {
+            let Ok(s) = rhs.parse::<u32>() else { continue };
+            if s == 0 {
+                continue;
+            }
+            (lhs, s)
+        } else {
+            (p, 1)
+        };
+        if range_part == "*" {
+            if (target.saturating_sub(min)) % step == 0 && target >= min && target <= max {
+                return true;
+            }
+            continue;
+        }
+        if let Some((a_str, b_str)) = range_part.split_once('-') {
+            let (Ok(a), Ok(b)) = (a_str.parse::<u32>(), b_str.parse::<u32>()) else {
+                continue;
+            };
+            let lo = norm(a).min(max);
+            let hi = norm(b).min(max);
+            if lo <= hi && target >= lo && target <= hi && (target - lo) % step == 0 {
+                return true;
+            }
+            continue;
+        }
+        if let Ok(single) = range_part.parse::<u32>() {
+            let s_norm = norm(single);
+            if step == 1 {
+                if target == s_norm {
+                    return true;
+                }
+            } else if target >= s_norm && target <= max && (target - s_norm) % step == 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Computes the next UTC Unix timestamp matching a standard 5-field cron expression
+/// (`min hour dom month dow`) strictly after `from_unix`.
+pub fn next_cron_match_unix(cron: &str, from_unix: u64) -> Option<u64> {
+    let parts: Vec<&str> = cron.split_whitespace().collect();
+    if parts.len() != 5 {
+        return None;
+    }
+    let mut candidate = ((from_unix / 60) + 1) * 60;
+    const MAX_MINUTES: u64 = 366 * 24 * 60;
+    for _ in 0..MAX_MINUTES {
+        let (min, hour, dom, month, dow) = civil_from_unix_secs(candidate);
+        let dom_wild = parts[2].trim() == "*";
+        let dow_wild = parts[4].trim() == "*";
+        let day_match = match (dom_wild, dow_wild) {
+            (true, true) => true,
+            (false, true) => cron_field_matches(parts[2], dom, 1, 31, false),
+            (true, false) => cron_field_matches(parts[4], dow, 0, 6, true),
+            (false, false) => {
+                cron_field_matches(parts[2], dom, 1, 31, false)
+                    || cron_field_matches(parts[4], dow, 0, 6, true)
+            }
+        };
+        if cron_field_matches(parts[3], month, 1, 12, false)
+            && day_match
+            && cron_field_matches(parts[1], hour, 0, 23, false)
+            && cron_field_matches(parts[0], min, 0, 59, false)
+        {
+            return Some(candidate);
+        }
+        candidate += 60;
+    }
+    None
+}
+
+/// Computes the next scheduled execution Unix timestamp strictly after `from_unix`.
+pub fn compute_next_schedule_run_unix(schedule: &ScheduledTaskRecord, from_unix: u64) -> u64 {
+    if let Some(interval) = schedule.interval_secs.filter(|&s| s >= 10) {
+        return from_unix.saturating_add(interval);
+    }
+    if let Some(ref cron) = schedule.cron_expr
+        && let Some(next_ts) = next_cron_match_unix(cron, from_unix)
+    {
+        return next_ts;
+    }
+    from_unix.saturating_add(3600)
+}
+
 /// Tier 3b: Inline diff review annotation (`file:line + note`) attached to a task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]

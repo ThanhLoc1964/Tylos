@@ -82,8 +82,14 @@ impl TylosAppView {
 
         let mut ext_tasks = Vec::new();
         let mut ext_lsp = Vec::new();
+        let mut merged_keys = self.settings.custom_keybindings.clone();
         for ext in &exts {
             ext_tasks.extend(ext.to_task_specs(&default_cwd));
+            for (action_id, binding) in &ext.manifest.keybindings {
+                merged_keys
+                    .entry(action_id.clone())
+                    .or_insert_with(|| binding.clone());
+            }
             for srv in &ext.manifest.lsp_servers {
                 ext_lsp.push(LanguageServerSpec {
                     id: srv.id.clone(),
@@ -100,8 +106,17 @@ impl TylosAppView {
         }
 
         let tasks = discover_workspace_tasks(&roots, &ext_tasks);
+        let launch_configs = tylos_debug::discover_launch_configs(&roots);
         self.loaded_extensions = exts;
         self.discovered_tasks = tasks;
+        self.launch_configs = launch_configs;
+        if self
+            .selected_launch_config
+            .is_some_and(|ix| ix >= self.launch_configs.len())
+        {
+            self.selected_launch_config = None;
+        }
+        crate::actions::register_keybindings_with_overrides(cx, &merged_keys);
 
         let mgr = Arc::clone(&self.lsp_manager);
         let overrides = self.settings.lsp_servers.clone();
@@ -578,7 +593,7 @@ impl TylosAppView {
                         && !edits.is_empty()
                     {
                         state.update(cx, |ed, cx| {
-                            ed.apply_lsp_edits(&edits, window, cx);
+                            crate::lsp_bridge::apply_lsp_edits_safely(ed, &edits, window, cx);
                         });
                     }
                     view.write_tab_to_disk_by_id(tab_id, window, cx);
@@ -625,7 +640,7 @@ impl TylosAppView {
                 let _ = this.update_in(cx, |view, window, cx| match res {
                     Ok(edits) if !edits.is_empty() => {
                         state.update(cx, |ed, cx| {
-                            ed.apply_lsp_edits(&edits, window, cx);
+                            crate::lsp_bridge::apply_lsp_edits_safely(ed, &edits, window, cx);
                         });
                         view.set_notice("Formatted document.", false, cx);
                     }
@@ -720,34 +735,67 @@ impl TylosAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(changes) = edit.changes else {
+        let mut merged_changes: std::collections::HashMap<lsp_types::Uri, Vec<lsp_types::TextEdit>> =
+            std::collections::HashMap::new();
+        if let Some(changes) = edit.changes {
+            for (uri, edits) in changes {
+                merged_changes.entry(uri).or_default().extend(edits);
+            }
+        }
+        if let Some(doc_changes) = edit.document_changes {
+            match doc_changes {
+                lsp_types::DocumentChanges::Edits(list) => {
+                    for tde in list {
+                        for e in tde.edits {
+                            let te = match e {
+                                lsp_types::OneOf::Left(te) => te,
+                                lsp_types::OneOf::Right(ate) => ate.text_edit,
+                            };
+                            merged_changes
+                                .entry(tde.text_document.uri.clone())
+                                .or_default()
+                                .push(te);
+                        }
+                    }
+                }
+                lsp_types::DocumentChanges::Operations(ops) => {
+                    for op in ops {
+                        if let lsp_types::DocumentChangeOperation::Edit(tde) = op {
+                            for e in tde.edits {
+                                let te = match e {
+                                    lsp_types::OneOf::Left(te) => te,
+                                    lsp_types::OneOf::Right(ate) => ate.text_edit,
+                                };
+                                merged_changes
+                                    .entry(tde.text_document.uri.clone())
+                                    .or_default()
+                                    .push(te);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if merged_changes.is_empty() {
             self.set_notice("WorkspaceEdit had no file changes.", false, cx);
             return;
-        };
+        }
         let mut files_touched = 0usize;
-        for (uri, text_edits) in changes {
+        for (uri, text_edits) in merged_changes {
             let Some(target_path) = uri_to_path(&uri) else {
                 continue;
             };
             if let Some(ix) = self.tabs.iter().position(|t| t.path() == Some(&target_path)) {
                 if let OpenTab::Editor { state, .. } = &self.tabs[ix] {
                     state.update(cx, |ed, cx| {
-                        ed.apply_lsp_edits(&text_edits, window, cx);
+                        crate::lsp_bridge::apply_lsp_edits_safely(ed, &text_edits, window, cx);
                     });
                     files_touched += 1;
                 }
             } else if let Ok(loaded) = load_text_file(&target_path) {
                 let rope = gpui_kit::component::input::Rope::from(loaded.content.as_str());
                 let mut content = loaded.content;
-                let mut sorted = text_edits.clone();
-                sorted.sort_by(|a, b| {
-                    b.range
-                        .start
-                        .line
-                        .cmp(&a.range.start.line)
-                        .then_with(|| b.range.start.character.cmp(&a.range.start.character))
-                });
-                for te in sorted {
+                for te in crate::lsp_bridge::sort_lsp_edits_descending(&text_edits) {
                     let start = rope.position_to_offset(&te.range.start).min(content.len());
                     let end = rope.position_to_offset(&te.range.end).min(content.len()).max(start);
                     content.replace_range(start..end, &te.new_text);
@@ -1248,12 +1296,44 @@ impl TylosAppView {
         }
     }
 
+    pub fn apply_launch_config_preset(
+        &mut self,
+        idx: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_launch_config = idx;
+        if let Some(cfg) = idx.and_then(|i| self.launch_configs.get(i)).cloned() {
+            let adapters = builtin_dap_adapters();
+            if let Some(pos) = adapters.iter().position(|a| a.id == cfg.adapter) {
+                self.selected_dap_adapter = pos;
+            }
+            let prog = if cfg.request == "attach" && cfg.program.is_empty() {
+                cfg.port
+                    .map(|p| format!("attach:{p}"))
+                    .or_else(|| cfg.pid.map(|pid| format!("pid:{pid}")))
+                    .unwrap_or_else(|| "attach".to_string())
+            } else {
+                cfg.program.clone()
+            };
+            let args_joined = cfg.args.join(" ");
+            self.debug_program_input
+                .update(cx, |inp, cx| inp.set_value(prog, window, cx));
+            self.debug_args_input
+                .update(cx, |inp, cx| inp.set_value(args_joined, window, cx));
+        }
+        cx.notify();
+    }
+
     pub fn debug_start_or_continue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.dap_running {
             if let (Some(client), Some(tid)) = (self.dap_client.clone(), self.dap_paused_thread) {
                 self.dap_paused_thread = None;
+                self.dap_selected_frame_id = None;
                 self.dap_frames.clear();
                 self.dap_variables.clear();
+                self.dap_expanded_vars.clear();
+                self.dap_loading_vrefs.clear();
                 self.active_debug_location = None;
                 self.sync_editor_line_markers(cx);
                 self.tokio_rt.spawn(async move {
@@ -1264,8 +1344,15 @@ impl TylosAppView {
             return;
         }
 
+        let active_launch = self
+            .selected_launch_config
+            .and_then(|ix| self.launch_configs.get(ix))
+            .cloned();
+        let is_attach = active_launch
+            .as_ref()
+            .is_some_and(|c| c.request == "attach");
         let program = self.debug_program_input.read(cx).value().trim().to_string();
-        if program.is_empty() {
+        if !is_attach && program.is_empty() {
             self.active_panel = crate::state::SidebarPanel::Debug;
             self.sidebar_visible = true;
             self.set_notice(
@@ -1285,14 +1372,22 @@ impl TylosAppView {
         };
         let args_str = self.debug_args_input.read(cx).value().to_string();
         let args: Vec<String> = args_str.split_whitespace().map(ToString::to_string).collect();
-        let cwd = self.preferred_terminal_cwd();
+        let cwd = active_launch
+            .as_ref()
+            .map(|c| c.cwd.clone())
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| self.preferred_terminal_cwd());
+        let attach_port = active_launch.as_ref().and_then(|c| c.port);
+        let attach_pid = active_launch.as_ref().and_then(|c| c.pid);
+        let stop_on_entry = active_launch.as_ref().is_some_and(|c| c.stop_on_entry);
         let bps = self.breakpoints.clone();
 
         self.debug_console_lines.clear();
-        self.debug_console_lines.push(format!(
-            "[DAP] Starting {} on '{}'...",
-            adapter.label, program
-        ));
+        self.debug_console_lines.push(if is_attach {
+            format!("[DAP] Attaching {}...", adapter.label)
+        } else {
+            format!("[DAP] Starting {} on '{}'...", adapter.label, program)
+        });
         self.open_bottom_tab(BottomTab::DebugConsole, window, cx);
         self.dap_running = true;
 
@@ -1304,7 +1399,7 @@ impl TylosAppView {
                 let (client, mut ev_rx) =
                     DapClient::start(&adapter.command, &adapter.args, &cwd).await?;
                 let _ = client.initialize(&adapter.adapter_id).await?;
-                // Spawn launch concurrently or await `Initialized` per DAP spec:
+                // Spawn launch/attach concurrently or await `Initialized` per DAP spec:
                 // some adapters emit `initialized` right after `initialize`, others during `launch`.
                 let ev_tx_init = ev_fwd_tx.clone();
                 let init_seen = tokio::time::timeout(Duration::from_millis(1200), async {
@@ -1320,7 +1415,13 @@ impl TylosAppView {
                 .await
                 .unwrap_or(false);
 
-                let launch_fut = client.launch(&program, &args, &cwd, false);
+                let start_fut = async {
+                    if is_attach {
+                        client.attach(attach_port, attach_pid, &cwd).await
+                    } else {
+                        client.launch(&program, &args, &cwd, stop_on_entry).await
+                    }
+                };
                 if !init_seen {
                     let ev_tx_launch = ev_fwd_tx.clone();
                     let wait_init = async {
@@ -1333,12 +1434,12 @@ impl TylosAppView {
                         }
                     };
                     let (launch_res, _) = tokio::join!(
-                        launch_fut,
+                        start_fut,
                         tokio::time::timeout(Duration::from_secs(3), wait_init)
                     );
                     launch_res?;
                 } else {
-                    launch_fut.await?;
+                    start_fut.await?;
                 }
 
                 for (path, lines) in bps {
@@ -1411,6 +1512,9 @@ impl TylosAppView {
                 description,
             } => {
                 self.dap_paused_thread = Some(thread_id);
+                self.dap_last_thread_id = thread_id;
+                self.dap_expanded_vars.clear();
+                self.dap_loading_vrefs.clear();
                 self.debug_console_lines.push(format!(
                     "[DAP] Stopped (thread {thread_id}, reason: {reason}{})",
                     description
@@ -1448,26 +1552,35 @@ impl TylosAppView {
                                         cx,
                                     );
                                 }
+                                view.dap_selected_frame_id = frames.first().map(|f| f.id);
                                 view.dap_frames = frames;
                                 view.dap_variables = vars;
                                 view.sync_editor_line_markers(cx);
+                                view.debug_refresh_watches(window, cx);
                             });
                         }
                     })
                     .detach();
                 }
             }
-            DapEvent::Continued { .. } => {
+            DapEvent::Continued { thread_id } => {
+                self.dap_last_thread_id = thread_id;
                 self.dap_paused_thread = None;
+                self.dap_selected_frame_id = None;
+                self.dap_expanded_vars.clear();
+                self.dap_loading_vrefs.clear();
                 self.active_debug_location = None;
                 self.sync_editor_line_markers(cx);
             }
             DapEvent::Terminated | DapEvent::Exited { .. } => {
                 self.dap_running = false;
                 self.dap_paused_thread = None;
+                self.dap_selected_frame_id = None;
                 self.dap_client = None;
                 self.dap_frames.clear();
                 self.dap_variables.clear();
+                self.dap_expanded_vars.clear();
+                self.dap_loading_vrefs.clear();
                 self.active_debug_location = None;
                 self.sync_editor_line_markers(cx);
                 self.debug_console_lines
@@ -1477,10 +1590,149 @@ impl TylosAppView {
         cx.notify();
     }
 
+    pub fn debug_select_frame(&mut self, frame_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.dap_selected_frame_id = Some(frame_id);
+        self.dap_expanded_vars.clear();
+        self.dap_loading_vrefs.clear();
+        let Some(client) = self.dap_client.clone() else {
+            cx.notify();
+            return;
+        };
+        let (tx, mut rx) = mpsc::unbounded();
+        self.tokio_rt.spawn(async move {
+            let mut vars = Vec::new();
+            if let Ok(scopes) = client.scopes(frame_id).await
+                && let Some(first_scope) = scopes.first()
+            {
+                vars = client
+                    .variables(first_scope.variables_reference)
+                    .await
+                    .unwrap_or_default();
+            }
+            let _ = tx.unbounded_send(vars);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(vars) = rx.next().await {
+                let _ = this.update_in(cx, |view, window, cx| {
+                    if view.dap_selected_frame_id == Some(frame_id) {
+                        view.dap_variables = vars;
+                        view.debug_refresh_watches(window, cx);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn debug_toggle_variable_expand(
+        &mut self,
+        vref: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if vref <= 0 {
+            return;
+        }
+        if self.dap_expanded_vars.remove(&vref).is_some() {
+            cx.notify();
+            return;
+        }
+        let Some(client) = self.dap_client.clone() else {
+            return;
+        };
+        if !self.dap_loading_vrefs.insert(vref) {
+            return;
+        }
+        let (tx, mut rx) = mpsc::unbounded();
+        self.tokio_rt.spawn(async move {
+            let res = client.variables(vref).await.unwrap_or_default();
+            let _ = tx.unbounded_send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(children) = rx.next().await {
+                let _ = this.update(cx, |view, cx| {
+                    view.dap_loading_vrefs.remove(&vref);
+                    view.dap_expanded_vars.insert(vref, children);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn debug_add_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let expr = self.debug_watch_input.read(cx).value().trim().to_string();
+        if expr.is_empty() {
+            return;
+        }
+        self.debug_watch_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        if !self.debug_watches.iter().any(|(e, _)| e == &expr) {
+            self.debug_watches.push((expr, "<pending>".to_string()));
+        }
+        self.debug_refresh_watches(window, cx);
+    }
+
+    pub fn debug_remove_watch(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < self.debug_watches.len() {
+            self.debug_watches.remove(ix);
+            cx.notify();
+        }
+    }
+
+    pub fn debug_refresh_watches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.debug_watches.is_empty() {
+            return;
+        }
+        let Some(client) = self.dap_client.clone() else {
+            for (_, res) in &mut self.debug_watches {
+                *res = "<not running>".to_string();
+            }
+            cx.notify();
+            return;
+        };
+        let frame_id = self
+            .dap_selected_frame_id
+            .or_else(|| self.dap_frames.first().map(|f| f.id));
+        let exprs: Vec<String> = self.debug_watches.iter().map(|(e, _)| e.clone()).collect();
+        let (tx, mut rx) = mpsc::unbounded();
+        self.tokio_rt.spawn(async move {
+            let mut results = Vec::with_capacity(exprs.len());
+            for expr in exprs {
+                let val = match client.evaluate(&expr, frame_id).await {
+                    Ok(v) if !v.is_empty() => v,
+                    Ok(_) => "<empty>".to_string(),
+                    Err(err) => format!("<err: {err}>"),
+                };
+                results.push((expr, val));
+            }
+            let _ = tx.unbounded_send(results);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(results) = rx.next().await {
+                let _ = this.update(cx, |view, cx| {
+                    for (expr, val) in results {
+                        if let Some((_, slot)) =
+                            view.debug_watches.iter_mut().find(|(e, _)| e == &expr)
+                        {
+                            *slot = val;
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn debug_pause(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(client) = self.dap_client.clone() {
+            let tid = self.dap_paused_thread.unwrap_or(self.dap_last_thread_id);
             self.tokio_rt.spawn(async move {
-                let _ = client.pause(1).await;
+                let _ = client.pause(tid).await;
             });
             cx.notify();
         }
@@ -1517,8 +1769,11 @@ impl TylosAppView {
         }
         self.dap_running = false;
         self.dap_paused_thread = None;
+        self.dap_selected_frame_id = None;
         self.dap_frames.clear();
         self.dap_variables.clear();
+        self.dap_expanded_vars.clear();
+        self.dap_loading_vrefs.clear();
         self.active_debug_location = None;
         self.sync_editor_line_markers(cx);
         cx.notify();
@@ -1539,7 +1794,9 @@ impl TylosAppView {
             cx.notify();
             return;
         };
-        let frame_id = self.dap_frames.first().map(|f| f.id);
+        let frame_id = self
+            .dap_selected_frame_id
+            .or_else(|| self.dap_frames.first().map(|f| f.id));
         let (tx, mut rx) = mpsc::unbounded();
         self.tokio_rt.spawn(async move {
             let res = client.evaluate(&expr, frame_id).await;

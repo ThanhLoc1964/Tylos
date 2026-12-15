@@ -414,9 +414,9 @@ pub fn format_conversation_history_recap(
         }
         match msg.role {
             PersistedMessageRole::System => {
-                let truncated: String = body.chars().take(4_500).collect();
+                let truncated: String = body.chars().take(8_000).collect();
                 let mut entry = format!("[Context]: {truncated}");
-                if body.chars().count() > 4_500 {
+                if body.chars().count() > 8_000 {
                     entry.push_str("...");
                 }
                 system_blocks.push(entry);
@@ -518,6 +518,324 @@ pub fn format_conversation_history_recap(
     ))
 }
 
+/// Builds a synthetic in-memory `System` context message summarizing structured task plans
+/// and companion artifacts (such as Antigravity `implementation_plan.md` / `walkthrough.md`
+/// or Cursor `.plan.md`) so resumed or cross-agent sessions inherit full plan/artifact context
+/// without polluting the visible chat transcript.
+pub fn build_artifacts_and_plan_handoff_message(
+    plan_steps: &[PlanStep],
+    artifacts: &[TaskArtifact],
+    max_chars: usize,
+) -> Option<PersistedMessage> {
+    if plan_steps.is_empty() && artifacts.is_empty() {
+        return None;
+    }
+
+    let mut sections: Vec<String> = Vec::new();
+    let mut used = 0usize;
+
+    if !plan_steps.is_empty() {
+        let mut plan_buf = String::from("## Active Plan Checklist\n");
+        for step in plan_steps.iter().take(40) {
+            let mark = match step.status {
+                tylos_workspace::PlanStepStatus::Done => "x",
+                tylos_workspace::PlanStepStatus::InProgress => "/",
+                tylos_workspace::PlanStepStatus::Failed => "!",
+                tylos_workspace::PlanStepStatus::Skipped => "-",
+                tylos_workspace::PlanStepStatus::Pending => " ",
+            };
+            plan_buf.push_str(&format!("- [{mark}] {}\n", step.title));
+        }
+        used += plan_buf.chars().count();
+        sections.push(plan_buf.trim_end().to_string());
+    }
+
+    if !artifacts.is_empty() {
+        let remaining_total = max_chars.saturating_sub(used);
+        let per_art_budget = (remaining_total / artifacts.len().max(1)).max(1_200);
+        let mut art_buf = String::from("## Task Artifacts\n");
+        for art in artifacts {
+            if used >= max_chars {
+                break;
+            }
+            let budget = max_chars.saturating_sub(used).min(per_art_budget);
+            if budget < 200 {
+                break;
+            }
+            let path_note = art
+                .file_path
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+                .map(|p| format!(" (source file: `{p}`)"))
+                .unwrap_or_default();
+            let trimmed = art.content_markdown.trim();
+            let snippet: String = trimmed.chars().take(budget.saturating_sub(120)).collect();
+            let clipped = trimmed.chars().count() > budget.saturating_sub(120);
+            art_buf.push_str(&format!("\n### {}{path_note}\n{snippet}", art.title));
+            if clipped {
+                art_buf.push_str("\n...[truncated for prompt budget; read the source file for full details]");
+            }
+            art_buf.push('\n');
+            used += snippet.chars().count() + art.title.len() + path_note.len() + 40;
+        }
+        sections.push(art_buf.trim_end().to_string());
+    }
+
+    let body = sections.join("\n\n").trim().to_string();
+    if body.is_empty() {
+        return None;
+    }
+
+    Some(PersistedMessage {
+        id: "sys-artifacts-handoff".to_string(),
+        role: PersistedMessageRole::System,
+        content: body,
+        thinking: None,
+        tool_calls: Vec::new(),
+        attachments: Vec::new(),
+        timestamp_unix: 0,
+    })
+}
+
+/// Result of scanning and stripping hidden/invisible prompt-injection Unicode characters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HiddenCharSanitizeResult {
+    pub cleaned: String,
+    pub removed_count: usize,
+    pub kinds: Vec<&'static str>,
+}
+
+/// Strips hidden Unicode tag characters, zero-width joiners/spaces, Bidi direction overrides,
+/// and stray variation selectors that can conceal hidden prompt-injection instructions.
+pub fn sanitize_hidden_unicode(input: &str) -> HiddenCharSanitizeResult {
+    let mut cleaned = String::with_capacity(input.len());
+    let mut removed_count = 0usize;
+    let mut has_tag = false;
+    let mut has_zero_width = false;
+    let mut has_bidi = false;
+    let mut has_var_sel = false;
+
+    for ch in input.chars() {
+        let cp = ch as u32;
+        if (0xE0000..=0xE007F).contains(&cp) {
+            has_tag = true;
+            removed_count += 1;
+            continue;
+        }
+        if matches!(cp, 0x200B | 0x200C | 0x200D | 0x2060 | 0xFEFF | 0x00AD) {
+            has_zero_width = true;
+            removed_count += 1;
+            continue;
+        }
+        if (0x202A..=0x202E).contains(&cp) || (0x2066..=0x2069).contains(&cp) {
+            has_bidi = true;
+            removed_count += 1;
+            continue;
+        }
+        if (0xE0100..=0xE01EF).contains(&cp) {
+            has_var_sel = true;
+            removed_count += 1;
+            continue;
+        }
+        cleaned.push(ch);
+    }
+
+    let mut kinds = Vec::new();
+    if has_tag {
+        kinds.push("Unicode tags");
+    }
+    if has_zero_width {
+        kinds.push("zero-width characters");
+    }
+    if has_bidi {
+        kinds.push("text direction controls");
+    }
+    if has_var_sel {
+        kinds.push("stray variation selectors");
+    }
+
+    HiddenCharSanitizeResult {
+        cleaned,
+        removed_count,
+        kinds,
+    }
+}
+
+/// Structured rate-limit / quota exhaustion notice detected from an agent error message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimitDetection {
+    pub summary: String,
+    pub suggested_retry_secs: u64,
+}
+
+/// Detects whether an agent error string indicates an API rate limit or quota exhaustion.
+pub fn detect_rate_limit_error(err_text: &str) -> Option<RateLimitDetection> {
+    let lower = err_text.to_ascii_lowercase();
+    let is_limit = lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("quota exceeded")
+        || lower.contains("usage limit")
+        || lower.contains("too many requests")
+        || lower.contains("exhausted")
+        || lower.contains("capacity limit")
+        || lower.contains("overloaded_error");
+    if !is_limit {
+        return None;
+    }
+    let suggested_retry_secs = if lower.contains("hour") {
+        1800
+    } else if lower.contains("minute") {
+        300
+    } else {
+        120
+    };
+    let summary: String = err_text.trim().chars().take(180).collect();
+    Some(RateLimitDetection {
+        summary,
+        suggested_retry_secs,
+    })
+}
+
+/// Context fidelity mode when handing off a chat session to a different AI agent family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffContextMode {
+    /// Concise goal + latest status + artifacts (fast, lower token cost).
+    LatestStatus,
+    /// Full prior conversation transcript preserved verbatim.
+    FullTranscript,
+}
+
+/// Prepares seeded messages for handing off a conversation from one agent to another.
+pub fn build_cross_agent_handoff_messages(
+    source_agent_label: &str,
+    title: &str,
+    messages: &[PersistedMessage],
+    mode: HandoffContextMode,
+    now_unix: u64,
+) -> Vec<PersistedMessage> {
+    match mode {
+        HandoffContextMode::FullTranscript => {
+            let mut out = Vec::with_capacity(messages.len() + 1);
+            out.push(PersistedMessage {
+                id: format!("handoff-sys-{now_unix}"),
+                role: PersistedMessageRole::System,
+                content: format!(
+                    "Cross-agent handoff from {source_agent_label} ('{title}'). Continue seamlessly from the full prior transcript below without repeating completed work."
+                ),
+                thinking: None,
+                tool_calls: Vec::new(),
+                attachments: Vec::new(),
+                timestamp_unix: now_unix,
+            });
+            out.extend(messages.iter().cloned());
+            out
+        }
+        HandoffContextMode::LatestStatus => {
+            let recap = format_conversation_history_recap(messages, 8_000).unwrap_or_else(|| {
+                format!("Prior session '{title}' from {source_agent_label}.")
+            });
+            vec![PersistedMessage {
+                id: format!("handoff-sys-{now_unix}"),
+                role: PersistedMessageRole::System,
+                content: format!(
+                    "Cross-agent handoff from {source_agent_label} ('{title}', Latest Status summary):\n\n{recap}"
+                ),
+                thinking: None,
+                tool_calls: Vec::new(),
+                attachments: Vec::new(),
+                timestamp_unix: now_unix,
+            }]
+        }
+    }
+}
+
+/// Structured interactive question block parsed from assistant markdown (` ```tylos-question `).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuredQuestionItem {
+    pub question: String,
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub multi_select: bool,
+}
+
+/// Extracts structured multiple-choice questions emitted inside fenced `tylos-question` JSON blocks.
+pub fn parse_structured_questions(markdown: &str) -> Vec<StructuredQuestionItem> {
+    let mut out = Vec::new();
+    let mut rest = markdown;
+    while let Some(idx) = rest.find("```tylos-question") {
+        let after_tag = &rest[idx + "```tylos-question".len()..];
+        let Some(nl) = after_tag.find('\n') else {
+            break;
+        };
+        let body_start = &after_tag[nl + 1..];
+        let Some(end) = body_start.find("```") else {
+            break;
+        };
+        let json_str = body_start[..end].trim();
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) {
+            if let Ok(list) = serde_json::from_value::<Vec<StructuredQuestionItem>>(val.clone()) {
+                out.extend(list.into_iter().filter(|q| !q.question.trim().is_empty() && !q.options.is_empty()));
+            } else if let Some(arr) = val.get("questions")
+                && let Ok(list) = serde_json::from_value::<Vec<StructuredQuestionItem>>(arr.clone())
+            {
+                out.extend(list.into_iter().filter(|q| !q.question.trim().is_empty() && !q.options.is_empty()));
+            } else if let Ok(single) = serde_json::from_value::<StructuredQuestionItem>(val)
+                && !single.question.trim().is_empty()
+                && !single.options.is_empty()
+            {
+                out.push(single);
+            }
+        }
+        rest = &body_start[end + 3..];
+    }
+    out
+}
+
+/// Inline visual directive (`::tylos-visual{file="..." title="..."}` or `::orca-visual{...}`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineVisualDirective {
+    pub file: String,
+    pub title: String,
+}
+
+/// Parses inline visual directives outside fenced code blocks.
+pub fn parse_inline_visual_directives(markdown: &str) -> Vec<InlineVisualDirective> {
+    let mut out = Vec::new();
+    let mut in_fence = false;
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let body = trimmed
+            .strip_prefix("::tylos-visual{")
+            .or_else(|| trimmed.strip_prefix("::orca-visual{"))
+            .and_then(|s| s.strip_suffix('}'));
+        let Some(attrs) = body else {
+            continue;
+        };
+        let extract_attr = |key: &str| -> Option<String> {
+            let needle = format!("{key}=\"");
+            let start = attrs.find(&needle)? + needle.len();
+            let rest = &attrs[start..];
+            let end = rest.find('"')?;
+            Some(rest[..end].trim().to_string())
+        };
+        if let Some(file) = extract_attr("file").filter(|f| !f.is_empty()) {
+            let title = extract_attr("title")
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| file.clone());
+            out.push(InlineVisualDirective { file, title });
+        }
+    }
+    out
+}
+
 /// Control handle for a live agent session regardless of tier.
 pub trait AgentSessionHandle: Send + Sync {
     fn task_id(&self) -> &str;
@@ -561,6 +879,12 @@ pub trait AgentSessionHandle: Send + Sync {
     /// Switches the interaction mode (`agent` / `plan` / `ask`) on a live session when supported (e.g. ACP `session/set_mode`).
     fn set_mode<'a>(&'a self, _mode_id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// Injects a live steering instruction into a currently running turn without cancelling it.
+    /// Returns `Ok(true)` if the tier accepted live mid-turn steering, or `Ok(false)` if not supported.
+    fn steer_prompt<'a>(&'a self, _prompt: &'a str) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async { Ok(false) })
     }
 
     /// Compacts conversation history to free up context tokens.
@@ -646,4 +970,37 @@ pub trait AgentDriver: Send + Sync {
         &'a self,
         ctx: AgentSessionContext,
     ) -> BoxFuture<'a, Result<Arc<dyn AgentSessionHandle>>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_hidden_unicode_prompt_injection_chars() {
+        let raw = "Hello\u{200B} world\u{202E}!\u{E0041}ok";
+        let res = sanitize_hidden_unicode(raw);
+        assert_eq!(res.cleaned, "Hello world!ok");
+        assert_eq!(res.removed_count, 3);
+        assert!(res.kinds.contains(&"zero-width characters"));
+        assert!(res.kinds.contains(&"text direction controls"));
+        assert!(res.kinds.contains(&"Unicode tags"));
+    }
+
+    #[test]
+    fn detects_rate_limit_and_parses_questions_and_visuals() {
+        assert!(detect_rate_limit_error("HTTP 429 Too Many Requests: quota exceeded").is_some());
+        assert!(detect_rate_limit_error("Syntax error on line 4").is_none());
+
+        let md = "Choose approach:\n```tylos-question\n{\"question\":\"Pick DB\",\"options\":[\"SQLite\",\"Postgres\"]}\n```\n::tylos-visual{file=\"chart.html\" title=\"Latency Chart\"}\n";
+        let qs = parse_structured_questions(md);
+        assert_eq!(qs.len(), 1);
+        assert_eq!(qs[0].question, "Pick DB");
+        assert_eq!(qs[0].options, vec!["SQLite", "Postgres"]);
+
+        let vis = parse_inline_visual_directives(md);
+        assert_eq!(vis.len(), 1);
+        assert_eq!(vis[0].file, "chart.html");
+        assert_eq!(vis[0].title, "Latency Chart");
+    }
 }

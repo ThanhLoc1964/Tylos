@@ -15,7 +15,10 @@ pub mod history_modal;
 pub mod ide_controllers;
 pub mod inline_edit;
 pub mod lsp_bridge;
+pub mod orca_modals;
 pub mod overlays;
+pub mod pipelines_modal;
+pub mod primitives;
 pub mod search_panel;
 pub mod state;
 pub mod terminal_panel;
@@ -45,12 +48,13 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::{Icon, Sizable as _, TitleBar, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
     MouseButton, ParentElement as _, PathPromptOptions, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
-    rems,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div,
+    prelude::FluentBuilder as _, px, rems,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -65,15 +69,15 @@ use tylos_ai::{
 use tylos_debug::detect_installed_adapters;
 use tylos_editor::{detect_language, file_mtime, load_text_file, save_text_file};
 use tylos_git::{
-    CommitEntry, checkout_branch, collect_diff_for_ai, commit as git_commit, commit_amend,
-    create_branch, discard_file, discover_repos, fetch as git_fetch, get_commit_diff,
-    get_file_diff, inspect_repos_parallel, pull as git_pull, push as git_push, revert_hunk,
-    stage_all, stage_file, stage_hunk, unstage_all, unstage_file, unstage_hunk,
+    CommitEntry, GitActionErrorKind, checkout_branch, classify_git_error, collect_diff_for_ai,
+    commit as git_commit, commit_amend, create_branch, discard_file, discover_repos,
+    fetch as git_fetch, get_commit_diff, get_file_diff, inspect_repos_parallel, pull as git_pull,
+    pull_rebase as git_pull_rebase, push as git_push, push_set_upstream as git_push_set_upstream,
+    revert_hunk, stage_all, stage_file, stage_hunk, stash_pull_and_pop as git_stash_pull_and_pop,
+    sync_branch as git_sync_branch, unstage_all, unstage_file, unstage_hunk,
 };
 use tylos_lsp::{LspManager, uri_to_path};
-use tylos_search::{
-    SearchOptions, index_workspace_files, replace_in_workspace, search_workspace,
-};
+use tylos_search::{SearchOptions, index_workspace_files, search_workspace};
 use tylos_workspace::{
     WorkspaceManifest, load_session, load_settings, save_session, save_settings,
     tylos_config_dir,
@@ -148,10 +152,13 @@ impl TylosAppView {
         let debug_console_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Evaluate expression in paused frame...")
         });
+        let explorer_filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Filter files & folders...")
+        });
         let commit_input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(3, 7)
-                .placeholder("Commit message...")
+                .auto_grow(2, 5)
+                .placeholder("Message (Ctrl+Enter to commit)")
         });
         let account_new_label_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -201,7 +208,47 @@ impl TylosAppView {
         let studio_sched_prompt_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Prompt to execute on schedule...")
         });
+        let term_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Find in terminal output...")
+        });
+        let debug_watch_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Watch expression (e.g. req.id)...")
+        });
+        let jump_palette_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Jump to Agent Task, Dev Port, GitHub Issue, or Open Tab...")
+        });
+        let sparse_preset_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Preset name (e.g. Frontend Only)...")
+        });
+        let sparse_preset_dirs_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Comma-separated folders (e.g. apps/web, packages/ui)")
+        });
+        let pipeline_token_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Paste Personal Access Token (glpat-... or ghp_...) and press Enter...")
+        });
 
+        let sub_explorer_filter = cx.subscribe_in(
+            &explorer_filter_input,
+            window,
+            |this, entity, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.explorer_filter_query = entity.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        );
+        let sub_commit = cx.subscribe_in(
+            &commit_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { secondary: true, .. } = ev {
+                    this.commit_selected_repo(false, window, cx);
+                }
+            },
+        );
         let sub_search = cx.subscribe_in(
             &search_input,
             window,
@@ -319,6 +366,24 @@ impl TylosAppView {
                 }
             },
         );
+        let sub_dbg_watch = cx.subscribe_in(
+            &debug_watch_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    this.debug_add_watch(window, cx);
+                }
+            },
+        );
+        let sub_term_search = cx.subscribe_in(
+            &term_search_input,
+            window,
+            |_this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
         let sub_ext_hist_search = cx.subscribe_in(
             &ext_history_search_input,
             window,
@@ -326,13 +391,37 @@ impl TylosAppView {
                 if let InputEvent::Change = ev {
                     this.ext_history_query = entity.read(cx).value().to_string();
                     this.ext_history_cache.dirty = true;
+                    if this.ext_history_fts_mode {
+                        this.run_external_history_fts_search(cx);
+                    }
                     cx.notify();
+                }
+            },
+        );
+        let sub_jump_palette = cx.subscribe_in(
+            &jump_palette_input,
+            window,
+            |this, entity, ev: &InputEvent, _, cx| {
+                if let InputEvent::Change = ev {
+                    this.jump_palette_query = entity.read(cx).value().to_string();
+                    this.overlay_selected_index = 0;
+                    cx.notify();
+                }
+            },
+        );
+        let sub_pipeline_token = cx.subscribe_in(
+            &pipeline_token_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    this.save_pipeline_forge_token(window, cx);
                 }
             },
         );
 
         let commit_style = CommitStyle::from(settings.commit_style);
         let commit_language = CommitLanguage::from(settings.commit_language);
+        tylos_ai::set_default_reasoning_effort(&settings.reasoning_effort);
         let shared_settings = Arc::new(RwLock::new(settings.clone()));
         let installed_dap_adapters = detect_installed_adapters();
         let diagnostics_cache = Arc::new(RwLock::new(HashMap::new()));
@@ -366,7 +455,13 @@ impl TylosAppView {
                 sub_rename,
                 sub_fs,
                 sub_dbg_repl,
+                sub_dbg_watch,
+                sub_term_search,
                 sub_ext_hist_search,
+                sub_jump_palette,
+                sub_pipeline_token,
+                sub_explorer_filter,
+                sub_commit,
             ],
             active_panel: SidebarPanel::Explorer,
             sidebar_visible: true,
@@ -377,6 +472,11 @@ impl TylosAppView {
             session: session.clone(),
             status_notice: None,
             notice_seq: 0,
+            toasts: Vec::new(),
+            overlay_scroll: gpui_kit::ScrollHandle::new(),
+            cached_mono_fonts: available_mono_fonts(cx),
+            closed_tabs_history: Vec::new(),
+            explorer_focus: cx.focus_handle(),
             pending_confirm: None,
             allow_window_close: false,
             workspace: None,
@@ -385,6 +485,11 @@ impl TylosAppView {
             expanded_dirs: HashSet::new(),
             dir_cache: HashMap::new(),
             indexed_files: Vec::new(),
+            explorer_filter_open: false,
+            explorer_filter_input,
+            explorer_filter_query: String::new(),
+            explorer_selected_path: None,
+            explorer_hovered_path: None,
             tabs: Vec::new(),
             active_tab: None,
             split_tab: None,
@@ -400,7 +505,10 @@ impl TylosAppView {
             search_whole_word: false,
             search_show_filters: false,
             search_results: Vec::new(),
+            search_collapsed_files: HashSet::new(),
             search_running: false,
+            markdown_preview_tabs: HashSet::new(),
+            markdown_preview_cache: HashMap::new(),
             quick_open_input,
             quick_open_query: String::new(),
             palette_input,
@@ -420,15 +528,22 @@ impl TylosAppView {
             git_refreshing_bg: false,
             last_git_refresh_finished: None,
             git_filter_dirty_only: true,
+            git_repos_expanded: true,
+            git_staged_expanded: true,
+            git_changes_expanded: true,
+            git_tree_view: true,
+            git_collapsed_dirs: HashSet::new(),
             git_branches_expanded: false,
             git_commits_expanded: false,
             git_stashes_expanded: false,
             git_amend: false,
+            git_hovered_file: None,
             branch_input,
             stash_message_input,
             commit_input,
             diff_mode: DiffMode::Unified,
             current_blame: None,
+            last_blame_cursor: None,
             terminal_focus: cx.focus_handle(),
             jobs_focus: cx.focus_handle(),
             selected_job_id: None,
@@ -436,10 +551,15 @@ impl TylosAppView {
             bottom_tab: BottomTab::Terminal,
             terminals: Vec::new(),
             active_terminal: None,
+            split_terminal: None,
             next_terminal_id: 1,
             term_selection: None,
             term_dragging: false,
             term_cell_size: (7.35, 18.0),
+            term_search_open: false,
+            term_search_input,
+            term_shell_profile: "default".to_string(),
+            term_list_sidebar_open: None,
             context_menu: None,
             fs_prompt: None,
             fs_prompt_input,
@@ -457,16 +577,24 @@ impl TylosAppView {
             task_stop_tx: None,
             installed_dap_adapters,
             selected_dap_adapter: 0,
+            launch_configs: Vec::new(),
+            selected_launch_config: None,
             debug_program_input,
             debug_args_input,
             debug_console_input,
+            debug_watch_input,
+            debug_watches: Vec::new(),
             debug_console_lines: Vec::new(),
             breakpoints: HashMap::new(),
             dap_client: None,
             dap_running: false,
             dap_paused_thread: None,
+            dap_last_thread_id: 1,
+            dap_selected_frame_id: None,
             dap_frames: Vec::new(),
             dap_variables: Vec::new(),
+            dap_expanded_vars: HashMap::new(),
+            dap_loading_vrefs: HashSet::new(),
             active_debug_location: None,
             loaded_extensions: Vec::new(),
             hardware,
@@ -527,10 +655,63 @@ impl TylosAppView {
             studio_sched_name_input,
             studio_sched_cron_input,
             studio_sched_prompt_input,
+            studio_cached_root: None,
+            studio_cached_project_mcp: Vec::new(),
+            studio_cached_rules: tylos_workspace::ProjectRules::default(),
+            studio_cached_skills: Vec::new(),
+            studio_cached_memories: Vec::new(),
+            studio_cached_hooks: Vec::new(),
             shell_integration_status: tylos_workspace::windows_context_menu_status(),
             desktop_app_status: tylos_workspace::windows_desktop_app_status(),
             update_checking: false,
             update_check_state: None,
+            jump_palette_input,
+            jump_palette_query: String::new(),
+            jump_palette_filter: 0,
+            github_issues: Vec::new(),
+            github_issues_loading: false,
+            github_issues_error: None,
+            resource_tab: 0,
+            resource_snapshot: tylos_agent::ResourceSnapshot::default(),
+            resource_loading: false,
+            cleanup_candidates: Vec::new(),
+            cleanup_loading: false,
+            sparse_preset_name_input,
+            sparse_preset_dirs_input,
+            cli_versions: Vec::new(),
+            cli_versions_loading: false,
+            cli_updating_id: None,
+            ext_history_fts_mode: false,
+            ext_history_fts_hits: Vec::new(),
+            ext_history_fts_stats: tylos_agent::SessionSearchStats::default(),
+            ext_history_fts_indexing: false,
+            git_graph_open: false,
+            git_graph_commits: Vec::new(),
+            git_conflicts: Vec::new(),
+            git_in_progress_op: None,
+            git_error_banner: None,
+            git_error_details_open: false,
+            pr_checks_report: None,
+            pr_checks_loading: false,
+            git_issues_expanded: false,
+            csv_table_tabs: HashSet::new(),
+            csv_page_by_tab: HashMap::new(),
+            coding_pet_tick: 0,
+            active_feature_tip_index: 0,
+            pipelines_snapshot: None,
+            pipelines_loading: false,
+            pipelines_stages_loading: false,
+            pipelines_error: None,
+            pipelines_selected_id: None,
+            pipelines_selected_job_id: None,
+            pipelines_job_log: None,
+            pipelines_job_log_loading: false,
+            pipelines_branch_only: false,
+            pipelines_log_errors_only: false,
+            pipeline_token_panel_open: false,
+            pipeline_token_insecure_http: false,
+            pipeline_token_input,
+            pipelines_last_notified: None,
         };
 
         let weak_self = cx.entity().downgrade();
@@ -542,6 +723,7 @@ impl TylosAppView {
         let w_sw_acc = weak_self.clone();
         let w_ref_q = weak_self.clone();
         let w_sel_model = weak_self.clone();
+        let w_def_prof = weak_self.clone();
         let w_open_file = weak_self.clone();
         let w_open_sc = weak_self.clone();
         let w_open_ext_hist = weak_self.clone();
@@ -628,6 +810,22 @@ impl TylosAppView {
                             let _ = save_settings(&settings_clone);
                         });
                         cx.notify();
+                    });
+                });
+            }));
+            hub.set_on_default_profile_changed(Rc::new(move |profile_id, cx| {
+                let weak = w_def_prof.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |v, cx| {
+                        if v.settings.default_agent_profile != profile_id {
+                            v.settings.default_agent_profile = profile_id;
+                            v.sync_shared_settings();
+                            let settings_clone = v.settings.clone();
+                            v.tokio_rt.spawn_blocking(move || {
+                                let _ = save_settings(&settings_clone);
+                            });
+                            cx.notify();
+                        }
                     });
                 });
             }));
@@ -734,7 +932,42 @@ impl TylosAppView {
         view.start_lsp_background_loops(diag_rx, window, cx);
         view.refresh_tasks_and_extensions(cx);
         view.refresh_agent_quotas(cx);
+        view.refresh_resource_snapshot(true, cx);
         view.apply_active_theme_and_notify(window, cx);
+
+        // Lightweight periodic loop for live listening dev ports, disk warning, and optional Coding Pet animation.
+        cx.spawn(async move |this, cx| {
+            let mut tick_count: u64 = 0;
+            loop {
+                cx.background_executor().timer(Duration::from_secs(4)).await;
+                tick_count = tick_count.wrapping_add(1);
+                let ok = this.update(cx, |v, cx| {
+                    if v.settings.coding_pet_enabled
+                        && (v.agent_running_count > 0 || v.agent_attention_count > 0)
+                    {
+                        v.coding_pet_tick = v.coding_pet_tick.wrapping_add(1);
+                        cx.notify();
+                    }
+                    if tick_count % 5 == 0 {
+                        v.refresh_resource_snapshot(true, cx);
+                    }
+                    if tick_count % 4 == 0 {
+                        let has_active_pipe = v
+                            .pipelines_snapshot
+                            .as_ref()
+                            .and_then(|s| s.primary_pipeline())
+                            .is_some_and(|p| p.status.is_active());
+                        if has_active_pipe || v.overlay == OverlayMode::GitPipelines {
+                            v.refresh_active_repo_pipelines(true, cx);
+                        }
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         // Handle Explorer / CLI launch targets cleanly:
         // - Folder or workspace manifest (`.code-workspace` / `.sublime-project` / `.tylos-workspace`): open workspace
@@ -807,6 +1040,7 @@ impl TylosAppView {
     }
 
     pub fn cleanup_on_exit(&self, cx: &App) {
+        tylos_workspace::set_keep_awake(false);
         self.sidecar.stop();
         tylos_terminal::AgentJobRegistry::global().kill_all_running();
         self.agent_hub.read(cx).shutdown_all_background();
@@ -816,24 +1050,60 @@ impl TylosAppView {
         });
     }
 
+    pub fn dismiss_toast(&mut self, toast_id: u64, cx: &mut Context<Self>) {
+        self.toasts.retain(|t| t.id != toast_id);
+        if self.toasts.is_empty() && self.notice_seq == toast_id {
+            self.status_notice = None;
+        }
+        cx.notify();
+    }
+
     pub fn set_notice(&mut self, msg: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
         self.notice_seq = self.notice_seq.wrapping_add(1);
         let seq = self.notice_seq;
-        self.status_notice = Some((msg.into(), is_error));
+        let text = msg.into();
+        let single_line = text
+            .replace('\r', " ")
+            .replace('\n', " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.status_notice = Some((single_line, is_error));
+
+        let kind = if is_error {
+            crate::primitives::ToastKind::Error
+        } else {
+            crate::primitives::ToastKind::Success
+        };
+        // Avoid duplicate consecutive identical toasts; keep at most 4 stacked toasts.
+        self.toasts.retain(|t| t.message != text);
+        self.toasts.push(crate::primitives::ToastItem {
+            id: seq,
+            message: text,
+            kind,
+        });
+        if self.toasts.len() > 4 {
+            let drain = self.toasts.len() - 4;
+            self.toasts.drain(0..drain);
+        }
         cx.notify();
 
-        if !is_error {
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_secs(4)).await;
-                let _ = this.update(cx, |view, cx| {
-                    if view.notice_seq == seq {
-                        view.status_notice = None;
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
-        }
+        let ttl = if is_error {
+            Duration::from_secs(8)
+        } else {
+            Duration::from_secs(4)
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(ttl).await;
+            let _ = this.update(cx, |view, cx| {
+                view.toasts.retain(|t| t.id != seq);
+                if view.notice_seq == seq {
+                    view.status_notice = None;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn persist_open_tabs_session(&mut self) {
@@ -1203,6 +1473,39 @@ impl TylosAppView {
             }
             self.persist_open_tabs_session();
             self.refresh_current_line_blame(window, cx);
+            cx.notify();
+            return;
+        }
+
+        // Open raster images natively in the built-in Image Viewer tab instead of failing UTF-8 load.
+        let ext_lower = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(
+            ext_lower.as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico"
+        ) {
+            let id = self.next_tab_id;
+            self.next_tab_id += 1;
+            let title = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("image")
+                .to_string();
+            let dimensions = image::image_dimensions(&path).ok();
+            let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            self.tabs.push(OpenTab::Image {
+                id,
+                path,
+                title,
+                dimensions,
+                size_bytes,
+            });
+            let new_ix = self.tabs.len() - 1;
+            self.assign_tab_to_focused_pane(new_ix);
+            self.persist_open_tabs_session();
             cx.notify();
             return;
         }
@@ -1643,6 +1946,11 @@ impl TylosAppView {
             ..
         } = &self.tabs[index]
         {
+            self.closed_tabs_history.retain(|old| old != p);
+            self.closed_tabs_history.push(p.clone());
+            if self.closed_tabs_history.len() > 25 {
+                self.closed_tabs_history.remove(0);
+            }
             let roots = self
                 .workspace
                 .as_ref()
@@ -1718,8 +2026,141 @@ impl TylosAppView {
         .detach();
     }
 
+    pub fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        while let Some(path) = self.closed_tabs_history.pop() {
+            if path.is_file() {
+                self.open_file_in_tab(path, None, window, cx);
+                return;
+            }
+        }
+        self.set_notice("No recently closed files to reopen.", false, cx);
+    }
+
+    pub fn close_other_tabs(&mut self, keep_index: usize, cx: &mut Context<Self>) {
+        let Some(keep_id) = self.tabs.get(keep_index).map(|t| t.id()) else {
+            return;
+        };
+        let mut ix = 0;
+        let mut skipped_dirty = 0usize;
+        while ix < self.tabs.len() {
+            if self.tabs[ix].id() == keep_id {
+                ix += 1;
+            } else if self.tabs[ix].is_dirty() {
+                skipped_dirty += 1;
+                ix += 1;
+            } else {
+                self.force_close_tab(ix, cx);
+            }
+        }
+        if skipped_dirty > 0 {
+            self.set_notice(
+                format!("Kept {skipped_dirty} unsaved tab(s); close them individually."),
+                false,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub fn close_tabs_to_right(&mut self, from_index: usize, cx: &mut Context<Self>) {
+        let mut ix = from_index.saturating_add(1);
+        let mut skipped_dirty = 0usize;
+        while ix < self.tabs.len() {
+            if self.tabs[ix].is_dirty() {
+                skipped_dirty += 1;
+                ix += 1;
+            } else {
+                self.force_close_tab(ix, cx);
+            }
+        }
+        if skipped_dirty > 0 {
+            self.set_notice(
+                format!("Kept {skipped_dirty} unsaved tab(s) to the right."),
+                false,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// Handles OS file/folder drops (`ExternalPaths`) into the Tylos window.
+    pub fn handle_external_file_drop(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let ai_visible = self.dual_mode.agent_hub_active || self.dual_mode.ai_drawer_visible;
+        let mut opened_files = 0usize;
+        let mut attached_imgs = 0usize;
+
+        for p in paths {
+            if p.is_dir() {
+                self.open_workspace_path(p.clone(), window, cx);
+                return;
+            }
+            if !p.is_file() {
+                continue;
+            }
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_image = matches!(
+                ext.as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
+            );
+            if is_image && ai_visible {
+                let label = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("image")
+                    .to_string();
+                let mime = match ext.as_str() {
+                    "jpg" | "jpeg" => "image/jpeg",
+                    "gif" => "image/gif",
+                    "webp" => "image/webp",
+                    "bmp" => "image/bmp",
+                    _ => "image/png",
+                };
+                let p_clone = p.clone();
+                self.agent_hub.update(cx, |hub, cx| {
+                    hub.chat_view.update(cx, |chat, cx| {
+                        chat.attached_images.push(tylos_workspace::PersistedAttachment {
+                            path: p_clone,
+                            mime_type: mime.to_string(),
+                            label,
+                        });
+                        cx.notify();
+                    });
+                });
+                attached_imgs += 1;
+            } else {
+                self.open_file_in_tab(p.clone(), None, window, cx);
+                opened_files += 1;
+            }
+        }
+        if attached_imgs > 0 {
+            self.set_notice(
+                format!("Attached {attached_imgs} image(s) to Agent Chat."),
+                false,
+                cx,
+            );
+        } else if opened_files > 0 {
+            self.set_notice(format!("Opened {opened_files} dropped file(s)."), false, cx);
+        }
+    }
+
     pub fn close_all_clean_tabs(&mut self, cx: &mut Context<Self>) {
-        let dirty_first = self.tabs.iter().position(|t| t.is_dirty());
+        let first_dirty_title = self
+            .tabs
+            .iter()
+            .find(|t| t.is_dirty())
+            .map(|t| t.title().to_string());
         let mut ix = 0;
         while ix < self.tabs.len() {
             if !self.tabs[ix].is_dirty() {
@@ -1728,14 +2169,10 @@ impl TylosAppView {
                 ix += 1;
             }
         }
-        if let Some(d_ix) = dirty_first {
+        if let Some(title) = first_dirty_title {
             self.set_notice(
                 format!(
-                    "Kept unsaved tab(s); close '{}' individually to save/discard.",
-                    self.tabs
-                        .get(d_ix)
-                        .map(|t| t.title())
-                        .unwrap_or("file")
+                    "Kept unsaved tab(s); close '{title}' individually to save/discard.",
                 ),
                 false,
                 cx,
@@ -1941,13 +2378,50 @@ impl TylosAppView {
         let Some(ws) = self.workspace.clone() else {
             return;
         };
+
+        // Update dirty open editor tabs in-memory so unsaved edits are never silently skipped or clobbered.
+        let mut dirty_paths: HashSet<PathBuf> = HashSet::new();
+        let mut dirty_files_modified = 0usize;
+        let mut dirty_replacements = 0usize;
+        for tab in &mut self.tabs {
+            if let OpenTab::Editor {
+                path: Some(p),
+                state,
+                is_dirty: true,
+                ..
+            } = tab
+            {
+                dirty_paths.insert(p.clone());
+                let cur_text = state.read(cx).value().to_string();
+                if let Ok((updated, cnt)) =
+                    tylos_search::replace_in_text(&cur_text, &opts, &replacement)
+                    && cnt > 0
+                {
+                    state.update(cx, |ed, cx| {
+                        let len = ed.text().len();
+                        ed.set_selected_range(0..len, cx);
+                        ed.replace(&updated, window, cx);
+                    });
+                    dirty_files_modified += 1;
+                    dirty_replacements += cnt;
+                }
+            }
+        }
+
         self.search_running = true;
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { replace_in_workspace(&ws.roots, &opts, &replacement) })
+                .spawn(async move {
+                    tylos_search::replace_in_workspace_excluding(
+                        &ws.roots,
+                        &opts,
+                        &replacement,
+                        &dirty_paths,
+                    )
+                })
                 .await;
             let _ = this.update_in(cx, |view, window, cx| {
                 view.search_running = false;
@@ -1965,10 +2439,11 @@ impl TylosAppView {
                                 view.reload_tab_from_disk(ix, window, cx);
                             }
                         }
+                        let total_rep = summary.replacements + dirty_replacements;
+                        let total_files = summary.files_modified + dirty_files_modified;
                         view.set_notice(
                             format!(
-                                "Replaced {} occurrence(s) in {} file(s).",
-                                summary.replacements, summary.files_modified
+                                "Replaced {total_rep} occurrence(s) in {total_files} file(s)."
                             ),
                             false,
                             cx,
@@ -1980,6 +2455,141 @@ impl TylosAppView {
             });
         })
         .detach();
+    }
+
+    pub fn replace_in_search_file(
+        &mut self,
+        file_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let opts = self.current_search_options(cx, 5000);
+        if opts.query.trim().is_empty() {
+            return;
+        }
+        let replacement = self.replace_input.read(cx).value().to_string();
+
+        // If the file is open and dirty in an editor tab, replace directly in-memory.
+        if let Some(ix) = self.tabs.iter().position(|t| t.path() == Some(&file_path))
+            && let OpenTab::Editor {
+                state,
+                is_dirty: true,
+                ..
+            } = &self.tabs[ix]
+        {
+            let cur_text = state.read(cx).value().to_string();
+            match tylos_search::replace_in_text(&cur_text, &opts, &replacement) {
+                Ok((updated, cnt)) if cnt > 0 => {
+                    state.update(cx, |ed, cx| {
+                        let len = ed.text().len();
+                        ed.set_selected_range(0..len, cx);
+                        ed.replace(&updated, window, cx);
+                    });
+                    self.set_notice(
+                        format!("Replaced {cnt} occurrence(s) in open unsaved tab."),
+                        false,
+                        cx,
+                    );
+                    self.run_project_search(window, cx);
+                }
+                Ok(_) => self.set_notice("No matches found in file.", false, cx),
+                Err(err) => self.set_notice(format!("Replace failed: {err}"), true, cx),
+            }
+            return;
+        }
+
+        match tylos_search::replace_in_single_file(&file_path, &opts, &replacement) {
+            Ok(cnt) if cnt > 0 => {
+                if let Some(ix) = self.tabs.iter().position(|t| t.path() == Some(&file_path)) {
+                    self.reload_tab_from_disk(ix, window, cx);
+                }
+                self.set_notice(
+                    format!(
+                        "Replaced {cnt} occurrence(s) in {}.",
+                        self.compute_relative_path(&file_path)
+                    ),
+                    false,
+                    cx,
+                );
+                self.run_project_search(window, cx);
+            }
+            Ok(_) => self.set_notice("No matches replaced in file.", false, cx),
+            Err(err) => self.set_notice(format!("Replace failed: {err}"), true, cx),
+        }
+    }
+
+    pub fn replace_single_search_match(
+        &mut self,
+        file_path: PathBuf,
+        line_number: usize,
+        column: usize,
+        match_len: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let opts = self.current_search_options(cx, 5000);
+        if opts.query.trim().is_empty() {
+            return;
+        }
+        let replacement = self.replace_input.read(cx).value().to_string();
+
+        // If the file is open and dirty in an editor tab, do column-targeted replace in-memory.
+        if let Some(ix) = self.tabs.iter().position(|t| t.path() == Some(&file_path))
+            && let OpenTab::Editor {
+                state,
+                is_dirty: true,
+                ..
+            } = &self.tabs[ix]
+        {
+            let cur_text = state.read(cx).value().to_string();
+            let mut lines: Vec<String> = cur_text.split_inclusive('\n').map(String::from).collect();
+            if line_number > 0 && line_number <= lines.len() {
+                let target_line = &lines[line_number - 1];
+                let col_byte = target_line
+                    .char_indices()
+                    .nth(column.saturating_sub(1))
+                    .map(|(b, _)| b);
+                if let Some(start_b) = col_byte {
+                    let end_b = (start_b + match_len).min(target_line.len());
+                    if target_line.is_char_boundary(end_b) && end_b > start_b {
+                        let mut replaced_line = String::with_capacity(target_line.len() + replacement.len());
+                        replaced_line.push_str(&target_line[..start_b]);
+                        replaced_line.push_str(&replacement);
+                        replaced_line.push_str(&target_line[end_b..]);
+                        lines[line_number - 1] = replaced_line;
+                        let updated = lines.concat();
+                        state.update(cx, |ed, cx| {
+                            let len = ed.text().len();
+                            ed.set_selected_range(0..len, cx);
+                            ed.replace(&updated, window, cx);
+                        });
+                        self.set_notice("Replaced match in open tab.", false, cx);
+                        self.run_project_search(window, cx);
+                        return;
+                    }
+                }
+            }
+            self.set_notice("Match no longer present at that line.", false, cx);
+            return;
+        }
+
+        match tylos_search::replace_single_match_in_file(
+            &file_path,
+            line_number,
+            column,
+            match_len,
+            &replacement,
+        ) {
+            Ok(true) => {
+                if let Some(ix) = self.tabs.iter().position(|t| t.path() == Some(&file_path)) {
+                    self.reload_tab_from_disk(ix, window, cx);
+                }
+                self.set_notice("Replaced match.", false, cx);
+                self.run_project_search(window, cx);
+            }
+            Ok(false) => self.set_notice("Match no longer present at that location.", false, cx),
+            Err(err) => self.set_notice(format!("Replace failed: {err}"), true, cx),
+        }
     }
 
     // =========================================================================
@@ -2051,6 +2661,10 @@ impl TylosAppView {
                     view.selected_repo = 0;
                 }
                 view.refresh_all_editor_gutters(window, cx);
+                view.refresh_active_repo_conflicts_and_graph(cx);
+                if view.pipelines_snapshot.is_none() && !view.repos.is_empty() {
+                    view.refresh_active_repo_pipelines(true, cx);
+                }
                 cx.notify();
             });
         })
@@ -2675,6 +3289,24 @@ impl TylosAppView {
             }
             return Some("No active terminal or job output available.".to_string());
         }
+        if lower.starts_with("url:") {
+            let url = token[4..].trim().to_string();
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return Some(format!("Invalid @url mention '{url}' (must start with http:// or https://)."));
+            }
+            let fetched = self.tokio_rt.block_on(async move {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(8),
+                    tylos_ai::fetch_url_readable(&url),
+                )
+                .await
+            });
+            return Some(match fetched {
+                Ok(Ok(body)) => body.chars().take(8000).collect(),
+                Ok(Err(err)) => format!("Failed to fetch URL: {err}"),
+                Err(_) => "Fetching URL timed out after 8 seconds.".to_string(),
+            });
+        }
         if lower == "folder" || lower.starts_with("folder:") {
             let prefix = token
                 .split_once(':')
@@ -2856,12 +3488,16 @@ impl TylosAppView {
             return;
         }
         let repo_root = repo.summary.root.clone();
+        let branch_name = repo.summary.branch.clone();
         let had_staged = !repo.staged.is_empty();
         let amend = self.git_amend;
 
         self.git_busy = true;
+        self.git_error_banner = None;
+        self.git_error_details_open = false;
         cx.notify();
 
+        let root_for_ui = repo_root.clone();
         cx.spawn_in(window, async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -2874,16 +3510,30 @@ impl TylosAppView {
                     } else {
                         git_commit(&repo_root, &msg)?
                     };
-                    if and_push {
-                        git_push(&repo_root)?;
-                    }
-                    Ok::<String, anyhow::Error>(sha)
+                    let push_err = if and_push {
+                        match git_push(&repo_root) {
+                            Ok(_) => None,
+                            Err(err) => {
+                                let friendly =
+                                    classify_git_error("push", &branch_name, &err.to_string());
+                                if friendly.kind == GitActionErrorKind::RemoteAhead {
+                                    let _ = git_fetch(&repo_root);
+                                }
+                                Some(friendly)
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    Ok::<(String, Option<tylos_git::GitFriendlyError>), anyhow::Error>((
+                        sha, push_err,
+                    ))
                 })
                 .await;
             let _ = this.update_in(cx, |view, window, cx| {
                 view.git_busy = false;
                 match res {
-                    Ok(sha) => {
+                    Ok((sha, None)) => {
                         view.git_amend = false;
                         view.commit_input
                             .update(cx, |ta, cx| ta.set_value("", window, cx));
@@ -2900,8 +3550,22 @@ impl TylosAppView {
                         );
                         view.refresh_all_repos(window, cx);
                     }
+                    Ok((sha, Some(push_friendly))) => {
+                        view.git_amend = false;
+                        view.commit_input
+                            .update(cx, |ta, cx| ta.set_value("", window, cx));
+                        let summary = format!("Committed ({sha}) — {}", push_friendly.title);
+                        view.git_error_banner = Some((root_for_ui, push_friendly));
+                        view.git_error_details_open = false;
+                        view.set_notice(summary, true, cx);
+                        view.refresh_all_repos(window, cx);
+                    }
                     Err(err) => {
-                        view.set_notice(format!("Commit failed: {err}"), true, cx);
+                        let friendly = classify_git_error("commit", "", &err.to_string());
+                        let summary = format!("{}: {}", friendly.title, friendly.description);
+                        view.git_error_banner = Some((root_for_ui, friendly));
+                        view.git_error_details_open = false;
+                        view.set_notice(summary, true, cx);
                     }
                 }
             });
@@ -2919,17 +3583,49 @@ impl TylosAppView {
             return;
         };
         let root = repo.summary.root;
+        let root_for_ui = root.clone();
+        let branch = repo.summary.branch;
         self.git_busy = true;
+        self.git_error_banner = None;
+        self.git_error_details_open = false;
         cx.notify();
+
+        let action_label = match action {
+            "push" => "Push",
+            "pull" => "Pull",
+            "pull_rebase" => "Pull (Rebase)",
+            "sync" | "sync_merge" => "Sync Changes",
+            "publish" => "Publish Branch",
+            "stash_pull" => "Stash, Pull & Restore",
+            "stash_sync" => "Stash, Sync & Restore",
+            _ => "Fetch",
+        };
 
         cx.spawn_in(window, async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    match action {
+                    let op_res = match action {
                         "push" => git_push(&root),
                         "pull" => git_pull(&root),
+                        "pull_rebase" => git_pull_rebase(&root),
+                        "sync" => git_sync_branch(&root, true),
+                        "sync_merge" => git_sync_branch(&root, false),
+                        "publish" => git_push_set_upstream(&root, &branch),
+                        "stash_pull" => git_stash_pull_and_pop(&root, true, false),
+                        "stash_sync" => git_stash_pull_and_pop(&root, true, true),
                         _ => git_fetch(&root),
+                    };
+                    match op_res {
+                        Ok(out) => Ok(out),
+                        Err(err) => {
+                            let friendly = classify_git_error(action, &branch, &err.to_string());
+                            if friendly.kind == GitActionErrorKind::RemoteAhead {
+                                // Auto-fetch so Source Control immediately displays incoming `↓ N` count.
+                                let _ = git_fetch(&root);
+                            }
+                            Err(friendly)
+                        }
                     }
                 })
                 .await;
@@ -2937,11 +3633,28 @@ impl TylosAppView {
                 view.git_busy = false;
                 match res {
                     Ok(_) => {
-                        view.set_notice(format!("Git {action} completed."), false, cx);
+                        view.git_error_banner = None;
+                        view.git_error_details_open = false;
+                        view.set_notice(format!("{action_label} completed."), false, cx);
                         view.refresh_all_repos(window, cx);
                     }
-                    Err(err) => {
-                        view.set_notice(format!("Git {action} failed: {err}"), true, cx);
+                    Err(friendly) => {
+                        let short_toast = match friendly.kind {
+                            GitActionErrorKind::RemoteAhead => format!(
+                                "{} — click 'Pull & Push' in Source Control.",
+                                friendly.title
+                            ),
+                            GitActionErrorKind::NoUpstream => format!(
+                                "{} — click 'Publish Branch' in Source Control.",
+                                friendly.title
+                            ),
+                            _ => format!("{}: {}", friendly.title, friendly.description),
+                        };
+                        view.git_error_banner = Some((root_for_ui, friendly));
+                        view.git_error_details_open = false;
+                        view.set_notice(short_toast, true, cx);
+                        // Always refresh so behind counts & merge conflicts appear immediately.
+                        view.refresh_all_repos(window, cx);
                     }
                 }
             });
@@ -2957,8 +3670,11 @@ impl TylosAppView {
         cx: &mut Context<Self>,
     ) {
         self.git_busy = true;
+        self.git_error_banner = None;
+        self.git_error_details_open = false;
         cx.notify();
         let b = branch.clone();
+        let root_for_ui = repo_root.clone();
         cx.spawn_in(window, async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -2968,11 +3684,16 @@ impl TylosAppView {
                 view.git_busy = false;
                 match res {
                     Ok(()) => {
+                        view.git_error_banner = None;
                         view.set_notice(format!("Switched to branch {branch}"), false, cx);
                         view.refresh_all_repos(window, cx);
                     }
                     Err(err) => {
-                        view.set_notice(format!("Checkout failed: {err}"), true, cx);
+                        let friendly = classify_git_error("checkout", &branch, &err.to_string());
+                        let summary = format!("{}: {}", friendly.title, friendly.description);
+                        view.git_error_banner = Some((root_for_ui, friendly));
+                        view.git_error_details_open = false;
+                        view.set_notice(summary, true, cx);
                     }
                 }
             });
@@ -3313,6 +4034,54 @@ impl TylosAppView {
             "add_selection_to_chat" => self.send_selection_to_ai(None, false, window, cx),
             "open_agent_accounts" => self.open_agent_accounts_modal(None, window, cx),
             "open_external_history" => self.open_external_history_modal(window, cx),
+            "open_jump_palette" => self.open_jump_palette(window, cx),
+            "open_git_pipelines" => self.open_git_pipelines_modal(window, cx),
+            "open_resource_manager" => self.open_resource_manager_modal(0, cx),
+            "toggle_floating_dashboard" => self.toggle_floating_dashboard(cx),
+            "toggle_keep_awake" => {
+                self.settings.keep_awake_while_agents_run =
+                    !self.settings.keep_awake_while_agents_run;
+                if !self.settings.keep_awake_while_agents_run {
+                    tylos_workspace::set_keep_awake(false);
+                } else if self.agent_running_count > 0 {
+                    tylos_workspace::set_keep_awake(true);
+                }
+                self.sync_shared_settings();
+                let s = self.settings.clone();
+                self.tokio_rt.spawn_blocking(move || {
+                    let _ = save_settings(&s);
+                });
+                self.agent_hub
+                    .update(cx, |hub, cx| hub.update_settings(self.settings.clone(), cx));
+                self.set_notice(
+                    if self.settings.keep_awake_while_agents_run {
+                        "Keep Awake while agents run: ON"
+                    } else {
+                        "Keep Awake while agents run: OFF"
+                    },
+                    false,
+                    cx,
+                );
+                cx.notify();
+            }
+            "toggle_coding_pet" => {
+                self.settings.coding_pet_enabled = !self.settings.coding_pet_enabled;
+                self.sync_shared_settings();
+                let s = self.settings.clone();
+                self.tokio_rt.spawn_blocking(move || {
+                    let _ = save_settings(&s);
+                });
+                self.set_notice(
+                    if self.settings.coding_pet_enabled {
+                        "Status Bar Coding Pet enabled"
+                    } else {
+                        "Status Bar Coding Pet hidden"
+                    },
+                    false,
+                    cx,
+                );
+                cx.notify();
+            }
             "toggle_inline_completions" => {
                 self.settings.inline_completion_enabled = !self.settings.inline_completion_enabled;
                 let _ = save_settings(&self.settings);
@@ -3379,14 +4148,31 @@ impl TylosAppView {
         } else {
             text_muted()
         };
+        let badge_label = if badge_count > 99 {
+            "99+".to_string()
+        } else {
+            badge_count.to_string()
+        };
 
         div()
             .relative()
             .w_full()
-            .h(rems(2.75))
+            .h(rems(2.85))
             .flex()
             .items_center()
             .justify_center()
+            .when(is_active, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(7.))
+                        .bottom(px(7.))
+                        .w(px(2.5))
+                        .rounded_r(px(2.))
+                        .bg(accent()),
+                )
+            })
             .child(
                 div()
                     .rounded(px(7.))
@@ -3412,16 +4198,16 @@ impl TylosAppView {
                     div()
                         .absolute()
                         .right(px(3.))
-                        .bottom(px(3.))
-                        .px_1p5()
+                        .top(px(2.))
+                        .min_w(px(16.))
+                        .px_1()
                         .rounded(px(99.))
-                        .bg(bg_elevated())
-                        .border_1()
-                        .border_color(border_strong())
+                        .bg(accent())
+                        .text_center()
                         .text_size(text_badge())
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(text_primary())
-                        .child(badge_count.to_string()),
+                        .font_weight(gpui_kit::FontWeight::BOLD)
+                        .text_color(bg_canvas())
+                        .child(badge_label),
                 )
             })
     }
@@ -3574,7 +4360,7 @@ impl TylosAppView {
                                     .child("Ctrl+P"),
                             ),
                     )
-                    // Right: Layout Toggles + Mode Switch
+                    // Right: Layout Toggles (with Tooltips) + Segmented [ Editor | Agents ] Switch
                     .child(
                         h_flex()
                             .items_center()
@@ -3582,29 +4368,31 @@ impl TylosAppView {
                             .flex_shrink_0()
                             .child(
                                 h_flex()
+                                    .occlude()
                                     .items_center()
-                                    .gap_1()
+                                    .gap_0p5()
+                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
                                     .child(
-                                        div()
-                                            .id("titlebar-toggle-sidebar")
-                                            .occlude()
-                                            .w(rems(2.))
-                                            .h(rems(1.75))
-                                            .rounded(px(6.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .bg(if sidebar_on {
-                                                bg_elevated()
+                                        Button::new("titlebar-toggle-sidebar")
+                                            .small()
+                                            .with_variant(if sidebar_on {
+                                                gpui_kit::component::button::ButtonVariant::Secondary
                                             } else {
-                                                bg_rail()
+                                                gpui_kit::component::button::ButtonVariant::Ghost
                                             })
-                                            .hover(|s| s.bg(bg_surface()))
-                                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                                window.prevent_default();
-                                                cx.stop_propagation();
-                                            })
+                                            .tooltip("Toggle Primary Side Bar (Ctrl+B)")
+                                            .icon(
+                                                Icon::new(LucideIcon::PanelLeft)
+                                                    .size(icon_md())
+                                                    .text_color(if sidebar_on {
+                                                        text_primary()
+                                                    } else {
+                                                        text_muted()
+                                                    }),
+                                            )
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 if this.dual_mode.agent_hub_active {
                                                     this.exit_agent_hub_to_ide();
@@ -3613,47 +4401,18 @@ impl TylosAppView {
                                                     this.sidebar_visible = !this.sidebar_visible;
                                                 }
                                                 cx.notify();
-                                            }))
-                                            .child(
-                                                Icon::new(LucideIcon::PanelLeft)
-                                                    .size(icon_md())
-                                                    .text_color(if sidebar_on {
-                                                        text_primary()
-                                                    } else {
-                                                        text_muted()
-                                                    }),
-                                            ),
+                                            })),
                                     )
                                     .child(
-                                        div()
-                                            .id("titlebar-toggle-bottom")
-                                            .occlude()
-                                            .w(rems(2.))
-                                            .h(rems(1.75))
-                                            .rounded(px(6.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .bg(if bottom_on {
-                                                bg_elevated()
+                                        Button::new("titlebar-toggle-bottom")
+                                            .small()
+                                            .with_variant(if bottom_on {
+                                                gpui_kit::component::button::ButtonVariant::Secondary
                                             } else {
-                                                bg_rail()
+                                                gpui_kit::component::button::ButtonVariant::Ghost
                                             })
-                                            .hover(|s| s.bg(bg_surface()))
-                                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                                window.prevent_default();
-                                                cx.stop_propagation();
-                                            })
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                if this.dual_mode.agent_hub_active {
-                                                    this.exit_agent_hub_to_ide();
-                                                    this.open_bottom_tab(BottomTab::Terminal, window, cx);
-                                                } else {
-                                                    this.toggle_terminal(window, cx);
-                                                }
-                                            }))
-                                            .child(
+                                            .tooltip("Toggle Terminal & Bottom Panel (Ctrl+J)")
+                                            .icon(
                                                 Icon::new(LucideIcon::PanelBottom)
                                                     .size(icon_md())
                                                     .text_color(if bottom_on {
@@ -3661,25 +4420,34 @@ impl TylosAppView {
                                                     } else {
                                                         text_muted()
                                                     }),
-                                            ),
+                                            )
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                if this.dual_mode.agent_hub_active {
+                                                    this.exit_agent_hub_to_ide();
+                                                    this.open_bottom_tab(BottomTab::Terminal, window, cx);
+                                                } else {
+                                                    this.toggle_terminal(window, cx);
+                                                }
+                                            })),
                                     )
                                     .child(
-                                        div()
-                                            .id("titlebar-toggle-ai")
-                                            .occlude()
-                                            .w(rems(2.))
-                                            .h(rems(1.75))
-                                            .rounded(px(6.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .bg(if ai_on { bg_elevated() } else { bg_rail() })
-                                            .hover(|s| s.bg(bg_surface()))
-                                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                                window.prevent_default();
-                                                cx.stop_propagation();
+                                        Button::new("titlebar-toggle-ai")
+                                            .small()
+                                            .with_variant(if ai_on {
+                                                gpui_kit::component::button::ButtonVariant::Secondary
+                                            } else {
+                                                gpui_kit::component::button::ButtonVariant::Ghost
                                             })
+                                            .tooltip("Toggle AI Chat Drawer (Ctrl+Shift+I)")
+                                            .icon(
+                                                Icon::new(LucideIcon::PanelRight)
+                                                    .size(icon_md())
+                                                    .text_color(if ai_on {
+                                                        text_primary()
+                                                    } else {
+                                                        text_muted()
+                                                    }),
+                                            )
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 if this.dual_mode.agent_hub_active {
                                                     this.exit_agent_hub_to_ide();
@@ -3691,83 +4459,85 @@ impl TylosAppView {
                                                 } else {
                                                     this.toggle_ai_drawer_panel(window, cx);
                                                 }
-                                            }))
-                                            .child(
-                                                Icon::new(LucideIcon::PanelRight)
-                                                    .size(icon_md())
-                                                    .text_color(if ai_on {
-                                                        text_primary()
-                                                    } else {
-                                                        text_muted()
-                                                    }),
-                                            ),
+                                            })),
                                     ),
                             )
                             .child(div().w(px(1.)).h(rems(1.)).bg(border_subtle()))
+                            // Clear Segmented [ Editor | Agents ] Switch
                             .child(
                                 h_flex()
-                                    .id("titlebar-mission-control")
                                     .occlude()
-                                    .h(rems(1.75))
-                                    .px_2p5()
-                                    .gap_1p5()
-                                    .rounded(px(6.))
-                                    .bg(if hub_active {
-                                        bg_elevated()
-                                    } else {
-                                        bg_rail()
-                                    })
-                                    .hover(|s| s.bg(bg_surface()))
-                                    .items_center()
-                                    .cursor_pointer()
+                                    .p(px(2.))
+                                    .gap_0p5()
+                                    .rounded(px(7.))
+                                    .bg(bg_canvas())
+                                    .border_1()
+                                    .border_color(border_subtle())
                                     .on_mouse_down(MouseButton::Left, |_, window, cx| {
                                         window.prevent_default();
                                         cx.stop_propagation();
                                     })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_agent_hub_mode(window, cx);
-                                    }))
                                     .child(
-                                        Icon::new(LucideIcon::Bot)
-                                            .size(icon_sm())
-                                            .text_color(if hub_active {
-                                                text_primary()
-                                            } else if self.agent_attention_count > 0 {
-                                                warning()
-                                            } else if self.agent_running_count > 0 {
-                                                accent()
+                                        Button::new("titlebar-mode-editor")
+                                            .small()
+                                            .with_variant(if !hub_active {
+                                                gpui_kit::component::button::ButtonVariant::Secondary
                                             } else {
-                                                text_muted()
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(text_meta())
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(if hub_active {
-                                                text_primary()
-                                            } else {
-                                                text_secondary()
+                                                gpui_kit::component::button::ButtonVariant::Ghost
                                             })
-                                            .child(if hub_active {
-                                                "Editor"
-                                            } else {
-                                                "Agents"
-                                            }),
+                                            .tooltip("Code Editor Workspace (Ctrl+Shift+A)")
+                                            .icon(
+                                                Icon::new(LucideIcon::Code)
+                                                    .size(icon_xs())
+                                                    .text_color(if !hub_active {
+                                                        text_primary()
+                                                    } else {
+                                                        text_muted()
+                                                    }),
+                                            )
+                                            .label("Editor")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if this.dual_mode.agent_hub_active {
+                                                    this.exit_agent_hub_to_ide();
+                                                    cx.notify();
+                                                }
+                                            })),
                                     )
-                                    .when(self.agent_attention_count > 0 || self.agent_running_count > 0, |el| {
-                                        el.child(
-                                            div()
-                                                .w(px(7.))
-                                                .h(px(7.))
-                                                .rounded(px(99.))
-                                                .bg(if self.agent_attention_count > 0 {
-                                                    warning()
-                                                } else {
-                                                    accent()
-                                                }),
-                                        )
-                                    }),
+                                    .child(
+                                        Button::new("titlebar-mode-agents")
+                                            .small()
+                                            .with_variant(if hub_active {
+                                                gpui_kit::component::button::ButtonVariant::Secondary
+                                            } else {
+                                                gpui_kit::component::button::ButtonVariant::Ghost
+                                            })
+                                            .tooltip("Agents Mission Control (Ctrl+Shift+A)")
+                                            .icon(
+                                                Icon::new(LucideIcon::Bot)
+                                                    .size(icon_xs())
+                                                    .text_color(if self.agent_attention_count > 0 {
+                                                        warning()
+                                                    } else if self.agent_running_count > 0 {
+                                                        accent()
+                                                    } else if hub_active {
+                                                        text_primary()
+                                                    } else {
+                                                        text_muted()
+                                                    }),
+                                            )
+                                            .label(if self.agent_attention_count > 0 {
+                                                format!("Agents ({})", self.agent_attention_count)
+                                            } else if self.agent_running_count > 0 {
+                                                format!("Agents · {}", self.agent_running_count)
+                                            } else {
+                                                "Agents".to_string()
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                if !this.dual_mode.agent_hub_active {
+                                                    this.toggle_agent_hub_mode(window, cx);
+                                                }
+                                            })),
+                                    ),
                             ),
                     ),
             )
@@ -3837,6 +4607,26 @@ impl TylosAppView {
                                                 .bg(text_secondary()),
                                         )
                                     })
+                                    .on_mouse_down(
+                                        MouseButton::Middle,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.request_close_tab(ix, EditorPane::Primary, cx);
+                                        }),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_context_menu(
+                                                ev.position,
+                                                crate::state::ContextMenuTarget::EditorTab {
+                                                    tab_index: ix,
+                                                },
+                                                cx,
+                                            );
+                                        }),
+                                    )
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.assign_tab_to_focused_pane(ix);
                                         this.persist_open_tabs_session();
@@ -3929,8 +4719,19 @@ impl TylosAppView {
             )
     }
 
+    fn maybe_refresh_blame_for_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((Some(file_path), _, state)) = self.focused_editor_context() else {
+            return;
+        };
+        let cur_line = state.read(cx).cursor_position().line;
+        if self.last_blame_cursor.as_ref() != Some(&(file_path.clone(), cur_line)) {
+            self.last_blame_cursor = Some((file_path, cur_line));
+            self.refresh_current_line_blame(window, cx);
+        }
+    }
+
     fn render_pane_content(
-        &self,
+        &mut self,
         tab_ix_opt: Option<usize>,
         pane: EditorPane,
         cx: &mut Context<Self>,
@@ -3938,9 +4739,9 @@ impl TylosAppView {
         let Some(active_ix) = tab_ix_opt else {
             return self.render_welcome_canvas(cx).into_any_element();
         };
-        let Some(tab) = self.tabs.get(active_ix) else {
+        if active_ix >= self.tabs.len() {
             return self.render_welcome_canvas(cx).into_any_element();
-        };
+        }
 
         let pane_focused = self.active_pane == pane;
         let id_tag = match pane {
@@ -3948,13 +4749,58 @@ impl TylosAppView {
             EditorPane::Secondary => "p2",
         };
 
+        // Pre-update Markdown preview cache if an active markdown editor tab has preview enabled.
+        let mut md_preview_entity: Option<Entity<TextViewState>> = None;
+        if let OpenTab::Editor {
+            id,
+            language,
+            state,
+            lsp_change_seq,
+            ..
+        } = &self.tabs[active_ix]
+        {
+            let tab_id = *id;
+            let is_md = *language == "markdown";
+            if is_md && self.markdown_preview_tabs.contains(&tab_id) {
+                let seq = *lsp_change_seq;
+                let needs_rebuild = self
+                    .markdown_preview_cache
+                    .get(&tab_id)
+                    .is_none_or(|(cached_seq, _)| *cached_seq != seq);
+                if needs_rebuild {
+                    let md_src = state.read(cx).value().to_string();
+                    let tv = cx.new(|cx| TextViewState::markdown(&md_src, cx));
+                    self.markdown_preview_cache.insert(tab_id, (seq, tv.clone()));
+                    md_preview_entity = Some(tv);
+                } else if let Some((_, tv)) = self.markdown_preview_cache.get(&tab_id) {
+                    md_preview_entity = Some(tv.clone());
+                }
+            }
+        }
+
+        let tab = &self.tabs[active_ix];
+
         match tab {
             OpenTab::Editor {
+                id,
                 path,
+                language,
                 state,
                 externally_modified,
                 ..
             } => {
+                let tab_id = *id;
+                let is_markdown = *language == "markdown";
+                let md_preview_on = self.markdown_preview_tabs.contains(&tab_id);
+                let csv_delim: Option<char> = path
+                    .as_ref()
+                    .and_then(|p| p.extension().and_then(|e| e.to_str()))
+                    .and_then(|ext| match ext.to_ascii_lowercase().as_str() {
+                        "csv" => Some(','),
+                        "tsv" => Some('\t'),
+                        _ => None,
+                    });
+                let csv_table_on = csv_delim.is_some() && self.csv_table_tabs.contains(&tab_id);
                 let rel_breadcrumb = path
                     .as_ref()
                     .map(|p| self.compute_relative_path(p))
@@ -3965,6 +4811,47 @@ impl TylosAppView {
                 let ext_mod = *externally_modified;
                 let ext_path_opt = path.clone();
 
+                // Build clickable ancestor folder segments for interactive breadcrumbs.
+                let mut crumb_segments: Vec<(String, Option<PathBuf>)> = Vec::new();
+                if let Some(full_p) = path {
+                    let parts: Vec<&str> = rel_breadcrumb
+                        .split('/')
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let n = parts.len();
+                    for (ix_seg, seg) in parts.iter().enumerate() {
+                        let levels_up = n.saturating_sub(1 + ix_seg);
+                        let mut target = full_p.clone();
+                        for _ in 0..levels_up {
+                            if let Some(parent) = target.parent() {
+                                target = parent.to_path_buf();
+                            }
+                        }
+                        crumb_segments.push((
+                            (*seg).to_string(),
+                            if levels_up > 0 { Some(target) } else { None },
+                        ));
+                    }
+                } else {
+                    crumb_segments.push((rel_breadcrumb.clone(), None));
+                }
+
+                // Compute enclosing symbol for the cursor line (fast single-file outline scan).
+                let enclosing_symbol: Option<String> = path.as_ref().and_then(|p| {
+                    let ed_ref = state.read(cx);
+                    let cur_line_1 = ed_ref.cursor_position().line as usize + 1;
+                    let text_len = ed_ref.text().len();
+                    if text_len == 0 || text_len > 256 * 1024 {
+                        return None;
+                    }
+                    let src = ed_ref.value().to_string();
+                    let syms = tylos_search::extract_document_symbols(p, &rel_breadcrumb, &src);
+                    syms.into_iter()
+                        .filter(|s| s.line <= cur_line_1)
+                        .max_by_key(|s| s.line)
+                        .map(|s| format!("{} {}", s.kind.label(), s.name))
+                });
+
                 v_flex()
                     .id(("editor-pane", pane as usize))
                     .flex_1()
@@ -3973,14 +4860,23 @@ impl TylosAppView {
                     .bg(bg_canvas())
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
+                        cx.listener(move |this, _, window, cx| {
                             if this.active_pane != pane {
                                 this.active_pane = pane;
                                 cx.notify();
                             }
+                            this.maybe_refresh_blame_for_cursor(window, cx);
                         }),
                     )
-                    // Breadcrumbs + Git Blame strip
+                    .on_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                        if matches!(
+                            ev.keystroke.key.as_str(),
+                            "up" | "down" | "pageup" | "pagedown" | "home" | "end" | "enter"
+                        ) {
+                            this.maybe_refresh_blame_for_cursor(window, cx);
+                        }
+                    }))
+                    // Interactive Breadcrumbs + Enclosing Symbol + Markdown Preview Toggle + Git Blame strip
                     .child(
                         h_flex()
                             .h(rems(1.875))
@@ -3992,25 +4888,170 @@ impl TylosAppView {
                             .justify_between()
                             .gap_2()
                             .child(
-                                div()
-                                    .text_size(text_meta())
-                                    .text_color(if pane_focused {
-                                        text_secondary()
-                                    } else {
-                                        text_muted()
-                                    })
-                                    .truncate()
-                                    .child(SharedString::from(rel_breadcrumb.replace('/', " › "))),
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .children(crumb_segments.into_iter().enumerate().map(
+                                        |(cix, (seg_lbl, dir_opt))| {
+                                            let is_dir = dir_opt.is_some();
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .flex_shrink_0()
+                                                .when(cix > 0, |r| {
+                                                    r.child(
+                                                        div()
+                                                            .text_size(text_meta())
+                                                            .text_color(text_muted())
+                                                            .child("›"),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .id((
+                                                            SharedString::from(format!(
+                                                                "crumb-{id_tag}-{cix}"
+                                                            )),
+                                                            active_ix,
+                                                        ))
+                                                        .px_1()
+                                                        .rounded(px(3.))
+                                                        .text_size(text_meta())
+                                                        .text_color(if pane_focused {
+                                                            text_secondary()
+                                                        } else {
+                                                            text_muted()
+                                                        })
+                                                        .when(is_dir, |d| {
+                                                            d.cursor_pointer()
+                                                                .hover(|s| {
+                                                                    s.bg(bg_elevated())
+                                                                        .text_color(text_primary())
+                                                                })
+                                                        })
+                                                        .when_some(dir_opt, |d, dir_p| {
+                                                            d.on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.active_panel =
+                                                                        SidebarPanel::Explorer;
+                                                                    this.sidebar_visible = true;
+                                                                    let mut cur =
+                                                                        Some(dir_p.as_path());
+                                                                    while let Some(anc) = cur {
+                                                                        this.expanded_dirs.insert(
+                                                                            anc.to_path_buf(),
+                                                                        );
+                                                                        cur = anc.parent();
+                                                                    }
+                                                                    this.explorer_selected_path =
+                                                                        Some(dir_p.clone());
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                        })
+                                                        .child(SharedString::from(seg_lbl)),
+                                                )
+                                        },
+                                    ))
+                                    .when_some(enclosing_symbol, |row, sym_lbl| {
+                                        row.child(
+                                            div()
+                                                .text_size(text_meta())
+                                                .text_color(text_muted())
+                                                .child("›"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id((
+                                                    SharedString::from(format!(
+                                                        "crumb-sym-{id_tag}"
+                                                    )),
+                                                    active_ix,
+                                                ))
+                                                .px_1p5()
+                                                .rounded(px(3.))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(bg_elevated()))
+                                                .font_family(mono_font_family())
+                                                .text_size(text_meta())
+                                                .text_color(accent())
+                                                .truncate()
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.open_symbol_overlay(false, window, cx);
+                                                }))
+                                                .child(SharedString::from(sym_lbl)),
+                                        )
+                                    }),
                             )
-                            .when_some(blame_text, |el, bt| {
-                                el.child(
-                                    div()
-                                        .text_size(text_meta())
-                                        .text_color(text_muted())
-                                        .truncate()
-                                        .child(SharedString::from(bt)),
-                                )
-                            }),
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .when(is_markdown, |row| {
+                                        row.child(
+                                            Button::new((
+                                                SharedString::from(format!("md-prev-{id_tag}")),
+                                                active_ix,
+                                            ))
+                                            .small()
+                                            .with_variant(if md_preview_on {
+                                                gpui_kit::component::button::ButtonVariant::Primary
+                                            } else {
+                                                gpui_kit::component::button::ButtonVariant::Ghost
+                                            })
+                                            .icon(LucideIcon::Eye)
+                                            .label(if md_preview_on {
+                                                "Hide Preview"
+                                            } else {
+                                                "Preview"
+                                            })
+                                            .tooltip("Toggle side-by-side Markdown preview")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if !this.markdown_preview_tabs.remove(&tab_id) {
+                                                    this.markdown_preview_tabs.insert(tab_id);
+                                                }
+                                                cx.notify();
+                                            })),
+                                        )
+                                    })
+                                    .when(csv_delim.is_some(), |row| {
+                                        row.child(
+                                            Button::new((
+                                                SharedString::from(format!("csv-tbl-{id_tag}")),
+                                                active_ix,
+                                            ))
+                                            .small()
+                                            .with_variant(if csv_table_on {
+                                                gpui_kit::component::button::ButtonVariant::Primary
+                                            } else {
+                                                gpui_kit::component::button::ButtonVariant::Ghost
+                                            })
+                                            .icon(LucideIcon::Columns2)
+                                            .label(if csv_table_on { "Raw Text" } else { "Table View" })
+                                            .tooltip("Toggle paginated CSV/TSV Table View")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if !this.csv_table_tabs.remove(&tab_id) {
+                                                    this.csv_table_tabs.insert(tab_id);
+                                                }
+                                                cx.notify();
+                                            })),
+                                        )
+                                    })
+                                    .when_some(blame_text, |el, bt| {
+                                        el.child(
+                                            div()
+                                                .max_w(px(260.))
+                                                .text_size(text_meta())
+                                                .text_color(text_muted())
+                                                .truncate()
+                                                .child(SharedString::from(bt)),
+                                        )
+                                    }),
+                            ),
                     )
                     // External modification conflict banner
                     .when(ext_mod, |el| {
@@ -4107,7 +5148,7 @@ impl TylosAppView {
                     })
                     .child({
                         let st_for_menu = state.clone();
-                        Editor::new(state)
+                        let editor_el = Editor::new(state)
                             .h_full()
                             .w_full()
                             .bordered(false)
@@ -4127,7 +5168,41 @@ impl TylosAppView {
                                     .menu("AI: Write Tests", Box::new(WriteTestsForSelection))
                                     .separator();
                                 default_context_menu(menu, caps)
-                            })
+                            });
+
+                        if let Some(delim) = csv_delim
+                            && csv_table_on
+                        {
+                            let raw_csv = state.read(cx).value().to_string();
+                            self.render_csv_table_view(tab_id, &raw_csv, delim, cx)
+                                .into_any_element()
+                        } else if let Some(tv_state) = md_preview_entity {
+                            h_flex()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .child(div().flex_1().min_w_0().h_full().child(editor_el))
+                                .child(div().w(px(1.)).h_full().bg(border_subtle()))
+                                .child(
+                                    div()
+                                        .id((
+                                            SharedString::from(format!("md-preview-scroll-{id_tag}")),
+                                            active_ix,
+                                        ))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h_full()
+                                        .overflow_y_scrollbar()
+                                        .p_5()
+                                        .bg(bg_canvas())
+                                        .text_size(text_body())
+                                        .text_color(text_primary())
+                                        .child(TextView::new(&tv_state).selectable(true)),
+                                )
+                                .into_any_element()
+                        } else {
+                            editor_el.into_any_element()
+                        }
                     })
                     .into_any_element()
             }
@@ -4436,10 +5511,147 @@ impl TylosAppView {
                     )
                     .into_any_element()
             }
+
+            OpenTab::Image {
+                path,
+                title,
+                dimensions,
+                size_bytes,
+                ..
+            } => {
+                let img_path = path.clone();
+                let open_path = path.clone();
+                let rel_path = self.compute_relative_path(path);
+                let size_label = if *size_bytes >= 1024 * 1024 {
+                    format!("{:.2} MB", *size_bytes as f64 / (1024.0 * 1024.0))
+                } else {
+                    format!("{:.1} KB", (*size_bytes as f64 / 1024.0).max(0.1))
+                };
+                let dim_label = dimensions
+                    .map(|(w, h)| format!("{w} × {h} px · {size_label}"))
+                    .unwrap_or(size_label);
+
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .bg(bg_canvas())
+                    .child(
+                        h_flex()
+                            .px_3()
+                            .py_1p5()
+                            .gap_2()
+                            .items_center()
+                            .justify_between()
+                            .bg(bg_surface())
+                            .border_b_1()
+                            .border_color(border_subtle())
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(text_body())
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(text_primary())
+                                            .truncate()
+                                            .child(SharedString::from(title.clone())),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(text_meta())
+                                            .text_color(text_muted())
+                                            .truncate()
+                                            .child(SharedString::from(rel_path)),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(4.))
+                                            .bg(bg_elevated())
+                                            .font_family(mono_font_family())
+                                            .text_size(text_meta())
+                                            .text_color(text_secondary())
+                                            .child(SharedString::from(dim_label)),
+                                    )
+                                    .child(
+                                        Button::new((
+                                            SharedString::from(format!("img-open-ext-{id_tag}")),
+                                            active_ix,
+                                        ))
+                                        .secondary()
+                                        .small()
+                                        .icon(LucideIcon::ExternalLink)
+                                        .label("Open External")
+                                        .on_click(move |_, _, _| {
+                                            #[cfg(windows)]
+                                            {
+                                                let _ = std::process::Command::new("cmd.exe")
+                                                    .args(["/C", "start", ""])
+                                                    .arg(&open_path)
+                                                    .spawn();
+                                            }
+                                            #[cfg(target_os = "macos")]
+                                            {
+                                                let _ = std::process::Command::new("open")
+                                                    .arg(&open_path)
+                                                    .spawn();
+                                            }
+                                            #[cfg(all(unix, not(target_os = "macos")))]
+                                            {
+                                                let _ = std::process::Command::new("xdg-open")
+                                                    .arg(&open_path)
+                                                    .spawn();
+                                            }
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id((
+                                SharedString::from(format!("img-viewer-body-{id_tag}")),
+                                active_ix,
+                            ))
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scrollbar()
+                            .p_6()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .p_3()
+                                    .rounded(px(8.))
+                                    .bg(bg_surface())
+                                    .border_1()
+                                    .border_color(border_subtle())
+                                    .shadow_md()
+                                    .child(
+                                        gpui_kit::img(img_path)
+                                            .max_w(px(1080.))
+                                            .max_h(px(720.))
+                                            .object_fit(gpui_kit::ObjectFit::Contain),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            }
         }
     }
 
-    fn render_active_workspace_area(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_active_workspace_area(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(split_ix) = self.split_tab {
             h_resizable("tylos-editor-split")
                 .child(
@@ -4468,6 +5680,36 @@ impl TylosAppView {
 
     fn render_welcome_canvas(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let recents: Vec<_> = self.session.recent_workspaces.iter().take(6).cloned().collect();
+        let ready_agent_names: Vec<String> = {
+            let hub = self.agent_hub.read(cx);
+            let chat = hub.chat_view.read(cx);
+            let mut seen = HashSet::new();
+            let mut names = Vec::new();
+            for p in &chat.profiles {
+                if p.availability.available {
+                    let (clean, _) = crate::agent_chat::format_profile_display(
+                        &p.profile.name,
+                        p.profile.tier.label(),
+                    );
+                    if seen.insert(clean.clone()) {
+                        names.push(clean);
+                    }
+                }
+            }
+            names
+        };
+        let has_ready_agents = !ready_agent_names.is_empty();
+        let ready_summary = if ready_agent_names.is_empty() {
+            "No AI coding CLI or API provider configured yet — connect an account in 1 click.".to_string()
+        } else {
+            let preview: Vec<_> = ready_agent_names.iter().take(4).cloned().collect();
+            let extra = ready_agent_names.len().saturating_sub(preview.len());
+            if extra > 0 {
+                format!("Ready AI agents: {} +{extra} more", preview.join(" · "))
+            } else {
+                format!("Ready AI agents: {}", preview.join(" · "))
+            }
+        };
 
         let action_item = |id: &'static str,
                            icon: LucideIcon,
@@ -4517,6 +5759,9 @@ impl TylosAppView {
         let listener_hub = cx.listener(|this, _, window, cx| {
             this.toggle_agent_hub_mode(window, cx);
         });
+        let listener_import = cx.listener(|this, _, window, cx| {
+            this.open_external_history_modal(window, cx);
+        });
 
         v_flex()
             .flex_1()
@@ -4528,28 +5773,99 @@ impl TylosAppView {
             .child(
                 v_flex()
                     .w_full()
-                    .max_w(rems(42.))
-                    .gap_6()
-                    // Quiet Brand Wordmark (Zed / Cursor style)
+                    .max_w(rems(46.))
+                    .gap_5()
+                    // Quiet Brand Wordmark + Live AI Readiness Strip
                     .child(
-                        h_flex()
-                            .items_center()
-                            .gap_3()
+                        v_flex()
+                            .gap_2()
                             .child(
-                                gpui_kit::img(tylos_logo_image())
-                                    .w(rems(2.))
-                                    .h(rems(2.))
-                                    .rounded(px(7.)),
+                                h_flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        gpui_kit::img(tylos_logo_image())
+                                            .w(rems(2.))
+                                            .h(rems(2.))
+                                            .rounded(px(7.)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(text_display())
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(text_primary())
+                                            .child("Tylos"),
+                                    ),
                             )
+                            // First-Run Instant Wow Strip: surfaces detected CLIs & 1-click Accounts/Import
                             .child(
-                                div()
-                                    .text_size(text_display())
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(text_primary())
-                                    .child("Tylos"),
+                                h_flex()
+                                    .w_full()
+                                    .px_3()
+                                    .py_2()
+                                    .gap_2p5()
+                                    .rounded(radius_md())
+                                    .bg(bg_surface())
+                                    .border_1()
+                                    .border_color(if has_ready_agents {
+                                        border_subtle()
+                                    } else {
+                                        warning()
+                                    })
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(
+                                                div()
+                                                    .w(px(7.))
+                                                    .h(px(7.))
+                                                    .rounded(px(99.))
+                                                    .flex_shrink_0()
+                                                    .bg(if has_ready_agents {
+                                                        success()
+                                                    } else {
+                                                        warning()
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(text_meta())
+                                                    .text_color(text_secondary())
+                                                    .truncate()
+                                                    .child(SharedString::from(ready_summary)),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .flex_shrink_0()
+                                            .child(
+                                                Button::new("welcome-accounts-cta")
+                                                    .small()
+                                                    .with_variant(if has_ready_agents {
+                                                        gpui_kit::component::button::ButtonVariant::Secondary
+                                                    } else {
+                                                        gpui_kit::component::button::ButtonVariant::Primary
+                                                    })
+                                                    .icon(LucideIcon::Gauge)
+                                                    .label(if has_ready_agents {
+                                                        "Accounts & Quota"
+                                                    } else {
+                                                        "Connect AI"
+                                                    })
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.open_agent_accounts_modal(None, window, cx);
+                                                    })),
+                                            ),
+                                    ),
                             ),
                     )
-                    // Compact Inline Action Bar (replaces 4-card icon grid)
+                    // Compact Inline Action Bar (including 1-click Cross-IDE History Import)
                     .child(
                         h_flex()
                             .w_full()
@@ -4582,6 +5898,13 @@ impl TylosAppView {
                                 "Agents",
                                 "Ctrl+Shift+A",
                                 Box::new(listener_hub),
+                            ))
+                            .child(action_item(
+                                "welcome-import-history",
+                                LucideIcon::Clock,
+                                "Import AI chats",
+                                "Ctrl+Alt+H",
+                                Box::new(listener_import),
                             )),
                     )
                     // Lower 2-column grid: Recent + Shortcuts
@@ -4761,6 +6084,13 @@ impl TylosAppView {
                 "DIFF".to_string(),
                 "LF",
             ),
+            Some(OpenTab::Image { dimensions, .. }) => (
+                dimensions
+                    .map(|(w, h)| format!("{w}×{h}"))
+                    .unwrap_or_else(|| "Image".to_string()),
+                "IMAGE".to_string(),
+                "BIN",
+            ),
             None => (String::new(), String::new(), "UTF-8"),
         };
 
@@ -4846,6 +6176,66 @@ impl TylosAppView {
                             .child(Icon::new(LucideIcon::GitBranch).size(icon_sm()))
                             .child(SharedString::from(branch_label)),
                     )
+                    .when(!self.repos.is_empty(), |el| {
+                        let primary_pipe = self
+                            .pipelines_snapshot
+                            .as_ref()
+                            .and_then(|s| s.primary_pipeline());
+                        let (dot_col, ci_label) = match primary_pipe {
+                            Some(p) => (
+                                crate::pipelines_modal::pipeline_status_color(p.status),
+                                match p.status {
+                                    tylos_git::PipelineStatus::Running => {
+                                        format!("CI ● {} running", p.display_number())
+                                    }
+                                    tylos_git::PipelineStatus::Pending => {
+                                        format!("CI … {} pending", p.display_number())
+                                    }
+                                    tylos_git::PipelineStatus::Passed => {
+                                        format!("CI ✓ {}", p.display_number())
+                                    }
+                                    tylos_git::PipelineStatus::Warning => {
+                                        format!("CI ! {}", p.display_number())
+                                    }
+                                    tylos_git::PipelineStatus::Failed => {
+                                        format!("CI ✕ {}", p.display_number())
+                                    }
+                                    _ => format!("CI {}", p.display_number()),
+                                },
+                            ),
+                            None => (text_muted(), "CI Pipelines".to_string()),
+                        };
+                        el.child(
+                            h_flex()
+                                .id("status-ci-pipeline-btn")
+                                .gap_1p5()
+                                .items_center()
+                                .cursor_pointer()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(4.))
+                                .hover(|s| s.bg(bg_elevated()).text_color(text_primary()))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_git_pipelines_modal(window, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .w(px(6.))
+                                        .h(px(6.))
+                                        .rounded(px(99.))
+                                        .bg(dot_col),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(if primary_pipe.is_some() {
+                                            dot_col
+                                        } else {
+                                            text_secondary()
+                                        })
+                                        .child(SharedString::from(ci_label)),
+                                ),
+                        )
+                    })
                     .child(
                         h_flex()
                             .id("status-problems-btn")
@@ -4948,10 +6338,48 @@ impl TylosAppView {
                     .when_some(self.status_notice.as_ref(), |el, (msg, is_err)| {
                         el.child(
                             div()
+                                .max_w(px(360.))
+                                .whitespace_nowrap()
                                 .text_color(if *is_err { danger() } else { success() })
                                 .truncate()
                                 .child(SharedString::from(msg.clone())),
                         )
+                    })
+                    .when(self.status_notice.is_none(), |el| {
+                        el.when_some(self.active_contextual_tip(), |el2, (tip_id, tip_msg)| {
+                            el2.child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(4.))
+                                    .bg(bg_surface())
+                                    .border_1()
+                                    .border_color(border_subtle())
+                                    .child(
+                                        div()
+                                            .max_w(px(300.))
+                                            .text_size(text_badge())
+                                            .text_color(text_muted())
+                                            .truncate()
+                                            .child(tip_msg),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("status-tip-dismiss")
+                                            .px_1()
+                                            .cursor_pointer()
+                                            .text_size(text_badge())
+                                            .text_color(text_muted())
+                                            .hover(|s| s.text_color(text_primary()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.dismiss_feature_tip(tip_id, cx);
+                                            }))
+                                            .child("×"),
+                                    ),
+                            )
+                        })
                     }),
             )
             .child({
@@ -4996,23 +6424,103 @@ impl TylosAppView {
                 };
 
                 h_flex()
-                    .gap_3()
+                    .gap_2()
                     .items_center()
                     .text_color(text_muted())
+                    .when(!self.resource_snapshot.ports.is_empty(), |el| {
+                        let first_port = self.resource_snapshot.ports[0].port;
+                        let extra = self.resource_snapshot.ports.len().saturating_sub(1);
+                        let label = if extra > 0 {
+                            format!(":{first_port} +{extra}")
+                        } else {
+                            format!(":{first_port}")
+                        };
+                        el.child(
+                            Button::new("status-ports-pill")
+                                .ghost()
+                                .small()
+                                .tooltip("Listening localhost dev servers — click to inspect or open (Ctrl+Alt+M)")
+                                .label(SharedString::from(label))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_resource_manager_modal(0, cx);
+                                })),
+                        )
+                    })
                     .child(
-                        h_flex()
-                            .id("status-fim-pill")
-                            .gap_1()
-                            .items_center()
-                            .cursor_pointer()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded(px(4.))
-                            .hover(|s| s.bg(bg_elevated()).text_color(text_primary()))
-                            .text_color(if self.settings.inline_completion_enabled {
-                                success()
+                        Button::new("status-resources-pill")
+                            .ghost()
+                            .small()
+                            .tooltip("Resource Manager, RAM/Disk & Worktree Cleanup (Ctrl+Alt+M)")
+                            .icon(
+                                Icon::new(LucideIcon::Cpu)
+                                    .size(icon_sm())
+                                    .text_color(if self.resource_snapshot.disk_low_warning {
+                                        danger()
+                                    } else {
+                                        text_muted()
+                                    }),
+                            )
+                            .label(SharedString::from(if self.resource_snapshot.disk_low_warning {
+                                format!("Low Disk {}GB", self.resource_snapshot.disk_free_gb)
+                            } else if self.resource_snapshot.total_memory_mb > 0 {
+                                format!(
+                                    "{:.0}GB",
+                                    self.resource_snapshot.used_memory_mb as f64 / 1024.0
+                                )
                             } else {
-                                text_muted()
+                                "Sys".to_string()
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let tab = if this.resource_snapshot.disk_low_warning { 1 } else { 0 };
+                                this.open_resource_manager_modal(tab, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("status-awake-pill")
+                            .ghost()
+                            .small()
+                            .tooltip(if self.settings.keep_awake_while_agents_run {
+                                "Keep Awake while agents run: ON (click to toggle)"
+                            } else {
+                                "Keep Awake while agents run: OFF (click to enable)"
+                            })
+                            .label(if tylos_workspace::is_keep_awake_active() {
+                                "Awake●"
+                            } else if self.settings.keep_awake_while_agents_run {
+                                "Awake"
+                            } else {
+                                "Sleep OK"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.execute_palette_command("toggle_keep_awake", window, cx);
+                            })),
+                    )
+                    .when(self.settings.coding_pet_enabled, |el| {
+                        let (face, tip) = self.coding_pet_face();
+                        el.child(
+                            Button::new("status-pet-pill")
+                                .ghost()
+                                .small()
+                                .tooltip(tip)
+                                .label(face)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_floating_dashboard(cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("status-fim-pill")
+                            .ghost()
+                            .small()
+                            .tooltip(if self.settings.inline_completion_enabled {
+                                "Tab AI inline ghost-text completions: ON (click to toggle)"
+                            } else {
+                                "Tab AI inline ghost-text completions: OFF (click to enable)"
+                            })
+                            .label(if self.settings.inline_completion_enabled {
+                                "Tab AI"
+                            } else {
+                                "Tab AI off"
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.settings.inline_completion_enabled =
@@ -5024,55 +6532,30 @@ impl TylosAppView {
                                     this.settings_tab = crate::state::SettingsTab::Providers;
                                     this.overlay = OverlayMode::Settings;
                                     this.set_notice(
-                                        "Tab FIM enabled — add a Coding Provider to start completions",
+                                        "Tab AI enabled — add a Coding Provider to start inline completions",
                                         false,
                                         cx,
                                     );
                                 } else {
                                     this.set_notice(
                                         if enabled {
-                                            "Tab FIM Ghost-Text enabled"
+                                            "Tab AI inline completions enabled"
                                         } else {
-                                            "Tab FIM Ghost-Text disabled"
+                                            "Tab AI inline completions disabled"
                                         },
                                         false,
                                         cx,
                                     );
                                 }
                                 cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .w(px(6.))
-                                    .h(px(6.))
-                                    .rounded(px(99.))
-                                    .bg(if self.settings.inline_completion_enabled {
-                                        success()
-                                    } else {
-                                        text_muted()
-                                    }),
-                            )
-                            .child(if self.settings.inline_completion_enabled {
-                                "FIM"
-                            } else {
-                                "FIM off"
-                            }),
+                            })),
                     )
                     .child(
-                        h_flex()
-                            .id("status-quota-pill")
-                            .gap_1()
-                            .items_center()
-                            .cursor_pointer()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded(px(4.))
-                            .hover(|s| s.bg(bg_elevated()).text_color(text_primary()))
-                            .text_color(quota_color)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_agent_accounts_modal(quota_provider, window, cx);
-                            }))
-                            .child(
+                        Button::new("status-quota-pill")
+                            .ghost()
+                            .small()
+                            .tooltip("Open Agent Accounts & Live Token Quota")
+                            .icon(
                                 Icon::new(
                                     if quota_snap.as_ref().is_some_and(|s| s.all_models_exhausted())
                                     {
@@ -5081,38 +6564,93 @@ impl TylosAppView {
                                         LucideIcon::Gauge
                                     },
                                 )
-                                .size(icon_sm()),
+                                .size(icon_sm())
+                                .text_color(quota_color),
                             )
-                            .child(SharedString::from(quota_label)),
+                            .label(SharedString::from(quota_label))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_agent_accounts_modal(quota_provider, window, cx);
+                            })),
                     )
                     .child(
-                        h_flex()
-                            .id("status-ui-scale-pill")
-                            .gap_1()
-                            .items_center()
-                            .cursor_pointer()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded(px(4.))
-                            .hover(|s| s.bg(bg_elevated()).text_color(text_primary()))
-                            .text_color(text_secondary())
+                        Button::new("status-ui-scale-pill")
+                            .ghost()
+                            .small()
+                            .tooltip("Interface Scale (Ctrl+= / Ctrl+- / Ctrl+0) — click to adjust")
+                            .label(SharedString::from(format!(
+                                "{:.0}%",
+                                self.settings.clamped_ui_scale() * 100.0
+                            )))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.settings_tab = crate::state::SettingsTab::General;
                                 this.open_settings_modal(window, cx);
-                            }))
-                            .child(SharedString::from(format!(
-                                "{:.0}%",
-                                self.settings.clamped_ui_scale() * 100.0
-                            ))),
+                            })),
                     )
                     .when(!cursor_label.is_empty(), |el| {
-                        el.child(SharedString::from(cursor_label))
+                        el.child(
+                            Button::new("status-cursor-pill")
+                                .ghost()
+                                .small()
+                                .tooltip("Go to Line / Column (Ctrl+G)")
+                                .label(SharedString::from(cursor_label))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_goto_line_modal(window, cx);
+                                })),
+                        )
                     })
-                    .child(SharedString::from(indent_label))
+                    .child(
+                        Button::new("status-indent-pill")
+                            .ghost()
+                            .small()
+                            .tooltip("Click to toggle Spaces / Tabs indentation")
+                            .label(SharedString::from(indent_label))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.hard_tabs = !this.settings.hard_tabs;
+                                let _ = save_settings(&this.settings);
+                                this.apply_editor_settings_to_open_tabs(cx);
+                                this.set_notice(
+                                    if this.settings.hard_tabs {
+                                        format!("Indentation: Tabs ({})", this.settings.tab_size)
+                                    } else {
+                                        format!("Indentation: Spaces ({})", this.settings.tab_size)
+                                    },
+                                    false,
+                                    cx,
+                                );
+                            })),
+                    )
                     .when(!lang_label.is_empty(), |el| {
                         el.child(SharedString::from(lang_label))
                     })
-                    .child(eol_label)
+                    .child(
+                        Button::new("status-eol-pill")
+                            .ghost()
+                            .small()
+                            .tooltip("Click to switch active file line ending (LF / CRLF)")
+                            .label(eol_label)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(ix) = this.focused_tab_index()
+                                    && let Some(OpenTab::Editor {
+                                        line_ending,
+                                        is_dirty,
+                                        ..
+                                    }) = this.tabs.get_mut(ix)
+                                {
+                                    *line_ending = match *line_ending {
+                                        tylos_editor::LineEnding::Lf => tylos_editor::LineEnding::Crlf,
+                                        tylos_editor::LineEnding::Crlf => tylos_editor::LineEnding::Lf,
+                                    };
+                                    let lbl = line_ending.label();
+                                    *is_dirty = true;
+                                    this.set_notice(
+                                        format!("Switched active file line ending to {lbl}"),
+                                        false,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                }
+                            })),
+                    )
             })
     }
 
@@ -5265,7 +6803,6 @@ impl Render for TylosAppView {
             None
         };
 
-        let show_ignored = self.settings.show_ignored_files;
         let is_explorer_ws = self.active_panel == SidebarPanel::Explorer && self.workspace.is_some();
         let sidebar_title = if is_explorer_ws {
             self.workspace
@@ -5346,33 +6883,49 @@ impl Render for TylosAppView {
                         )
                         .child(
                             v_flex()
-                                .gap_1()
+                                .gap_0p5()
                                 .items_center()
                                 .child(
-                                    Button::new("nav-palette")
-                                        .ghost()
-                                        .tooltip("Command Palette (Ctrl+Shift+P)")
-                                        .icon(
-                                            Icon::new(LucideIcon::Command)
-                                                .size(icon_md())
-                                                .text_color(text_muted()),
-                                        )
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_command_palette(window, cx);
-                                        })),
+                                    div()
+                                        .w_full()
+                                        .h(rems(2.75))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            Button::new("nav-palette")
+                                                .ghost()
+                                                .tooltip("Command Palette (Ctrl+Shift+P)")
+                                                .icon(
+                                                    Icon::new(LucideIcon::Command)
+                                                        .size(icon_md())
+                                                        .text_color(text_muted()),
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.open_command_palette(window, cx);
+                                                })),
+                                        ),
                                 )
                                 .child(
-                                    Button::new("nav-settings")
-                                        .ghost()
-                                        .tooltip("Settings (Ctrl+,)")
-                                        .icon(
-                                            Icon::new(LucideIcon::Settings)
-                                                .size(icon_md())
-                                                .text_color(text_muted()),
-                                        )
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_settings_modal(window, cx);
-                                        })),
+                                    div()
+                                        .w_full()
+                                        .h(rems(2.75))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            Button::new("nav-settings")
+                                                .ghost()
+                                                .tooltip("Settings (Ctrl+,)")
+                                                .icon(
+                                                    Icon::new(LucideIcon::Settings)
+                                                        .size(icon_md())
+                                                        .text_color(text_muted()),
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.open_settings_modal(window, cx);
+                                                })),
+                                        ),
                                 ),
                         ),
                 )
@@ -5439,34 +6992,83 @@ impl Render for TylosAppView {
                                                                 }),
                                                         )
                                                         .when(is_explorer_ws, |el| {
+                                                            let filter_active = self.explorer_filter_open
+                                                                || !self.explorer_filter_query.trim().is_empty();
                                                             el.child(
                                                                 h_flex()
-                                                                    .gap_0p5()
+                                                                    .gap(px(1.))
                                                                     .items_center()
                                                                     .flex_shrink_0()
                                                                     .child(
-                                                                        Button::new("exp-toggle-ignored")
+                                                                        Button::new("exp-new-file")
                                                                             .ghost()
                                                                             .small()
-                                                                            .tooltip(if show_ignored {
-                                                                                "Hide node_modules / .next / target"
-                                                                            } else {
-                                                                                "Show ignored folders"
-                                                                            })
+                                                                            .tooltip("New File...")
+                                                                            .icon(LucideIcon::FilePlus)
+                                                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                                                if let Some(dir) = this.resolve_explorer_target_dir() {
+                                                                                    this.start_fs_prompt(
+                                                                                        crate::state::FsPromptState::NewFile { parent_dir: dir },
+                                                                                        window,
+                                                                                        cx,
+                                                                                    );
+                                                                                }
+                                                                            })),
+                                                                    )
+                                                                    .child(
+                                                                        Button::new("exp-new-folder")
+                                                                            .ghost()
+                                                                            .small()
+                                                                            .tooltip("New Folder...")
+                                                                            .icon(LucideIcon::FolderPlus)
+                                                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                                                if let Some(dir) = this.resolve_explorer_target_dir() {
+                                                                                    this.start_fs_prompt(
+                                                                                        crate::state::FsPromptState::NewFolder { parent_dir: dir },
+                                                                                        window,
+                                                                                        cx,
+                                                                                    );
+                                                                                }
+                                                                            })),
+                                                                    )
+                                                                    .child(
+                                                                        Button::new("exp-filter-toggle")
+                                                                            .ghost()
+                                                                            .small()
+                                                                            .tooltip("Filter & Explorer Tools")
                                                                             .icon(
-                                                                                Icon::new(if show_ignored {
-                                                                                    LucideIcon::Eye
-                                                                                } else {
-                                                                                    LucideIcon::EyeOff
-                                                                                })
-                                                                                .text_color(if show_ignored {
-                                                                                    accent()
-                                                                                } else {
-                                                                                    text_muted()
-                                                                                }),
+                                                                                Icon::new(LucideIcon::ListFilter)
+                                                                                    .text_color(if filter_active {
+                                                                                        accent()
+                                                                                    } else {
+                                                                                        text_muted()
+                                                                                    }),
                                                                             )
+                                                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                                                this.explorer_filter_open = !this.explorer_filter_open;
+                                                                                if this.explorer_filter_open {
+                                                                                    this.explorer_filter_input.update(cx, |inp, cx| {
+                                                                                        inp.focus(window, cx);
+                                                                                    });
+                                                                                } else {
+                                                                                    this.explorer_filter_query.clear();
+                                                                                    this.explorer_filter_input.update(cx, |inp, cx| {
+                                                                                        inp.set_value("", window, cx);
+                                                                                    });
+                                                                                }
+                                                                                cx.notify();
+                                                                            })),
+                                                                    )
+                                                                    .child(
+                                                                        Button::new("exp-collapse-all")
+                                                                            .ghost()
+                                                                            .small()
+                                                                            .tooltip("Collapse All Folders")
+                                                                            .icon(LucideIcon::ChevronsDownUp)
                                                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                                                this.toggle_show_ignored(cx);
+                                                                                this.expanded_dirs.clear();
+                                                                                this.explorer_hovered_path = None;
+                                                                                cx.notify();
                                                                             })),
                                                                     )
                                                                     .child(
@@ -5480,15 +7082,46 @@ impl Render for TylosAppView {
                                                                                 this.reindex_workspace_files(cx);
                                                                                 cx.notify();
                                                                             })),
-                                                                    )
+                                                                    ),
+                                                            )
+                                                        })
+                                                        .when(self.active_panel == SidebarPanel::SourceControl, |el| {
+                                                            let is_tree = self.git_tree_view;
+                                                            let busy = self.git_busy;
+                                                            el.child(
+                                                                h_flex()
+                                                                    .gap(px(1.))
+                                                                    .items_center()
+                                                                    .flex_shrink_0()
                                                                     .child(
-                                                                        Button::new("exp-open")
+                                                                        Button::new("git-hdr-view-mode")
                                                                             .ghost()
                                                                             .small()
-                                                                            .tooltip("Open Workspace File...")
-                                                                            .icon(LucideIcon::FolderOpen)
+                                                                            .tooltip(if is_tree {
+                                                                                "View Changes as Compact List"
+                                                                            } else {
+                                                                                "View Changes as Folder Tree"
+                                                                            })
+                                                                            .icon(if is_tree {
+                                                                                LucideIcon::List
+                                                                            } else {
+                                                                                LucideIcon::ListTree
+                                                                            })
+                                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                                this.git_tree_view = !this.git_tree_view;
+                                                                                this.git_hovered_file = None;
+                                                                                cx.notify();
+                                                                            })),
+                                                                    )
+                                                                    .child(
+                                                                        Button::new("git-hdr-refresh")
+                                                                            .ghost()
+                                                                            .small()
+                                                                            .loading(busy)
+                                                                            .tooltip("Refresh All Repositories")
+                                                                            .icon(LucideIcon::RefreshCw)
                                                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                                                this.pick_and_open_workspace_file(window, cx);
+                                                                                this.refresh_all_repos(window, cx);
                                                                             })),
                                                                     ),
                                                             )
@@ -5545,6 +7178,12 @@ impl Render for TylosAppView {
             .relative()
             .bg(bg_canvas())
             .text_color(text_primary())
+            .on_drop(cx.listener(|this, paths: &gpui_kit::ExternalPaths, window, cx| {
+                this.handle_external_file_drop(paths.paths(), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ReopenClosedTab, window, cx| {
+                this.reopen_closed_tab(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &NewFile, window, cx| {
                 this.new_untitled_file(window, cx);
             }))
@@ -5634,6 +7273,18 @@ impl Render for TylosAppView {
             }))
             .on_action(cx.listener(|this, _: &OpenExternalHistory, window, cx| {
                 this.open_external_history_modal(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenJumpPalette, window, cx| {
+                this.open_jump_palette(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenResourceManager, _, cx| {
+                this.open_resource_manager_modal(0, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleFloatingDashboard, _, cx| {
+                this.toggle_floating_dashboard(cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenGitPipelines, window, cx| {
+                this.open_git_pipelines_modal(window, cx);
             }))
             .on_action(cx.listener(|this, _: &InlineEdit, window, cx| {
                 this.open_inline_edit(window, cx);
@@ -5792,6 +7443,19 @@ impl Render for TylosAppView {
             .when_some(fs_prompt, |this, modal| this.child(modal))
             // Right-Click Context Menu
             .when_some(context_menu, |this, menu| this.child(menu))
+            // Floating Toast Stack — ALWAYS rendered last so modal errors & notices float ABOVE modal backdrops
+            .when_some(
+                {
+                    let weak = cx.entity().downgrade();
+                    crate::primitives::render_toast_stack(
+                        &self.toasts,
+                        Rc::new(move |tid, _window, cx| {
+                            let _ = weak.update(cx, |view, cx| view.dismiss_toast(tid, cx));
+                        }),
+                    )
+                },
+                |this, toast_layer| this.child(toast_layer),
+            )
     }
 }
 

@@ -6,6 +6,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -170,10 +171,19 @@ impl McpClient {
         server_name: impl Into<String>,
         transport: McpTransport,
     ) -> Result<Arc<Self>> {
+        Self::connect_with_root(server_name, transport, None).await
+    }
+
+    /// Connects to an MCP server anchored to `workspace_root` (used for stdio cwd & `roots/list`).
+    pub async fn connect_with_root(
+        server_name: impl Into<String>,
+        transport: McpTransport,
+        workspace_root: Option<PathBuf>,
+    ) -> Result<Arc<Self>> {
         let server_name = server_name.into();
         let client = match transport {
             McpTransport::Stdio { command, args, env } => {
-                Self::connect_stdio(&server_name, &command, &args, &env).await?
+                Self::connect_stdio(&server_name, &command, &args, &env, workspace_root).await?
             }
             McpTransport::Http { url, headers } => {
                 Self::connect_http(&server_name, url, headers)?
@@ -185,7 +195,7 @@ impl McpClient {
                 "initialize",
                 json!({
                     "protocolVersion": "2024-11-05",
-                    "capabilities": {},
+                    "capabilities": { "roots": { "listChanged": false } },
                     "clientInfo": {
                         "name": "Tylos",
                         "version": env!("CARGO_PKG_VERSION"),
@@ -201,8 +211,15 @@ impl McpClient {
     }
 
     pub async fn connect_from_config(cfg: &McpServerConfig) -> Result<Arc<Self>> {
+        Self::connect_from_config_in_workspace(cfg, None).await
+    }
+
+    pub async fn connect_from_config_in_workspace(
+        cfg: &McpServerConfig,
+        workspace_root: Option<PathBuf>,
+    ) -> Result<Arc<Self>> {
         let transport = McpTransport::from_config(cfg)?;
-        Self::connect(cfg.name.clone(), transport).await
+        Self::connect_with_root(cfg.name.clone(), transport, workspace_root).await
     }
 
     async fn connect_stdio(
@@ -210,6 +227,7 @@ impl McpClient {
         raw_command: &str,
         raw_args: &[String],
         env: &HashMap<String, String>,
+        workspace_root: Option<PathBuf>,
     ) -> Result<Arc<Self>> {
         let (program, args) = match resolve_command_for_spawn(raw_command, raw_args) {
             Some(resolved) => (resolved.program, resolved.args),
@@ -222,6 +240,11 @@ impl McpClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if let Some(ref root) = workspace_root
+            && root.is_dir()
+        {
+            cmd.current_dir(root);
+        }
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -268,6 +291,7 @@ impl McpClient {
             let closed_bg = Arc::clone(&closed);
             let notify_bg = Arc::clone(&close_notify);
             let sname = server_name.to_string();
+            let root_for_mcp = workspace_root.clone();
 
             tokio::spawn(async move {
                 let mut lines = BufReader::new(child_stdout).lines();
@@ -286,12 +310,19 @@ impl McpClient {
                     {
                         let result = match method {
                             "roots/list" => {
-                                let cwd = std::env::current_dir().unwrap_or_default();
+                                let root_dir = root_for_mcp
+                                    .clone()
+                                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                                let root_name = root_dir
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("workspace")
+                                    .to_string();
                                 let uri = format!(
                                     "file:///{}",
-                                    cwd.to_string_lossy().trim_start_matches('/').replace('\\', "/")
+                                    root_dir.to_string_lossy().trim_start_matches('/').replace('\\', "/")
                                 );
-                                json!({ "roots": [{ "uri": uri, "name": "workspace" }] })
+                                json!({ "roots": [{ "uri": uri, "name": root_name }] })
                             }
                             "ping" => json!({}),
                             _ => json!({}),

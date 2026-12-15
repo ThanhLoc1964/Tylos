@@ -202,6 +202,10 @@ pub struct StartTaskParams {
     pub model_id: Option<String>,
     pub base_branch: Option<String>,
     pub use_worktree: bool,
+    #[serde(default)]
+    pub active_file: Option<PathBuf>,
+    #[serde(default)]
+    pub initial_mode: Option<String>,
     pub parent_task_id: Option<String>,
     pub fan_out_group_id: Option<String>,
     pub tags: Vec<String>,
@@ -281,6 +285,9 @@ pub enum DaemonRequest {
     SetMode {
         task_id: String,
         mode_id: String,
+    },
+    CompactContext {
+        task_id: String,
     },
     DeleteTask {
         task_id: String,

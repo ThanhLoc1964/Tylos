@@ -9,14 +9,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::task::JoinHandle;
-use tylos_ai::{HardwareProfile, ManagedSidecar};
+use tylos_ai::{DiagnosticsCache, HardwareProfile, ManagedSidecar};
 use tylos_git::{
     MergeStrategy, WorktreeDiffSummary, WorktreeSetupOptions, commit as git_commit,
     create_worktree, default_worktree_path, diff_worktree_vs_base, has_staged_changes,
     list_worktrees, local_worktree_path, merge_worktree_branch, prune_worktrees, remove_worktree,
     stage_all_safe_for_agent, worktree_status_summary,
 };
-use tylos_workspace::{AnnotationSide, McpServerConfig, ReviewAnnotation, WorktreeRootMode};
+use tylos_lsp::LspManager;
+use tylos_workspace::{
+    AnnotationSide, McpServerConfig, PermissionPolicyConfig, ReviewAnnotation, WorktreeRootMode,
+};
 
 static FAN_OUT_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -127,6 +130,10 @@ pub struct FanOutLaunchOptions {
     pub mcp_servers: Vec<McpServerConfig>,
     pub sidecar: Option<ManagedSidecar>,
     pub hardware: Option<HardwareProfile>,
+    pub permission_policy: PermissionPolicyConfig,
+    pub lsp_manager: Option<Arc<LspManager>>,
+    pub diagnostics_cache: Option<DiagnosticsCache>,
+    pub model_override: Option<String>,
 }
 
 impl Default for FanOutLaunchOptions {
@@ -137,6 +144,10 @@ impl Default for FanOutLaunchOptions {
             mcp_servers: Vec::new(),
             sidecar: None,
             hardware: None,
+            permission_policy: PermissionPolicyConfig::default(),
+            lsp_manager: None,
+            diagnostics_cache: None,
+            model_override: None,
         }
     }
 }
@@ -227,6 +238,10 @@ pub async fn launch_fan_out(
         ctx.mcp_servers = options.mcp_servers.clone();
         ctx.sidecar = options.sidecar.clone();
         ctx.hardware = options.hardware.clone();
+        ctx.permission_policy = options.permission_policy.clone();
+        ctx.lsp_manager = options.lsp_manager.clone();
+        ctx.diagnostics_cache = options.diagnostics_cache.clone();
+        ctx.model_override = options.model_override.clone();
 
         let handle = match start_agent_session(ctx).await {
             Ok(h) => h,

@@ -160,6 +160,9 @@ pub struct NativeSessionHandle {
     checkpoint_turn: AtomicU64,
     prompt_lock: Mutex<()>,
     active_cancel: Mutex<AgentCancellation>,
+    cancel_slot: Arc<std::sync::RwLock<AgentCancellation>>,
+    steering_queue: Arc<Mutex<Vec<String>>>,
+    mode: Arc<std::sync::RwLock<String>>,
     status: Arc<AtomicU8>,
     stopped: AtomicBool,
 }
@@ -200,7 +203,7 @@ impl NativeSessionHandle {
         let mut mcp_clients = Vec::new();
         let mut external_executors: Vec<Arc<dyn ToolExecutor>> = Vec::new();
         for cfg in merged_mcp.into_iter().filter(|m| m.enabled) {
-            match McpClient::connect_from_config(&cfg).await {
+            match McpClient::connect_from_config_in_workspace(&cfg, Some(ctx.workspace_root.clone())).await {
                 Ok(client) => match McpToolExecutor::from_client(Arc::clone(&client), true).await {
                     Ok(exec) => {
                         mcp_clients.push(client);
@@ -219,15 +222,24 @@ impl NativeSessionHandle {
 
         let mut extra_read_roots = Vec::new();
         if let Some(home) = dirs::home_dir() {
-            let global_skills = home.join(".tylos").join("skills");
-            if global_skills.exists() {
-                extra_read_roots.push(global_skills);
+            for rel in [
+                home.join(".tylos").join("skills"),
+                home.join(".agents").join("skills"),
+                home.join(".claude").join("skills"),
+                home.join(".gemini").join("config").join("skills"),
+            ] {
+                if rel.exists() {
+                    extra_read_roots.push(rel);
+                }
             }
         }
         let att_dir = tylos_workspace::attachments_dir();
         if att_dir.exists() {
             extra_read_roots.push(att_dir);
         }
+        let cancel_slot = Arc::new(std::sync::RwLock::new(AgentCancellation::new()));
+        let steering_queue = Arc::new(Mutex::new(Vec::new()));
+        let mode = Arc::new(std::sync::RwLock::new("agent".to_string()));
         let builtin = Arc::new(
             BuiltinWorkspaceTools::new(
                 ctx.workspace_root.clone(),
@@ -237,6 +249,8 @@ impl NativeSessionHandle {
             )
             .with_task_id(&ctx.task_id)
             .with_subagent_provider(provider.clone())
+            .with_parent_cancel_slot(Arc::clone(&cancel_slot))
+            .with_session_search(Arc::new(crate::session_search::search_past_sessions_for_agent))
             .with_extra_roots(ctx.workspace_roots.clone(), extra_read_roots),
         );
         let executor = Arc::new(CompositeToolExecutor::with_builtin_and_external(
@@ -292,12 +306,14 @@ impl NativeSessionHandle {
 
         let always_allowed_tools = Arc::new(Mutex::new(HashSet::new()));
         let loop_config = AgentLoopConfig {
-            max_turns: 20,
+            max_turns: 40,
             permission_policy: effective_policy,
             sidecar: ctx.sidecar,
             hardware: ctx.hardware,
             always_allowed_tools: Some(always_allowed_tools),
             workspace_root: Some(ctx.workspace_root.clone()),
+            execution_mode: Some(Arc::clone(&mode)),
+            steering_queue: Some(Arc::clone(&steering_queue)),
             ..Default::default()
         };
 
@@ -355,6 +371,9 @@ impl NativeSessionHandle {
             checkpoint_turn: AtomicU64::new((ctx.initial_checkpoint_count as u64).saturating_add(1)),
             prompt_lock: Mutex::new(()),
             active_cancel: Mutex::new(AgentCancellation::new()),
+            cancel_slot,
+            steering_queue,
+            mode,
             status,
             stopped: AtomicBool::new(false),
         }))
@@ -393,6 +412,17 @@ impl AgentSessionHandle for NativeSessionHandle {
         self.send_prompt_with_attachments(prompt, &[])
     }
 
+    fn steer_prompt<'a>(&'a self, prompt: &'a str) -> BoxFuture<'a, Result<bool>> {
+        let msg = prompt.trim().to_string();
+        Box::pin(async move {
+            if msg.is_empty() || self.stopped.load(Ordering::SeqCst) {
+                return Ok(false);
+            }
+            self.steering_queue.lock().await.push(msg);
+            Ok(true)
+        })
+    }
+
     fn send_prompt_with_attachments<'a>(
         &'a self,
         prompt: &'a str,
@@ -406,6 +436,9 @@ impl AgentSessionHandle for NativeSessionHandle {
 
             let cancel = AgentCancellation::new();
             *self.active_cancel.lock().await = cancel.clone();
+            if let Ok(mut slot) = self.cancel_slot.write() {
+                *slot = cancel.clone();
+            }
 
             // Capture a best-effort shadow-git checkpoint before running the turn so users
             // can 1-click rewind any unwanted edits without affecting real git staging.
@@ -679,14 +712,39 @@ impl AgentSessionHandle for NativeSessionHandle {
         })
     }
 
+    fn set_mode<'a>(&'a self, mode_id: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let normalized = match mode_id.trim().to_ascii_lowercase().as_str() {
+                "plan" => "plan",
+                "ask" => "ask",
+                _ => "agent",
+            };
+            if let Ok(mut guard) = self.mode.write() {
+                *guard = normalized.to_string();
+            }
+            Ok(())
+        })
+    }
+
     fn compact_context<'a>(&'a self) -> BoxFuture<'a, Result<Option<String>>> {
         Box::pin(async move {
             let _turn_guard = self.prompt_lock.lock().await;
+            let provider = self
+                .provider
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_default();
             let mut msgs = self.messages.lock().await;
             let before_tokens = tylos_ai::estimate_messages_tokens(&msgs);
             // Pass a tight threshold (1000 tokens) so explicit `/compact` always compacts middle turns.
-            if let Some((removed, after_tokens)) =
-                tylos_ai::compact_conversation_history(&mut msgs, 1000)
+            if let Some((removed, after_tokens)) = tylos_ai::compact_conversation_with_llm(
+                &provider,
+                &mut msgs,
+                1000,
+                self.loop_config.sidecar.as_ref(),
+                self.loop_config.hardware.as_ref(),
+            )
+            .await
             {
                 let summary = format!(
                     "Compacted {removed} older message(s) (~{before_tokens} → ~{after_tokens} est. tokens)."

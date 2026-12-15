@@ -15,21 +15,31 @@ use std::os::windows::process::CommandExt;
 pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub mod checkpoint;
+pub mod pipelines;
 pub mod pr;
 pub mod worktree;
 pub use checkpoint::{
     CheckpointSnapshot, create_checkpoint, list_checkpoints, restore_checkpoint,
 };
+pub use pipelines::{
+    ForgePipelinesSnapshot, GitForgeRemote, MergeRequestSummary, PipelineAction, PipelineJob,
+    PipelineRun, PipelineStage, PipelineStatus, detect_git_forge_remote, fetch_forge_pipelines,
+    fetch_pipeline_job_log, fetch_pipeline_stages, format_failed_job_prompt,
+    group_jobs_into_stages, parse_git_remote_url, resolve_forge_token, strip_ansi_escape_codes,
+    trigger_pipeline_action,
+};
 pub use pr::{
-    PrCreateOptions, PrInfo, inspect_pr_checks, is_gh_cli_available, push_and_create_pr,
+    GithubIssueItem, PrCheckEntry, PrChecksReport, PrCreateOptions, PrInfo, inspect_pr_checks,
+    inspect_pr_checks_detailed, is_gh_cli_available, list_github_issues, push_and_create_pr,
     push_branch_upstream,
 };
 pub use worktree::{
-    MergeStrategy, MultiRepoWorktreeEntry, MultiRepoWorktreeSet, WorktreeDiffSummary, WorktreeInfo,
-    WorktreeSetupOptions, WorktreeStatusSummary, create_multi_repo_worktrees, create_worktree,
-    default_worktree_path, diff_worktree_vs_base, list_worktrees, local_worktree_path,
+    MergeStrategy, MultiRepoWorktreeEntry, MultiRepoWorktreeSet, WorktreeCleanupCandidate,
+    WorktreeDiffSummary, WorktreeInfo, WorktreeSetupOptions, WorktreeStatusSummary,
+    apply_sparse_checkout, create_multi_repo_worktrees, create_worktree, default_worktree_path,
+    diff_worktree_vs_base, list_worktrees, local_worktree_path, measure_dir_size_no_reparse,
     merge_worktree_branch, prune_worktrees, remove_multi_repo_worktrees, remove_worktree,
-    worktree_status_summary,
+    scan_worktree_cleanup_candidates, worktree_status_summary,
 };
 
 /// Git working tree or index status for a file.
@@ -1062,14 +1072,230 @@ pub fn push(repo_root: &Path) -> Result<String> {
     run_git(repo_root, &["push"])
 }
 
+/// Publishes a local branch to `origin` and sets it as the upstream tracking branch.
+pub fn push_set_upstream(repo_root: &Path, branch: &str) -> Result<String> {
+    let trimmed = branch.trim();
+    if trimmed.is_empty() || trimmed == "HEAD" {
+        bail!("cannot publish detached HEAD; checkout a named branch first");
+    }
+    run_git(repo_root, &["push", "-u", "origin", trimmed])
+}
+
 /// Pulls from upstream via Git CLI.
 pub fn pull(repo_root: &Path) -> Result<String> {
     run_git(repo_root, &["pull"])
 }
 
+/// Pulls from upstream with rebase (`git pull --rebase`) for clean linear history.
+pub fn pull_rebase(repo_root: &Path) -> Result<String> {
+    run_git(repo_root, &["pull", "--rebase"])
+}
+
+/// Syncs current branch like VS Code / Cursor ("Sync Changes"): pulls incoming commits
+/// (rebase by default), then pushes outgoing commits.
+pub fn sync_branch(repo_root: &Path, rebase: bool) -> Result<String> {
+    if rebase {
+        pull_rebase(repo_root)?;
+    } else {
+        pull(repo_root)?;
+    }
+    push(repo_root)
+}
+
+/// Stashes uncommitted changes (including untracked files), pulls incoming commits
+/// (optionally pushing afterwards), and restores the stash automatically.
+pub fn stash_pull_and_pop(repo_root: &Path, rebase: bool, then_push: bool) -> Result<String> {
+    let before = list_stashes(repo_root).unwrap_or_default().len();
+    let _ = stash_push(repo_root, "Tylos auto-stash before sync", true);
+    let after = list_stashes(repo_root).unwrap_or_default().len();
+    let stashed = after > before;
+
+    let sync_res = if then_push {
+        sync_branch(repo_root, rebase)
+    } else if rebase {
+        pull_rebase(repo_root)
+    } else {
+        pull(repo_root)
+    };
+
+    if stashed {
+        if let Err(pop_err) = stash_pop(repo_root, 0) {
+            if sync_res.is_ok() {
+                return Err(anyhow::anyhow!(
+                    "Synced remote changes, but restoring stashed changes hit a conflict: {pop_err}"
+                ));
+            }
+        }
+    }
+    sync_res
+}
+
 /// Fetches from all remotes via Git CLI.
 pub fn fetch(repo_root: &Path) -> Result<String> {
     run_git(repo_root, &["fetch", "--all", "--prune"])
+}
+
+/// Categorized Git sync/push/pull error used by the IDE to render human-friendly
+/// inline guidance and 1-click recovery actions (VS Code / GitHub Desktop style).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitActionErrorKind {
+    /// Remote branch has newer commits (`[rejected] ... (fetch first)` / `non-fast-forward`).
+    RemoteAhead,
+    /// Local branch has no upstream tracking branch yet (`--set-upstream`).
+    NoUpstream,
+    /// Uncommitted local edits block pull/rebase/checkout.
+    UncommittedChanges,
+    /// Pull/rebase/merge produced merge conflicts.
+    MergeConflict,
+    /// Authentication / credentials / token rejected by remote.
+    AuthFailed,
+    /// Remote host unreachable, DNS error, or network timeout.
+    NetworkError,
+    /// Unclassified Git CLI failure.
+    Other,
+}
+
+/// Structured, human-friendly summary of a Git operation failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitFriendlyError {
+    pub kind: GitActionErrorKind,
+    pub action: String,
+    pub branch: String,
+    pub title: String,
+    pub description: String,
+    pub raw_details: String,
+}
+
+/// Translates noisy raw `git` stderr into a concise, actionable [`GitFriendlyError`].
+pub fn classify_git_error(action: &str, branch: &str, raw_error: &str) -> GitFriendlyError {
+    let lower = raw_error.to_ascii_lowercase();
+    let br = if branch.trim().is_empty() {
+        "current branch"
+    } else {
+        branch.trim()
+    };
+
+    // Strip redundant `git [...] failed:` wrapper prefix + harmless redirect warnings for clean display.
+    let trimmed_raw = raw_error.trim();
+    let stripped_raw = if trimmed_raw.starts_with("git [") {
+        if let Some((_, rest)) = trimmed_raw.split_once("] failed:") {
+            rest.trim()
+        } else {
+            trimmed_raw
+        }
+    } else {
+        trimmed_raw
+    };
+    let cleaned_lines: Vec<&str> = stripped_raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            !l.is_empty()
+                && !l.to_ascii_lowercase().starts_with("warning: redirecting to ")
+                && !l.starts_with("hint: See the 'Note about fast-forwards'")
+        })
+        .collect();
+    let raw_details = if cleaned_lines.is_empty() {
+        stripped_raw.to_string()
+    } else {
+        cleaned_lines.join("\n")
+    };
+
+    let (kind, title, description) = if lower.contains("has no upstream branch")
+        || lower.contains("no tracking information for the current branch")
+        || lower.contains("--set-upstream")
+    {
+        (
+            GitActionErrorKind::NoUpstream,
+            format!("Branch '{br}' is not published yet"),
+            "Publish this branch to origin so you can push and pull commits.".to_string(),
+        )
+    } else if lower.contains("conflict")
+        || lower.contains("automatic merge failed")
+        || lower.contains("fix conflicts")
+        || lower.contains("could not apply")
+    {
+        (
+            GitActionErrorKind::MergeConflict,
+            "Merge conflict detected".to_string(),
+            "Resolve the conflicted files in Source Control below, then continue or commit."
+                .to_string(),
+        )
+    } else if lower.contains("would be overwritten by")
+        || lower.contains("you have unstaged changes")
+        || lower.contains("cannot pull with rebase")
+        || lower.contains("please commit or stash")
+        || lower.contains("local changes to the following files")
+    {
+        (
+            GitActionErrorKind::UncommittedChanges,
+            format!("Uncommitted changes block {action}"),
+            "Auto-stash your local edits, pull remote updates, and restore them cleanly."
+                .to_string(),
+        )
+    } else if lower.contains("fetch first")
+        || lower.contains("non-fast-forward")
+        || lower.contains("updates were rejected because the remote contains work")
+        || lower.contains("tip of your current branch is behind")
+        || (lower.contains("[rejected]") && lower.contains("push"))
+    {
+        (
+            GitActionErrorKind::RemoteAhead,
+            format!("Remote '{br}' has newer commits"),
+            "Pull remote changes first before pushing so no commits on the server are overwritten."
+                .to_string(),
+        )
+    } else if lower.contains("authentication failed")
+        || lower.contains("could not read username")
+        || lower.contains("permission denied (publickey)")
+        || lower.contains("terminal prompts disabled")
+        || lower.contains("returned error: 401")
+        || lower.contains("returned error: 403")
+        || lower.contains("access denied")
+    {
+        (
+            GitActionErrorKind::AuthFailed,
+            "Git authentication failed".to_string(),
+            "Verify your Git credentials, SSH key, or Personal Access Token for this remote."
+                .to_string(),
+        )
+    } else if lower.contains("could not resolve host")
+        || lower.contains("unable to access")
+        || lower.contains("failed to connect")
+        || lower.contains("timed out")
+        || lower.contains("connection reset")
+    {
+        (
+            GitActionErrorKind::NetworkError,
+            "Cannot reach remote Git server".to_string(),
+            "Check your network or VPN connection, then retry.".to_string(),
+        )
+    } else {
+        let first_meaningful = cleaned_lines
+            .iter()
+            .copied()
+            .find(|l| !l.starts_with("hint:"))
+            .unwrap_or("Git command exited with an error.");
+        let trimmed_first = first_meaningful
+            .split_once("failed:")
+            .map(|(_, rest)| rest.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(first_meaningful);
+        (
+            GitActionErrorKind::Other,
+            format!("Git {action} failed"),
+            trimmed_first.chars().take(180).collect(),
+        )
+    };
+
+    GitFriendlyError {
+        kind,
+        action: action.to_string(),
+        branch: br.to_string(),
+        title,
+        description,
+        raw_details,
+    }
 }
 
 /// Collects diff text for AI commit generation, preferring staged changes when present.
@@ -1103,6 +1329,210 @@ pub fn collect_diff_for_ai(repo_root: &Path) -> Result<AiDiffSource> {
         raw_diff,
         untracked_files,
     })
+}
+
+/// Visual commit-graph row parsed from `git log --all --graph`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphCommit {
+    pub graph_prefix: String,
+    pub hash: String,
+    pub short_hash: String,
+    pub parents: Vec<String>,
+    pub refs: Vec<String>,
+    pub author: String,
+    pub timestamp: i64,
+    pub subject: String,
+}
+
+/// Lists commits across all branches with ASCII lane topology for the visual Git Graph.
+pub fn list_commit_graph(repo_root: &Path, limit: usize) -> Result<Vec<GraphCommit>> {
+    let max_n = limit.clamp(1, 250).to_string();
+    let format = "%x1f%H%x1f%h%x1f%P%x1f%D%x1f%an%x1f%ct%x1f%s";
+    let raw = run_git_readonly(
+        repo_root,
+        &[
+            "log",
+            "--all",
+            "--graph",
+            "--date-order",
+            "-n",
+            &max_n,
+            &format!("--format={format}"),
+        ],
+    )?;
+
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let Some((prefix, rest)) = line.split_once('\x1f') else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split('\x1f').collect();
+        if parts.len() < 7 {
+            continue;
+        }
+        let parents = parts[2]
+            .split_whitespace()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let refs = parts[3]
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        out.push(GraphCommit {
+            graph_prefix: prefix.to_string(),
+            hash: parts[0].trim().to_string(),
+            short_hash: parts[1].trim().to_string(),
+            parents,
+            refs,
+            author: parts[4].trim().to_string(),
+            timestamp: parts[5].trim().parse().unwrap_or(0),
+            subject: parts[6].trim().to_string(),
+        });
+    }
+    Ok(out)
+}
+
+/// Applies `git cherry-pick <commit>` on `repo_root`.
+pub fn cherry_pick_commit(repo_root: &Path, commit_hash: &str) -> Result<String> {
+    let trimmed = commit_hash.trim();
+    if trimmed.is_empty() {
+        bail!("commit hash cannot be empty");
+    }
+    run_git(repo_root, &["cherry-pick", trimmed])
+}
+
+/// Applies `git revert --no-edit <commit>` on `repo_root`.
+pub fn revert_commit(repo_root: &Path, commit_hash: &str) -> Result<String> {
+    let trimmed = commit_hash.trim();
+    if trimmed.is_empty() {
+        bail!("commit hash cannot be empty");
+    }
+    run_git(repo_root, &["revert", "--no-edit", trimmed])
+}
+
+/// Classification of an unmerged Git conflict entry (Orca-style 7 conflict states).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConflictKind {
+    BothModified,
+    BothAdded,
+    BothDeleted,
+    AddedByUs,
+    AddedByThem,
+    DeletedByUs,
+    DeletedByThem,
+}
+
+impl ConflictKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BothModified => "Both modified",
+            Self::BothAdded => "Both added",
+            Self::BothDeleted => "Both deleted",
+            Self::AddedByUs => "Added by us",
+            Self::AddedByThem => "Added by them",
+            Self::DeletedByUs => "Deleted by us",
+            Self::DeletedByThem => "Deleted by them",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::BothModified => "Resolve the conflict markers or pick Ours/Theirs",
+            Self::BothAdded => "Choose which added version to keep, or combine them",
+            Self::BothDeleted => "Stage deletion or restore one side",
+            Self::AddedByUs => "Review whether to keep our added file",
+            Self::AddedByThem => "Review whether to keep their added file",
+            Self::DeletedByUs => "Keep deletion (Ours) or restore their file (Theirs)",
+            Self::DeletedByThem => "Keep our file (Ours) or accept deletion (Theirs)",
+        }
+    }
+}
+
+/// Detailed merge/rebase conflict entry for the Git panel & editor banner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictEntry {
+    pub path: String,
+    pub kind: ConflictKind,
+    pub hint: String,
+}
+
+/// Classifies all currently unmerged conflict entries in `repo_root`.
+pub fn inspect_merge_conflicts(repo_root: &Path) -> Result<Vec<ConflictEntry>> {
+    let raw = run_git_readonly(repo_root, &["status", "--porcelain=v1", "-uall"])?;
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let xy = &line[..2];
+        let kind = match xy {
+            "UU" => ConflictKind::BothModified,
+            "AA" => ConflictKind::BothAdded,
+            "DD" => ConflictKind::BothDeleted,
+            "AU" => ConflictKind::AddedByUs,
+            "UA" => ConflictKind::AddedByThem,
+            "DU" => ConflictKind::DeletedByUs,
+            "UD" => ConflictKind::DeletedByThem,
+            _ => continue,
+        };
+        let path = line[3..].trim().trim_matches('"').to_string();
+        if !path.is_empty() {
+            out.push(ConflictEntry {
+                path,
+                kind,
+                hint: kind.hint().to_string(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Resolves a conflicted file using `--ours` or `--theirs` and stages it.
+pub fn resolve_conflict_side(repo_root: &Path, rel_path: &str, use_ours: bool) -> Result<()> {
+    let side = if use_ours { "--ours" } else { "--theirs" };
+    run_git(repo_root, &["checkout", side, "--", rel_path])?;
+    run_git(repo_root, &["add", "--", rel_path])?;
+    Ok(())
+}
+
+/// Detects an in-progress merge, rebase, cherry-pick, or revert in `repo_root`.
+pub fn detect_in_progress_git_op(repo_root: &Path) -> Option<&'static str> {
+    let git_dir_raw = run_git_readonly(repo_root, &["rev-parse", "--git-dir"]).ok()?;
+    let git_dir_trimmed = git_dir_raw.trim();
+    if git_dir_trimmed.is_empty() {
+        return None;
+    }
+    let git_dir = {
+        let p = PathBuf::from(git_dir_trimmed);
+        if p.is_absolute() {
+            p
+        } else {
+            repo_root.join(p)
+        }
+    };
+    if git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists() {
+        Some("rebase")
+    } else if git_dir.join("MERGE_HEAD").exists() {
+        Some("merge")
+    } else if git_dir.join("CHERRY_PICK_HEAD").exists() {
+        Some("cherry-pick")
+    } else if git_dir.join("REVERT_HEAD").exists() {
+        Some("revert")
+    } else {
+        None
+    }
+}
+
+/// Aborts whichever Git operation (`merge`, `rebase`, `cherry-pick`, or `revert`) is currently in progress.
+pub fn abort_git_operation(repo_root: &Path) -> Result<&'static str> {
+    let Some(op) = detect_in_progress_git_op(repo_root) else {
+        bail!("No merge, rebase, cherry-pick, or revert is currently in progress");
+    };
+    run_git(repo_root, &[op, "--abort"])?;
+    Ok(op)
 }
 
 #[cfg(test)]
@@ -1288,5 +1718,47 @@ mod tests {
         assert!(discard_file(&dir, "../outside.txt", true).is_err());
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lists_commit_graph_and_classifies_conflicts() {
+        let dir = init_temp_repo("graph_conflict");
+        fs::write(dir.join("b.txt"), "hello\n").unwrap();
+        stage_all(&dir).unwrap();
+        commit(&dir, "feat: add b").unwrap();
+
+        let graph = list_commit_graph(&dir, 10).unwrap();
+        assert!(graph.len() >= 2);
+        assert_eq!(graph[0].subject, "feat: add b");
+        assert!(graph[0].graph_prefix.contains('*'));
+        assert!(detect_in_progress_git_op(&dir).is_none());
+        assert!(inspect_merge_conflicts(&dir).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn classifies_common_git_errors_into_friendly_recovery_states() {
+        let rejected = "git [\"push\"] failed: warning: redirecting to https://gitlab.example/repo.git/\nTo https://gitlab.example/repo\n ! [rejected]        dev -> dev (fetch first)\nerror: failed to push some refs\nhint: Updates were rejected because the remote contains work that you do not have locally.";
+        let e1 = classify_git_error("push", "dev", rejected);
+        assert_eq!(e1.kind, GitActionErrorKind::RemoteAhead);
+        assert!(e1.title.contains("dev"));
+        assert!(!e1.raw_details.contains("warning: redirecting to"));
+
+        let no_up = "fatal: The current branch feat/ci has no upstream branch.\nTo push the current branch and set the remote as upstream, use git push --set-upstream origin feat/ci";
+        let e2 = classify_git_error("push", "feat/ci", no_up);
+        assert_eq!(e2.kind, GitActionErrorKind::NoUpstream);
+
+        let dirty = "error: cannot pull with rebase: You have unstaged changes.\nerror: please commit or stash them.";
+        let e3 = classify_git_error("pull", "main", dirty);
+        assert_eq!(e3.kind, GitActionErrorKind::UncommittedChanges);
+
+        let auth = "remote: HTTP Basic: Access denied\nfatal: Authentication failed for 'https://gitlab.example/repo.git/'";
+        let e4 = classify_git_error("fetch", "main", auth);
+        assert_eq!(e4.kind, GitActionErrorKind::AuthFailed);
+
+        let conflict = "Auto-merging src/app.rs\nCONFLICT (content): Merge conflict in src/app.rs\nAutomatic merge failed; fix conflicts and then commit the result.";
+        let e5 = classify_git_error("pull", "dev", conflict);
+        assert_eq!(e5.kind, GitActionErrorKind::MergeConflict);
     }
 }

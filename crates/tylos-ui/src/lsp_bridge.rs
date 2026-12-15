@@ -3,7 +3,10 @@
 
 use anyhow::{Result, anyhow};
 use futures_channel::oneshot;
-use gpui_kit::base::input::Diagnostic as EditorDiagnostic;
+use gpui_kit::base::input::{
+    Diagnostic as EditorDiagnostic, DocumentColorProvider, DocumentRangeSemanticTokensProvider,
+    InlayHintProvider,
+};
 use gpui_kit::component::input::{
     CodeActionProvider, CompletionProvider, DefinitionProvider,
     EditorState, GutterDecoration, HoverProvider, LineDecoration, LineDecorationProvider,
@@ -12,8 +15,10 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::{App, Entity, Task, Window, rgb};
 use lsp_types::{
-    CodeAction, CodeActionKind, CompletionContext, CompletionResponse, DiagnosticSeverity, Hover,
-    InlineCompletionContext, InlineCompletionItem, InlineCompletionResponse, LocationLink, Range,
+    CodeAction, CodeActionKind, ColorInformation, CompletionContext, CompletionResponse,
+    DiagnosticSeverity, Hover, InlayHint, InlineCompletionContext, InlineCompletionItem,
+    InlineCompletionResponse, LocationLink, Range, SemanticToken, SemanticTokenType,
+    SemanticTokens, SemanticTokensLegend,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -119,6 +124,37 @@ pub fn build_diag_overview_decorations(
                 .with_color(color)
         })
         .collect()
+}
+
+/// Sorts LSP `TextEdit`s in reverse document order (bottom-right to top-left) so applying
+/// multiple edits sequentially never shifts offsets of remaining edits.
+pub fn sort_lsp_edits_descending(edits: &[lsp_types::TextEdit]) -> Vec<lsp_types::TextEdit> {
+    let mut sorted = edits.to_vec();
+    sorted.sort_by(|a, b| {
+        b.range
+            .start
+            .line
+            .cmp(&a.range.start.line)
+            .then_with(|| b.range.start.character.cmp(&a.range.start.character))
+            .then_with(|| b.range.end.line.cmp(&a.range.end.line))
+            .then_with(|| b.range.end.character.cmp(&a.range.end.character))
+    });
+    sorted
+}
+
+/// Applies LSP `TextEdit`s to an open `EditorState` safely in reverse document order,
+/// preventing multi-edit offset corruption in `gpui-base`'s `apply_lsp_edits`.
+pub fn apply_lsp_edits_safely(
+    ed: &mut EditorState,
+    edits: &[lsp_types::TextEdit],
+    window: &mut Window,
+    cx: &mut gpui_kit::Context<EditorState>,
+) {
+    if edits.is_empty() {
+        return;
+    }
+    let sorted = sort_lsp_edits_descending(edits);
+    ed.apply_lsp_edits(&sorted, window, cx);
 }
 
 /// Syncs `lsp_types::Diagnostic` list into `EditorState::diagnostics_mut()`.
@@ -490,17 +526,258 @@ impl CodeActionProvider for TylosCodeActionProvider {
         }
         if let Some(edit) = action.edit {
             let file_uri = path_to_uri(&self.0.file_path).ok();
-            if let Some(changes) = edit.changes
-                && let Some(uri) = file_uri
-                && let Some(edits) = changes.get(&uri)
-            {
-                let edits_owned = edits.clone();
-                state.update(cx, |ed, cx| {
-                    ed.apply_lsp_edits(&edits_owned, window, cx);
-                });
+            let mut per_uri: HashMap<lsp_types::Uri, Vec<lsp_types::TextEdit>> = HashMap::new();
+            if let Some(changes) = edit.changes {
+                for (uri, edits) in changes {
+                    per_uri.entry(uri).or_default().extend(edits);
+                }
+            }
+            if let Some(doc_changes) = edit.document_changes {
+                match doc_changes {
+                    lsp_types::DocumentChanges::Edits(edits_list) => {
+                        for tde in edits_list {
+                            let converted: Vec<lsp_types::TextEdit> = tde
+                                .edits
+                                .into_iter()
+                                .map(|e| match e {
+                                    lsp_types::OneOf::Left(te) => te,
+                                    lsp_types::OneOf::Right(ate) => ate.text_edit,
+                                })
+                                .collect();
+                            per_uri
+                                .entry(tde.text_document.uri)
+                                .or_default()
+                                .extend(converted);
+                        }
+                    }
+                    lsp_types::DocumentChanges::Operations(ops) => {
+                        for op in ops {
+                            if let lsp_types::DocumentChangeOperation::Edit(tde) = op {
+                                let converted: Vec<lsp_types::TextEdit> = tde
+                                    .edits
+                                    .into_iter()
+                                    .map(|e| match e {
+                                        lsp_types::OneOf::Left(te) => te,
+                                        lsp_types::OneOf::Right(ate) => ate.text_edit,
+                                    })
+                                    .collect();
+                                per_uri
+                                    .entry(tde.text_document.uri)
+                                    .or_default()
+                                    .extend(converted);
+                            }
+                        }
+                    }
+                }
+            }
+            for (uri, edits) in per_uri {
+                if file_uri.as_ref() == Some(&uri) {
+                    state.update(cx, |ed, cx| {
+                        apply_lsp_edits_safely(ed, &edits, window, cx);
+                    });
+                } else if let Some(target_path) = tylos_lsp::uri_to_path(&uri)
+                    && let Ok(loaded) = tylos_editor::load_text_file(&target_path)
+                {
+                    let rope = Rope::from(loaded.content.as_str());
+                    let mut content = loaded.content;
+                    for te in sort_lsp_edits_descending(&edits) {
+                        let start = rope.position_to_offset(&te.range.start).min(content.len());
+                        let end = rope.position_to_offset(&te.range.end).min(content.len()).max(start);
+                        content.replace_range(start..end, &te.new_text);
+                    }
+                    let _ = tylos_editor::save_text_file(&target_path, &content, loaded.line_ending);
+                }
             }
         }
         Task::ready(Ok(()))
+    }
+}
+
+pub struct TylosInlayHintProvider(pub LspDocumentContext);
+
+impl InlayHintProvider for TylosInlayHintProvider {
+    fn inlay_hints(
+        &self,
+        text: &Rope,
+        range: std::ops::Range<usize>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Vec<InlayHint>>> {
+        let lsp_range = Range {
+            start: text.offset_to_position(range.start),
+            end: text.offset_to_position(range.end),
+        };
+        let mgr = Arc::clone(&self.0.lsp_manager);
+        let root = self.0.workspace_root.clone();
+        let file = self.0.file_path.clone();
+        let lang = self.0.language;
+        self.0.spawn_tokio(cx, async move {
+            let Some(client) = mgr.existing_client(&root, lang).await else {
+                return Ok(Vec::new());
+            };
+            Ok(client.inlay_hints(&file, lsp_range).await.unwrap_or_default())
+        })
+    }
+}
+
+/// Canonical token type names mapped cleanly onto GPUI's `HighlightTheme` vocabulary.
+const CANONICAL_SEMANTIC_TOKENS: &[&str] = &[
+    "namespace",
+    "type",
+    "class",
+    "enum",
+    "interface",
+    "struct",
+    "typeParameter",
+    "parameter",
+    "variable",
+    "property",
+    "enumMember",
+    "function",
+    "method",
+    "macro",
+    "keyword",
+    "modifier",
+    "comment",
+    "string",
+    "number",
+    "regexp",
+    "operator",
+    "constant",
+];
+
+fn canonical_semantic_token_index(server_type_name: &str) -> Option<u32> {
+    let lower = server_type_name.to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "namespace" | "module" => "namespace",
+        "type" | "typealias" | "builtin" => "type",
+        "class" => "class",
+        "enum" => "enum",
+        "interface" | "trait" => "interface",
+        "struct" => "struct",
+        "typeparameter" => "typeParameter",
+        "parameter" => "parameter",
+        "variable" | "selfkeyword" => "variable",
+        "property" | "field" => "property",
+        "enummember" => "enumMember",
+        "function" => "function",
+        "method" => "method",
+        "macro" | "decorator" | "attribute" => "macro",
+        "keyword" => "keyword",
+        "modifier" => "modifier",
+        "comment" => "comment",
+        "string" => "string",
+        "number" => "number",
+        "regexp" => "regexp",
+        "operator" => "operator",
+        "const" | "constant" => "constant",
+        _ => server_type_name,
+    };
+    CANONICAL_SEMANTIC_TOKENS
+        .iter()
+        .position(|&name| name.eq_ignore_ascii_case(mapped))
+        .map(|i| i as u32)
+}
+
+pub struct TylosSemanticTokensProvider(pub LspDocumentContext);
+
+impl DocumentRangeSemanticTokensProvider for TylosSemanticTokensProvider {
+    fn legend(&self) -> SemanticTokensLegend {
+        SemanticTokensLegend {
+            token_types: CANONICAL_SEMANTIC_TOKENS
+                .iter()
+                .map(|s| SemanticTokenType::new(s))
+                .collect(),
+            token_modifiers: Vec::new(),
+        }
+    }
+
+    fn semantic_tokens(
+        &self,
+        text: &Rope,
+        range: std::ops::Range<usize>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<SemanticTokens>> {
+        let lsp_range = Range {
+            start: text.offset_to_position(range.start),
+            end: text.offset_to_position(range.end),
+        };
+        let mgr = Arc::clone(&self.0.lsp_manager);
+        let root = self.0.workspace_root.clone();
+        let file = self.0.file_path.clone();
+        let lang = self.0.language;
+        self.0.spawn_tokio(cx, async move {
+            let Some(client) = mgr.existing_client(&root, lang).await else {
+                return Ok(SemanticTokens::default());
+            };
+            let Ok(Some((tokens, server_legend))) =
+                client.semantic_tokens_range(&file, lsp_range).await
+            else {
+                return Ok(SemanticTokens::default());
+            };
+            // Remap server token_type indices to our canonical legend while preserving delta encoding.
+            let mut remapped = Vec::with_capacity(tokens.data.len());
+            let mut carry_line = 0u32;
+            let mut carry_start = 0u32;
+            for tok in tokens.data {
+                let server_name = server_legend
+                    .token_types
+                    .get(tok.token_type as usize)
+                    .map(|t| t.as_str())
+                    .unwrap_or("");
+                if let Some(canon_idx) = canonical_semantic_token_index(server_name) {
+                    let delta_line = tok.delta_line + carry_line;
+                    let delta_start = if tok.delta_line == 0 {
+                        tok.delta_start + carry_start
+                    } else {
+                        tok.delta_start
+                    };
+                    remapped.push(SemanticToken {
+                        delta_line,
+                        delta_start,
+                        length: tok.length,
+                        token_type: canon_idx,
+                        token_modifiers_bitset: 0,
+                    });
+                    carry_line = 0;
+                    carry_start = 0;
+                } else {
+                    if tok.delta_line > 0 {
+                        carry_line += tok.delta_line;
+                        carry_start = tok.delta_start;
+                    } else {
+                        carry_start += tok.delta_start;
+                    }
+                }
+            }
+            Ok(SemanticTokens {
+                result_id: tokens.result_id,
+                data: remapped,
+            })
+        })
+    }
+}
+
+pub struct TylosDocumentColorProvider(pub LspDocumentContext);
+
+impl DocumentColorProvider for TylosDocumentColorProvider {
+    fn document_colors(
+        &self,
+        _text: &Rope,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Vec<ColorInformation>>> {
+        let mgr = Arc::clone(&self.0.lsp_manager);
+        let root = self.0.workspace_root.clone();
+        let file = self.0.file_path.clone();
+        let lang = self.0.language;
+        self.0.spawn_tokio(cx, async move {
+            let Some(client) = mgr.existing_client(&root, lang).await else {
+                return Ok(Vec::new());
+            };
+            Ok(client.document_colors(&file).await.unwrap_or_default())
+        })
     }
 }
 
@@ -514,6 +791,9 @@ pub fn attach_lsp_providers(
     lsp.completion_provider = Some(Rc::new(TylosCompletionProvider(ctx.clone())));
     lsp.hover_provider = Some(Rc::new(TylosHoverProvider(ctx.clone())));
     lsp.definition_provider = Some(Rc::new(TylosDefinitionProvider(ctx.clone())));
+    lsp.inlay_hint_provider = Some(Rc::new(TylosInlayHintProvider(ctx.clone())));
+    lsp.semantic_tokens_provider = Some(Rc::new(TylosSemanticTokensProvider(ctx.clone())));
+    lsp.document_color_provider = Some(Rc::new(TylosDocumentColorProvider(ctx.clone())));
     lsp.code_action_providers = vec![Rc::new(TylosCodeActionProvider(ctx))];
     lsp.show_document = Some(show_doc);
 }
@@ -560,5 +840,14 @@ mod tests {
         });
         let resolved = resolve_inline_ai_provider(&with_coding_api).unwrap();
         assert_eq!(resolved.model, "gpt-4.1-mini");
+    }
+
+    #[test]
+    fn maps_server_semantic_token_names_to_canonical_legend() {
+        assert!(canonical_semantic_token_index("function").is_some());
+        assert!(canonical_semantic_token_index("trait").is_some());
+        assert!(canonical_semantic_token_index("field").is_some());
+        assert!(canonical_semantic_token_index("decorator").is_some());
+        assert!(canonical_semantic_token_index("nonexistent_custom_xyz").is_none());
     }
 }

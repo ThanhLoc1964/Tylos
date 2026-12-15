@@ -12,13 +12,15 @@ pub mod mcp;
 pub mod native_driver;
 pub mod orchestrator;
 pub mod pty_driver;
+pub mod runtime_ops;
+pub mod session_search;
 
 pub use accounts::{
     AccountLoginOutcome, AccountQuotaSnapshot, AgentModelOption, QuotaBucketSnapshot,
     TokenMetricsSnapshot, allocate_isolated_account_dir, apply_account_config_to_env,
     builtin_models_for_provider, launch_interactive_account_login, parse_agy_login_status,
-    parse_agy_models_output, parse_agy_usage_json, probe_all_account_quotas,
-    probe_all_provider_models, read_gemini_active_account_email,
+    parse_agy_models_output, parse_agy_usage_json, pick_next_failover_account,
+    probe_all_account_quotas, probe_all_provider_models, read_gemini_active_account_email,
     remove_isolated_account_dir_if_managed, resolve_account_env_for_provider,
     run_account_oauth_login_and_wait, scan_claude_sessions_dir, scan_codex_sessions_dir,
     suggest_account_label,
@@ -26,17 +28,33 @@ pub use accounts::{
 pub use acp::{AcpAgentDriver, AcpSessionHandle};
 pub use driver::{
     AgentDriver, AgentEvent, AgentEventBus, AgentProfile, AgentSessionContext,
-    AgentSessionHandle, AgentStatus, AgentTier, BoxFuture, PermissionDecision, ToolCallStatus,
-    capture_pre_turn_checkpoint, format_conversation_history_recap,
-    format_multi_root_workspace_preamble,
+    AgentSessionHandle, AgentStatus, AgentTier, BoxFuture, HandoffContextMode,
+    HiddenCharSanitizeResult, InlineVisualDirective, PermissionDecision, RateLimitDetection,
+    StructuredQuestionItem, ToolCallStatus, build_artifacts_and_plan_handoff_message,
+    build_cross_agent_handoff_messages, capture_pre_turn_checkpoint, detect_rate_limit_error,
+    format_conversation_history_recap, format_multi_root_workspace_preamble,
+    parse_inline_visual_directives, parse_structured_questions, sanitize_hidden_unicode,
 };
 pub use history::{
-    AttachedConversationContext, ExternalChatSessionSummary, ExternalChatTranscript,
-    ExternalHistorySource, ExternalProjectGroup, ExternalSessionLocator, build_attached_context,
-    build_project_context_entry, discover_all_external_sessions,
-    format_referenced_conversations_prefix, group_sessions_by_project, load_external_transcript,
+    AttachedConversationContext, ExternalChatArtifact, ExternalChatSessionSummary,
+    ExternalChatTranscript, ExternalHistorySource, ExternalProjectGroup, ExternalSessionLocator,
+    build_attached_context, build_project_context_entry, discover_all_external_sessions,
+    discover_all_external_sessions_with_options, format_referenced_conversations_prefix,
+    group_sessions_by_project, load_external_transcript, parse_antigravity_transcript_with_plan,
     parse_export_file_summaries, parse_export_file_transcripts,
+    reload_external_transcript_by_import_id, scan_wsl_external_sessions,
     split_referenced_conversations_prefix,
+};
+pub use runtime_ops::{
+    AgentCliVersionInfo, ListeningPortInfo, ManagedProcessInfo, ResourceSnapshot,
+    check_all_agent_cli_versions, collect_resource_snapshot, discover_wsl_distros,
+    extract_semver_token, group_ports_by_workspace, match_ports_for_workspace,
+    parse_listening_tcp_ports_output, record_voice_dictation_once, run_agent_cli_update,
+    scan_listening_dev_ports, terminate_process_pid,
+};
+pub use session_search::{
+    SessionSearchHit, SessionSearchIndex, SessionSearchStats, build_safe_fts5_query,
+    search_past_sessions_for_agent,
 };
 pub use mcp::{
     McpClient, McpPromptInfo, McpResourceInfo, McpToolExecutor, McpToolInfo, McpTransport,

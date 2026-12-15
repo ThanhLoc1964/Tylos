@@ -1,6 +1,6 @@
 # WinGet Singleton Manifest Template (submit to microsoft/winget-pkgs after your first GitHub Release)
 PackageIdentifier: Tylos.Tylos
-PackageVersion: 0.1.0
+PackageVersion: 0.2.0
 PackageLocale: en-US
 Publisher: Tylos Project
 PublisherUrl: https://tylos.locchomchia.io.vn
@@ -23,7 +23,7 @@ InstallModes:
   - silentWithProgress
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/ThanhLoc1964/Tylos/releases/download/v0.1.0/Tylos-Setup-x64.exe
+    InstallerUrl: https://github.com/ThanhLoc1964/Tylos/releases/download/v0.2.0/Tylos-Setup-x64.exe
     InstallerSha256: REPLACE_WINDOWS_X64_SETUP_SHA256
 ManifestType: singleton
 ManifestVersion: 1.6.0

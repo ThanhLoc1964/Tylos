@@ -19,9 +19,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tylos_agent::{
-    AccountQuotaSnapshot, QuotaBucketSnapshot, allocate_isolated_account_dir,
-    probe_all_account_quotas, probe_all_provider_models, remove_isolated_account_dir_if_managed,
-    run_account_oauth_login_and_wait, suggest_account_label,
+    AccountQuotaSnapshot, AgentCliVersionInfo, QuotaBucketSnapshot, allocate_isolated_account_dir,
+    check_all_agent_cli_versions, probe_all_account_quotas, probe_all_provider_models,
+    remove_isolated_account_dir_if_managed, run_account_oauth_login_and_wait,
+    run_agent_cli_update, suggest_account_label,
 };
 use tylos_workspace::{
     AgentAccountAuthKind, AgentAccountConfig, AgentAccountProvider, protect_secret_string,
@@ -75,6 +76,133 @@ impl TylosAppView {
         }
         let _ = window;
         self.refresh_agent_quotas_if_stale(Duration::from_secs(60), cx);
+        if self.cli_versions.is_empty() && !self.cli_versions_loading {
+            self.refresh_cli_versions(cx);
+        }
+        cx.notify();
+    }
+
+    /// Probes installed Agent CLI versions and latest npm registry versions in background.
+    pub fn refresh_cli_versions(&mut self, cx: &mut Context<Self>) {
+        if self.cli_versions_loading {
+            return;
+        }
+        self.cli_versions_loading = true;
+        cx.notify();
+
+        let rt = Arc::clone(&self.tokio_rt);
+        cx.spawn(async move |this, cx| {
+            let versions = rt
+                .spawn_blocking(check_all_agent_cli_versions)
+                .await
+                .unwrap_or_default();
+            let _ = this.update(cx, |view, cx| {
+                view.cli_versions = versions;
+                view.cli_versions_loading = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Executes 1-click CLI update for a single Agent CLI in background.
+    pub fn trigger_cli_update(&mut self, info: AgentCliVersionInfo, cx: &mut Context<Self>) {
+        if self.cli_updating_id.is_some() {
+            return;
+        }
+        let id = info.id.clone();
+        let name = info.name.clone();
+        self.cli_updating_id = Some(id);
+        self.set_notice(format!("Updating {name} CLI..."), false, cx);
+        cx.notify();
+
+        let rt = Arc::clone(&self.tokio_rt);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(move || run_agent_cli_update(&info.update_command))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.cli_updating_id = None;
+                match res {
+                    Ok(Ok(_)) => {
+                        view.set_notice(format!("Updated {name} CLI successfully"), false, cx);
+                        view.refresh_cli_versions(cx);
+                    }
+                    Ok(Err(err)) => {
+                        view.set_notice(format!("{name} update failed: {err}"), true, cx);
+                    }
+                    Err(err) => {
+                        view.set_notice(format!("{name} update task failed: {err}"), true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Updates all outdated Agent CLIs sequentially in background.
+    pub fn trigger_cli_update_all(&mut self, cx: &mut Context<Self>) {
+        if self.cli_updating_id.is_some() {
+            return;
+        }
+        let outdated: Vec<AgentCliVersionInfo> = self
+            .cli_versions
+            .iter()
+            .filter(|v| v.update_available)
+            .cloned()
+            .collect();
+        if outdated.is_empty() {
+            return;
+        }
+        let total = outdated.len();
+        self.cli_updating_id = Some("all".to_string());
+        self.set_notice(format!("Updating {total} outdated Agent CLI(s)..."), false, cx);
+        cx.notify();
+
+        let rt = Arc::clone(&self.tokio_rt);
+        cx.spawn(async move |this, cx| {
+            let ok_count = rt
+                .spawn_blocking(move || {
+                    let mut ok = 0usize;
+                    for cli in outdated {
+                        if run_agent_cli_update(&cli.update_command).is_ok() {
+                            ok += 1;
+                        }
+                    }
+                    ok
+                })
+                .await
+                .unwrap_or(0);
+            let _ = this.update(cx, |view, cx| {
+                view.cli_updating_id = None;
+                view.set_notice(
+                    format!("Updated {ok_count}/{total} Agent CLI(s)"),
+                    ok_count == 0,
+                    cx,
+                );
+                view.refresh_cli_versions(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Pauses or resumes an account for automatic rate-limit failover.
+    pub fn toggle_account_pause(&mut self, account_id: String, cx: &mut Context<Self>) {
+        if let Some(pos) = self
+            .settings
+            .paused_account_ids
+            .iter()
+            .position(|id| id == &account_id)
+        {
+            self.settings.paused_account_ids.remove(pos);
+            self.set_notice(format!("Resumed auto-switch for '{account_id}'"), false, cx);
+        } else {
+            self.settings.paused_account_ids.push(account_id.clone());
+            self.set_notice(format!("Paused auto-switch for '{account_id}'"), false, cx);
+        }
+        self.persist_and_sync_account_settings(cx);
         cx.notify();
     }
 
@@ -720,7 +848,11 @@ impl TylosAppView {
             .into_any_element()
     }
 
-    pub fn render_agent_accounts_modal(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn render_agent_accounts_modal(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let filter = self.account_modal_filter;
         let loading = self.account_quotas_loading;
         let new_provider = self.account_new_provider;
@@ -949,8 +1081,14 @@ impl TylosAppView {
                             let acc_id = snap.account_id.clone();
                             let acc_id_login = snap.account_id.clone();
                             let acc_id_del = snap.account_id.clone();
+                            let acc_id_pause = snap.account_id.clone();
                             let is_default = snap.account_id == "default";
                             let is_active = snap.is_active;
+                            let is_paused = self
+                                .settings
+                                .paused_account_ids
+                                .iter()
+                                .any(|id| id == &snap.account_id);
                             let auth_badge = match snap.auth_kind {
                                 AgentAccountAuthKind::SystemDefault => "System",
                                 AgentAccountAuthKind::IsolatedCliHome => "OAuth",
@@ -1042,7 +1180,20 @@ impl TylosAppView {
                                                                 .text_color(text_muted())
                                                                 .flex_shrink_0()
                                                                 .child(auth_badge),
-                                                        ),
+                                                        )
+                                                        .when(is_paused, |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .px_1p5()
+                                                                    .py_0p5()
+                                                                    .rounded(px(4.))
+                                                                    .bg(bg_rail())
+                                                                    .text_size(text_badge())
+                                                                    .text_color(warning())
+                                                                    .flex_shrink_0()
+                                                                    .child("Paused"),
+                                                            )
+                                                        }),
                                                 )
                                                 .child(
                                                     div()
@@ -1122,6 +1273,23 @@ impl TylosAppView {
                                                 )
                                             }
                                         })
+                                        .child(
+                                            Button::new(("acc-pause", p_ix * 100 + a_ix))
+                                                .ghost()
+                                                .small()
+                                                .label(if is_paused { "Resume" } else { "Pause" })
+                                                .tooltip(if is_paused {
+                                                    "Include this account in automatic rate-limit failover"
+                                                } else {
+                                                    "Pause this account from automatic rate-limit failover"
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_account_pause(
+                                                        acc_id_pause.clone(),
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
                                         .child(if is_active {
                                             div()
                                                 .px_2()
@@ -1176,10 +1344,11 @@ impl TylosAppView {
             .iter()
             .any(|s| s.provider == new_provider && s.cli_installed);
 
+        let (modal_w, modal_h) = crate::primitives::modal_viewport_size(window, 52.0, 46.0);
         v_flex()
             .id("agent-accounts-modal")
-            .w(gpui_kit::rems(52.))
-            .max_h(gpui_kit::rems(46.))
+            .w(modal_w)
+            .max_h(modal_h)
             .rounded(px(10.))
             .bg(bg_elevated())
             .border_1()
@@ -1217,6 +1386,36 @@ impl TylosAppView {
                         h_flex()
                             .gap_1p5()
                             .items_center()
+                            .child(
+                                Button::new("acc-autoswitch-toggle")
+                                    .small()
+                                    .with_variant(if self.settings.auto_switch_accounts {
+                                        gpui_kit::component::button::ButtonVariant::Primary
+                                    } else {
+                                        gpui_kit::component::button::ButtonVariant::Secondary
+                                    })
+                                    .label(if self.settings.auto_switch_accounts {
+                                        "Auto-Switch: ON"
+                                    } else {
+                                        "Auto-Switch: OFF"
+                                    })
+                                    .tooltip("Automatically fail over to the next healthy account on rate limit")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.auto_switch_accounts =
+                                            !this.settings.auto_switch_accounts;
+                                        this.persist_and_sync_account_settings(cx);
+                                        this.set_notice(
+                                            if this.settings.auto_switch_accounts {
+                                                "Automatic account failover enabled"
+                                            } else {
+                                                "Automatic account failover disabled"
+                                            },
+                                            false,
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    })),
+                            )
                             .child(
                                 Button::new("acc-refresh-btn")
                                     .secondary()
@@ -1311,7 +1510,6 @@ impl TylosAppView {
                     .id("acc-modal-scroll")
                     .flex_1()
                     .min_h_0()
-                    .max_h(px(560.))
                     .overflow_y_scrollbar()
                     .p_4()
                     .child(
@@ -1376,6 +1574,195 @@ impl TylosAppView {
                                 )
                             })
                             .children(provider_cards)
+                            // Agent CLI Version Checker & 1-Click Auto-Updater Card
+                            .child({
+                                let outdated_count = self
+                                    .cli_versions
+                                    .iter()
+                                    .filter(|v| v.update_available)
+                                    .count();
+                                let updating_any = self.cli_updating_id.is_some();
+                                v_flex()
+                                    .w_full()
+                                    .p_3()
+                                    .gap_2()
+                                    .rounded(px(8.))
+                                    .bg(bg_surface())
+                                    .border_1()
+                                    .border_color(border_subtle())
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .child(
+                                                        Icon::new(LucideIcon::Terminal)
+                                                            .size(px(13.))
+                                                            .text_color(accent()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(text_body())
+                                                            .font_weight(
+                                                                gpui_kit::FontWeight::SEMIBOLD,
+                                                            )
+                                                            .text_color(text_primary())
+                                                            .child("Agent CLI Updates"),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .when(outdated_count > 0, |r| {
+                                                        r.child(
+                                                            Button::new("cli-update-all-btn")
+                                                                .primary()
+                                                                .small()
+                                                                .disabled(updating_any)
+                                                                .label(SharedString::from(format!(
+                                                                    "Update All ({outdated_count})"
+                                                                )))
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.trigger_cli_update_all(
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        Button::new("cli-check-versions-btn")
+                                                            .secondary()
+                                                            .small()
+                                                            .loading(self.cli_versions_loading)
+                                                            .icon(LucideIcon::RefreshCw)
+                                                            .label("Check Versions")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.refresh_cli_versions(cx);
+                                                                },
+                                                            )),
+                                                    ),
+                                            ),
+                                    )
+                                    .when(self.cli_versions.is_empty(), |col| {
+                                        col.child(
+                                            div()
+                                                .text_size(text_meta())
+                                                .text_color(text_muted())
+                                                .child(if self.cli_versions_loading {
+                                                    "Checking installed Agent CLI versions against npm registry..."
+                                                } else {
+                                                    "Click 'Check Versions' to inspect Claude, Codex, OpenCode, Gemini, Antigravity & Copilot CLIs."
+                                                }),
+                                        )
+                                    })
+                                    .children(self.cli_versions.iter().enumerate().map(
+                                        |(cix, cli)| {
+                                            let cli_clone = cli.clone();
+                                            let is_updating = self.cli_updating_id.as_deref()
+                                                == Some(cli.id.as_str())
+                                                || self.cli_updating_id.as_deref() == Some("all");
+                                            let ver_label = match (
+                                                cli.installed_version.as_deref(),
+                                                cli.latest_version.as_deref(),
+                                            ) {
+                                                (Some(ins), Some(lat)) if cli.update_available => {
+                                                    format!("v{ins} → v{lat}")
+                                                }
+                                                (Some(ins), _) => format!("v{ins} (up to date)"),
+                                                (None, Some(lat)) => {
+                                                    format!("not installed (latest v{lat})")
+                                                }
+                                                (None, None) => "not installed".to_string(),
+                                            };
+                                            h_flex()
+                                                .px_2p5()
+                                                .py_1p5()
+                                                .rounded(px(6.))
+                                                .bg(bg_canvas())
+                                                .border_1()
+                                                .border_color(border_subtle())
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    h_flex()
+                                                        .gap_2()
+                                                        .items_center()
+                                                        .min_w_0()
+                                                        .child(
+                                                            div()
+                                                                .text_size(text_body())
+                                                                .font_weight(
+                                                                    gpui_kit::FontWeight::MEDIUM,
+                                                                )
+                                                                .text_color(text_primary())
+                                                                .child(SharedString::from(
+                                                                    cli.name.clone(),
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .font_family(mono_font_family())
+                                                                .text_size(text_meta())
+                                                                .text_color(if cli.update_available {
+                                                                    warning()
+                                                                } else if cli
+                                                                    .installed_version
+                                                                    .is_some()
+                                                                {
+                                                                    success()
+                                                                } else {
+                                                                    text_muted()
+                                                                })
+                                                                .child(SharedString::from(
+                                                                    ver_label,
+                                                                )),
+                                                        ),
+                                                )
+                                                .when(
+                                                    cli.update_available
+                                                        || cli.installed_version.is_none(),
+                                                    |r| {
+                                                        r.child(
+                                                            Button::new(("cli-upd", cix))
+                                                                .small()
+                                                                .with_variant(if cli.update_available {
+                                                                    gpui_kit::component::button::ButtonVariant::Primary
+                                                                } else {
+                                                                    gpui_kit::component::button::ButtonVariant::Secondary
+                                                                })
+                                                                .loading(is_updating)
+                                                                .disabled(updating_any)
+                                                                .label(if cli.update_available {
+                                                                    "Update"
+                                                                } else {
+                                                                    "Install"
+                                                                })
+                                                                .tooltip(SharedString::from(
+                                                                    cli.update_command.clone(),
+                                                                ))
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.trigger_cli_update(
+                                                                            cli_clone.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
+                                                    },
+                                                )
+                                        },
+                                    ))
+                            })
                             // Orca-style OAuth-First "Sign In to Add Account" Footer
                             .child(
                                 v_flex()

@@ -1118,6 +1118,139 @@ pub fn remove_multi_repo_worktrees(
     Ok(())
 }
 
+/// Applies Git cone-mode sparse checkout to `worktree_path` for fast, lightweight monorepo checkouts.
+pub fn apply_sparse_checkout(worktree_path: &Path, directories: &[String]) -> Result<()> {
+    let clean_dirs: Vec<String> = directories
+        .iter()
+        .map(|d| d.trim().replace('\\', "/").trim_matches('/').to_string())
+        .filter(|d| !d.is_empty() && !d.contains(".."))
+        .collect();
+    if clean_dirs.is_empty() {
+        return Ok(());
+    }
+    run_git_combined(worktree_path, &["sparse-checkout", "init", "--cone"])?;
+    let mut args: Vec<&str> = Vec::with_capacity(clean_dirs.len() + 2);
+    args.push("sparse-checkout");
+    args.push("set");
+    for d in &clean_dirs {
+        args.push(d.as_str());
+    }
+    run_git_combined(worktree_path, &args)?;
+    Ok(())
+}
+
+/// Cleanup & disk-usage metadata for one Git worktree (powers Orca-style Workspace Cleanup).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeCleanupCandidate {
+    pub path: PathBuf,
+    pub branch: String,
+    pub is_main: bool,
+    pub is_locked: bool,
+    pub is_prunable: bool,
+    pub is_dirty: bool,
+    pub dirty_files: usize,
+    pub ahead: usize,
+    pub behind: usize,
+    pub is_merged: bool,
+    pub size_bytes: u64,
+    pub last_activity_unix: u64,
+}
+
+/// Recursively computes total file size under `root` while strictly skipping symlinks & Windows
+/// NTFS junctions / reparse points (prevents double-counting shared `node_modules`).
+pub fn measure_dir_size_no_reparse(root: &Path) -> u64 {
+    fn walk(dir: &Path, depth: usize, acc: &mut u64) {
+        if depth == 0 {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            #[cfg(windows)]
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                continue;
+            }
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_file() {
+                *acc = acc.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                walk(&p, depth - 1, acc);
+            }
+        }
+    }
+    let mut total = 0u64;
+    if root.is_dir() {
+        walk(root, 12, &mut total);
+    }
+    total
+}
+
+/// Scans all worktrees for `repo_root` with disk usage, git cleanliness, merged status, and recency.
+pub fn scan_worktree_cleanup_candidates(
+    repo_root: &Path,
+    base_branch: Option<&str>,
+) -> Result<Vec<WorktreeCleanupCandidate>> {
+    let wts = list_worktrees(repo_root)?;
+    let base_ref = base_branch
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main");
+    let merged_raw = run_git_stdout(repo_root, &["branch", "--merged", base_ref], true)
+        .unwrap_or_default();
+    let merged_branches: HashSet<String> = merged_raw
+        .lines()
+        .map(|l| l.trim().trim_start_matches('*').trim_start_matches('+').trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut out = Vec::with_capacity(wts.len());
+    for wt in wts {
+        let branch = wt.branch.clone().unwrap_or_else(|| "detached".to_string());
+        let (dirty_files, ahead, behind) = if wt.path.is_dir() {
+            worktree_status_summary(&wt.path, Some(base_ref))
+                .map(|s| (s.dirty_files, s.ahead, s.behind))
+                .unwrap_or((0, 0, 0))
+        } else {
+            (0, 0, 0)
+        };
+        let size_bytes = if wt.path.is_dir() && !wt.is_main {
+            measure_dir_size_no_reparse(&wt.path)
+        } else {
+            0
+        };
+        let last_activity_unix = fs::metadata(&wt.path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let is_merged = !wt.is_main && merged_branches.contains(&branch);
+
+        out.push(WorktreeCleanupCandidate {
+            path: wt.path,
+            branch,
+            is_main: wt.is_main,
+            is_locked: wt.is_locked,
+            is_prunable: wt.is_prunable,
+            is_dirty: dirty_files > 0,
+            dirty_files,
+            ahead,
+            behind,
+            is_merged,
+            size_bytes,
+            last_activity_unix,
+        });
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1478,5 +1611,40 @@ mod tests {
         );
         assert!(res.is_err());
         assert_eq!(list_worktrees(&repo1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sparse_checkout_and_worktree_cleanup_scanner_work_cleanly() {
+        let (guard, repo, main_branch) = make_temp_repo("sparse_clean");
+        fs::create_dir_all(repo.join("packages/web")).unwrap();
+        fs::create_dir_all(repo.join("packages/mobile")).unwrap();
+        fs::write(repo.join("packages/web/index.ts"), "export const a = 1;\n").unwrap();
+        fs::write(repo.join("packages/mobile/app.ts"), "export const b = 2;\n").unwrap();
+        stage_all(&repo).unwrap();
+        commit(&repo, "chore: add monorepo packages").unwrap();
+
+        let wt_dest = guard.0.join("wt_sparse");
+        create_worktree(
+            &repo,
+            "feat/sparse-web",
+            Some(&main_branch),
+            Some(&wt_dest),
+            &WorktreeSetupOptions::default(),
+        )
+        .unwrap();
+        apply_sparse_checkout(&wt_dest, &["packages/web".to_string()]).unwrap();
+        assert!(wt_dest.join("packages/web/index.ts").is_file());
+        assert!(!wt_dest.join("packages/mobile/app.ts").exists());
+
+        let candidates = scan_worktree_cleanup_candidates(&repo, Some(&main_branch)).unwrap();
+        let wt_cand = candidates
+            .iter()
+            .find(|c| c.branch == "feat/sparse-web")
+            .expect("sparse worktree candidate should be listed");
+        assert!(!wt_cand.is_main);
+        assert!(wt_cand.is_merged);
+        assert!(wt_cand.size_bytes > 0);
+
+        remove_worktree(&repo, &wt_dest, true, Some("feat/sparse-web")).unwrap();
     }
 }

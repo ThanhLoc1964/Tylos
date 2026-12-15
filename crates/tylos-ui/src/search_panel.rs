@@ -229,57 +229,199 @@ impl TylosAppView {
                             .child(if running {
                                 "Searching workspace in parallel...".to_string()
                             } else {
-                                format!("{count} result(s) (capped at 500)")
+                                let file_count = self
+                                    .search_results
+                                    .iter()
+                                    .map(|h| &h.full_path)
+                                    .collect::<std::collections::HashSet<_>>()
+                                    .len();
+                                format!("{count} result(s) in {file_count} file(s)")
                             }),
                     ),
             )
-            .child(
+            .child({
+                // Group matches deterministically by file path preserving discovery order.
+                let mut groups: Vec<(std::path::PathBuf, String, Vec<(usize, usize, usize, String)>)> =
+                    Vec::new();
+                let mut group_idx: std::collections::HashMap<std::path::PathBuf, usize> =
+                    std::collections::HashMap::new();
+                for hit in &self.search_results {
+                    let entry_ix = if let Some(&ix) = group_idx.get(&hit.full_path) {
+                        ix
+                    } else {
+                        let rel = hit.relative_path.to_string_lossy().replace('\\', "/");
+                        let label = format!("{}/{}", hit.root_name, rel);
+                        let ix = groups.len();
+                        group_idx.insert(hit.full_path.clone(), ix);
+                        groups.push((hit.full_path.clone(), label, Vec::new()));
+                        ix
+                    };
+                    groups[entry_ix].2.push((
+                        hit.line_number,
+                        hit.column.max(1),
+                        hit.match_len,
+                        hit.line_text.clone(),
+                    ));
+                }
+
                 div()
                     .id("search-results-scroll")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
-                    .p_1p5()
-                    .children(self.search_results.iter().enumerate().map(|(ix, hit)| {
-                        let path = hit.full_path.clone();
-                        let line = hit.line_number;
-                        let col = hit.column.max(1);
-                        let rel = hit.relative_path.to_string_lossy().replace('\\', "/");
-                        let header = format!("{}/{} :{}:{}", hit.root_name, rel, line, col);
-                        let preview = hit.line_text.clone();
+                    .pl_1p5()
+                    .pr_3p5()
+                    .py_1p5()
+                    .children(groups.into_iter().enumerate().map(|(g_ix, (file_path, file_label, matches))| {
+                        let collapsed = self.search_collapsed_files.contains(&file_path);
+                        let match_cnt = matches.len();
+                        let fname = file_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("");
+                        let (f_icon, f_color) = file_icon_and_color(fname);
+                        let path_toggle = file_path.clone();
+                        let path_replace_file = file_path.clone();
 
                         v_flex()
-                            .id(("search-hit", ix))
-                            .p_2()
-                            .mb_1()
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(bg_elevated()))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_file_in_tab_at(
-                                    path.clone(),
-                                    Some((line, col)),
-                                    window,
-                                    cx,
-                                );
-                            }))
+                            .id(("search-file-group", g_ix))
+                            .mb_1p5()
                             .child(
-                                div()
-                                    .text_size(text_body())
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(accent())
-                                    .truncate()
-                                    .child(SharedString::from(header)),
+                                h_flex()
+                                    .id(("search-file-hdr", g_ix))
+                                    .px_1p5()
+                                    .py_1()
+                                    .gap_1p5()
+                                    .rounded(px(5.))
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .bg(bg_surface())
+                                    .hover(|s| s.bg(bg_elevated()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.search_collapsed_files.contains(&path_toggle) {
+                                            this.search_collapsed_files.remove(&path_toggle);
+                                        } else {
+                                            this.search_collapsed_files.insert(path_toggle.clone());
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        Icon::new(if collapsed {
+                                            LucideIcon::ChevronRight
+                                        } else {
+                                            LucideIcon::ChevronDown
+                                        })
+                                        .size(icon_xs())
+                                        .text_color(text_muted()),
+                                    )
+                                    .child(Icon::new(f_icon).size(icon_sm()).text_color(f_color))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(text_body())
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(text_primary())
+                                            .truncate()
+                                            .child(SharedString::from(file_label)),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(99.))
+                                            .bg(bg_elevated())
+                                            .text_size(text_badge())
+                                            .text_color(text_muted())
+                                            .child(SharedString::from(match_cnt.to_string())),
+                                    )
+                                    .child(
+                                        Button::new(("search-replace-file", g_ix))
+                                            .ghost()
+                                            .small()
+                                            .icon(Icon::new(LucideIcon::Replace).size(icon_xs()))
+                                            .tooltip("Replace all matches in this file")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.replace_in_search_file(
+                                                    path_replace_file.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .font_family(mono_font_family())
-                                    .text_size(text_meta())
-                                    .text_color(text_secondary())
-                                    .truncate()
-                                    .child(SharedString::from(preview)),
-                            )
-                    })),
-            )
+                            .when(!collapsed, |el| {
+                                el.children(matches.into_iter().enumerate().map(
+                                    |(m_ix, (line, col, match_len, preview))| {
+                                        let p_open = file_path.clone();
+                                        let p_rep = file_path.clone();
+                                        let row_id = g_ix * 10_000 + m_ix;
+                                        h_flex()
+                                            .id(("search-hit", row_id))
+                                            .pl_5()
+                                            .pr_1p5()
+                                            .py_1()
+                                            .gap_1p5()
+                                            .rounded(px(4.))
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(bg_elevated()))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_file_in_tab_at(
+                                                    p_open.clone(),
+                                                    Some((line, col)),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(
+                                                div()
+                                                    .w(px(44.))
+                                                    .flex_shrink_0()
+                                                    .font_family(mono_font_family())
+                                                    .text_size(text_meta())
+                                                    .text_color(accent())
+                                                    .child(SharedString::from(format!(
+                                                        "{line}:{col}"
+                                                    ))),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .font_family(mono_font_family())
+                                                    .text_size(text_meta())
+                                                    .text_color(text_secondary())
+                                                    .truncate()
+                                                    .child(SharedString::from(preview)),
+                                            )
+                                            .child(
+                                                Button::new(("search-replace-one", row_id))
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(
+                                                        Icon::new(LucideIcon::Check).size(icon_xs()),
+                                                    )
+                                                    .tooltip("Replace this match")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            this.replace_single_search_match(
+                                                                p_rep.clone(),
+                                                                line,
+                                                                col,
+                                                                match_len,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                    },
+                                ))
+                            })
+                    }))
+            })
     }
 }

@@ -21,8 +21,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 use tylos_workspace::{
     ImportedProjectContextEntry, PersistedMessage, PersistedMessageRole, PersistedToolCall,
-    strip_jsonc_comments_and_trailing_commas,
+    PlanStep, PlanStepStatus, TaskArtifactKind, strip_jsonc_comments_and_trailing_commas,
 };
+
+const MAX_IMPORTED_ARTIFACTS: usize = 16;
+const MAX_IMPORTED_ARTIFACT_CHARS: usize = 256_000;
+const MAX_IMPORTED_THINKING_CHARS: usize = 12_000;
+const MAX_IMPORTED_TOOL_ARGS_CHARS: usize = 2_000;
+const MAX_IMPORTED_CONTEXT_SUMMARY_CHARS: usize = 16_000;
 
 /// External application or agent CLI where a historical conversation originated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -280,13 +286,34 @@ pub fn group_sessions_by_project(
     list
 }
 
-/// Full lazy-loaded conversation transcript + optional companion artifacts.
+/// Full companion artifact (plan, walkthrough, task list, report, or project memory)
+/// discovered alongside an external AI conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalChatArtifact {
+    pub name: String,
+    pub title: String,
+    pub kind: TaskArtifactKind,
+    pub content: String,
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub request_feedback: bool,
+    #[serde(default)]
+    pub updated_at_unix: u64,
+}
+
+/// Full lazy-loaded conversation transcript + optional companion artifacts & plan checklist.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalChatTranscript {
     pub summary: ExternalChatSessionSummary,
     pub messages: Vec<PersistedMessage>,
-    /// Pairs of `(artifact_name, bounded_markdown_content)`.
-    pub artifacts: Vec<(String, String)>,
+    /// Full companion artifacts (plans, walkthroughs, task docs, memory files).
+    pub artifacts: Vec<ExternalChatArtifact>,
+    /// Structured plan / checklist steps extracted from tool calls or task/plan artifacts.
+    #[serde(default)]
+    pub plan_steps: Vec<PlanStep>,
 }
 
 /// Formatted single conversation ready to be attached as a composer context chip.
@@ -303,6 +330,13 @@ pub struct AttachedConversationContext {
 /// Discovers external conversation metadata across all supported local AI apps/CLIs.
 /// Safe to invoke from a background blocking thread; per-source errors are silently skipped.
 pub fn discover_all_external_sessions() -> Vec<ExternalChatSessionSummary> {
+    discover_all_external_sessions_with_options(false)
+}
+
+/// Discovers external conversations across all local sources plus optional Windows WSL distros.
+pub fn discover_all_external_sessions_with_options(
+    include_wsl: bool,
+) -> Vec<ExternalChatSessionSummary> {
     let mut all = Vec::new();
     let Some(home) = dirs::home_dir() else {
         return all;
@@ -318,6 +352,10 @@ pub fn discover_all_external_sessions() -> Vec<ExternalChatSessionSummary> {
         all.extend(scan_cursor_sessions(&config_dir, 500));
     }
 
+    if include_wsl {
+        all.extend(scan_wsl_external_sessions(80));
+    }
+
     // Deduplicate by composite ID keeping the freshest record.
     all.sort_by(|a, b| b.updated_at_unix.cmp(&a.updated_at_unix));
     let mut seen = HashSet::new();
@@ -325,28 +363,76 @@ pub fn discover_all_external_sessions() -> Vec<ExternalChatSessionSummary> {
     all
 }
 
-/// Lazy-loads full conversation turns + companion artifacts for any discovered session.
+/// Discovers Codex, Claude Code, and OpenCode sessions residing inside Windows WSL2 distributions
+/// (`\\wsl.localhost\<distro>\home\<user>`), tagging titles & workspace hints with `[WSL:<distro>]`.
+pub fn scan_wsl_external_sessions(limit_per_distro: usize) -> Vec<ExternalChatSessionSummary> {
+    #[cfg(not(windows))]
+    {
+        let _ = limit_per_distro;
+        Vec::new()
+    }
+    #[cfg(windows)]
+    {
+        let mut out = Vec::new();
+        for distro in crate::runtime_ops::discover_wsl_distros().into_iter().take(4) {
+            let home_root = PathBuf::from(format!(r"\\wsl.localhost\{distro}\home"));
+            let Ok(users) = fs::read_dir(&home_root) else {
+                continue;
+            };
+            for user_entry in users.flatten().take(3) {
+                let wsl_home = user_entry.path();
+                if !wsl_home.is_dir() {
+                    continue;
+                }
+                let mut found = Vec::new();
+                found.extend(scan_codex_sessions(&wsl_home, limit_per_distro));
+                found.extend(scan_claude_code_sessions(&wsl_home, limit_per_distro));
+                found.extend(scan_opencode_sessions(&wsl_home, limit_per_distro));
+                for mut s in found {
+                    s.id = format!("wsl-{distro}:{}", s.id);
+                    if !s.title.starts_with("[WSL:") {
+                        s.title = format!("[WSL:{distro}] {}", s.title);
+                    }
+                    out.push(s);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Lazy-loads full conversation turns, structured plan steps, and untruncated companion artifacts
+/// for any discovered external session.
 pub fn load_external_transcript(
     summary: &ExternalChatSessionSummary,
 ) -> Result<ExternalChatTranscript> {
-    let mut messages = match &summary.locator {
+    let (mut messages, mut plan_steps, extra_artifact_paths) = match &summary.locator {
         ExternalSessionLocator::Antigravity { brain_dir, .. } => {
-            load_antigravity_transcript_messages(brain_dir)?
+            let (msgs, steps) = load_antigravity_transcript_data(brain_dir)?;
+            (msgs, steps, collect_antigravity_brain_artifacts(brain_dir))
         }
-        ExternalSessionLocator::CodexRollout { path } => load_codex_rollout_messages(path)?,
-        ExternalSessionLocator::ClaudeJsonl { path } => load_claude_jsonl_messages(path)?,
+        ExternalSessionLocator::CodexRollout { path } => {
+            let (msgs, steps) = load_codex_rollout_data(path)?;
+            (msgs, steps, Vec::new())
+        }
+        ExternalSessionLocator::ClaudeJsonl { path } => load_claude_jsonl_data(path)?,
         ExternalSessionLocator::ClaudeProjectMemory { files } => {
-            load_claude_memory_files_messages(files)?
+            (load_claude_memory_files_messages(files)?, Vec::new(), files.clone())
         }
         ExternalSessionLocator::CursorGlobalDb {
             db_path,
             composer_id,
-        } => load_cursor_composer_messages(db_path, composer_id)?,
+        } => load_cursor_composer_data(db_path, composer_id)?,
         ExternalSessionLocator::OpenCodeDb {
             db_path,
             session_id,
-        } => load_opencode_session_messages(db_path, session_id)?,
-        ExternalSessionLocator::GeminiSession { path } => load_gemini_session_messages(path)?,
+        } => {
+            let (msgs, steps) = load_opencode_session_data(db_path, session_id)?;
+            (msgs, steps, Vec::new())
+        }
+        ExternalSessionLocator::GeminiSession { path } => {
+            (load_gemini_session_messages(path)?, Vec::new(), Vec::new())
+        }
         ExternalSessionLocator::ChatGptExportFile {
             path,
             conversation_index,
@@ -357,7 +443,9 @@ pub fn load_external_transcript(
             }
             bail!("Exported conversation index out of bounds");
         }
-        ExternalSessionLocator::MarkdownFile { path } => load_markdown_file_messages(path)?,
+        ExternalSessionLocator::MarkdownFile { path } => {
+            (load_markdown_file_messages(path)?, Vec::new(), Vec::new())
+        }
     };
 
     // Fallback: if no full transcript messages were found on disk, preserve the preview so
@@ -374,22 +462,45 @@ pub fn load_external_transcript(
         });
     }
 
+    // Merge summary artifact paths + any newly discovered on-disk artifact paths without duplicates.
+    let mut merged_art_paths: Vec<PathBuf> = Vec::new();
+    let mut seen_art_keys: HashSet<String> = HashSet::new();
+    for p in summary
+        .artifact_paths
+        .iter()
+        .chain(extra_artifact_paths.iter())
+    {
+        let key = normalize_path_key(p);
+        if !key.is_empty() && seen_art_keys.insert(key) {
+            merged_art_paths.push(p.clone());
+        }
+    }
+    sort_artifact_paths_by_priority(&mut merged_art_paths);
+
     let mut artifacts = Vec::new();
-    for art_path in summary.artifact_paths.iter().take(4) {
-        if let Ok(raw) = fs::read_to_string(art_path) {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                let name = art_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("artifact.md")
-                    .to_string();
-                artifacts.push((name, truncate_chars(trimmed, 6_000)));
+    for art_path in merged_art_paths.iter().take(MAX_IMPORTED_ARTIFACTS) {
+        if let Some(art) = load_external_artifact_from_path(art_path) {
+            artifacts.push(art);
+        }
+    }
+
+    // Fallback: if the transcript had no explicit plan tool calls (`update_steps`/`update_plan`/
+    // `TodoWrite`), extract structured checklist steps from `task.md` or plan artifacts.
+    if plan_steps.is_empty() {
+        for art in &artifacts {
+            let lower = art.name.to_ascii_lowercase();
+            if lower.contains("task") || art.kind == TaskArtifactKind::Plan {
+                let parsed = parse_markdown_checklist_steps(&art.content);
+                if !parsed.is_empty() {
+                    plan_steps = parsed;
+                    break;
+                }
             }
         }
     }
 
     let mut updated_summary = summary.clone();
+    updated_summary.artifact_paths = merged_art_paths;
     if !messages.is_empty() {
         updated_summary.message_count_hint = messages.len();
     }
@@ -398,7 +509,270 @@ pub fn load_external_transcript(
         summary: updated_summary,
         messages,
         artifacts,
+        plan_steps,
     })
+}
+
+/// Directly reloads an external conversation from disk by its persisted `external_import_id`
+/// (e.g. `"antigravity:<uuid>"`, `"codex:<id>"`, `"cursor:<composer_id>"`, `"opencode:<id>"`),
+/// using O(1) direct lookups where possible so re-syncing or upgrading imported tasks is instant.
+pub fn reload_external_transcript_by_import_id(
+    external_import_id: &str,
+) -> Result<ExternalChatTranscript> {
+    let Some((src_id, native_id)) = external_import_id.split_once(':') else {
+        bail!("invalid external_import_id '{external_import_id}'");
+    };
+    let home = dirs::home_dir().context("could not resolve user home directory")?;
+
+    match src_id {
+        "antigravity" => {
+            let agy_root = home.join(".gemini").join("antigravity");
+            let brain_dir = agy_root.join("brain").join(native_id);
+            if !brain_dir.is_dir() {
+                bail!("Antigravity conversation directory not found: {}", brain_dir.display());
+            }
+            let artifacts = collect_antigravity_brain_artifacts(&brain_dir);
+            let mut title = String::new();
+            let mut preview = String::new();
+            let mut workspace_paths = Vec::new();
+            let mut updated_at_unix = file_mtime_unix(&brain_dir);
+
+            let db_path = agy_root.join("conversation_summaries.db");
+            if let Ok(conn) = open_sqlite_readonly(&db_path)
+                && let Ok((t, p, last_mod, ws_uris)) = conn.query_row(
+                    "SELECT title, preview, last_modified_time, workspace_uris \
+                     FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
+                    [native_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0).unwrap_or_default(),
+                            row.get::<_, String>(1).unwrap_or_default(),
+                            row.get::<_, String>(2).unwrap_or_default(),
+                            row.get::<_, String>(3).unwrap_or_default(),
+                        ))
+                    },
+                )
+            {
+                if !t.trim().is_empty() {
+                    title = t.trim().to_string();
+                }
+                if !p.trim().is_empty() {
+                    preview = truncate_chars(p.trim(), 160);
+                }
+                workspace_paths = expand_workspace_paths(parse_uri_json_array(&ws_uris));
+                if let Some(ts) = parse_iso_timestamp_to_unix(&last_mod) {
+                    updated_at_unix = ts;
+                }
+            }
+            if let Some(tfile) = resolve_antigravity_transcript_path(&brain_dir) {
+                updated_at_unix = updated_at_unix.max(file_mtime_unix(&tfile));
+                if title.is_empty()
+                    && let Some(first) = peek_first_antigravity_user_prompt(&tfile)
+                {
+                    title = truncate_chars(&first, 72);
+                    if preview.is_empty() {
+                        preview = truncate_chars(&first, 160);
+                    }
+                }
+            }
+            if title.is_empty() {
+                title = format!("Antigravity {}", &native_id[..native_id.len().min(8)]);
+            }
+
+            let summary = ExternalChatSessionSummary {
+                id: external_import_id.to_string(),
+                native_session_id: native_id.to_string(),
+                source: ExternalHistorySource::Antigravity,
+                title,
+                preview,
+                workspace_paths,
+                git_branch: None,
+                model: None,
+                updated_at_unix,
+                message_count_hint: 2,
+                artifact_paths: artifacts,
+                locator: ExternalSessionLocator::Antigravity {
+                    brain_dir,
+                    conversation_id: native_id.to_string(),
+                },
+            };
+            load_external_transcript(&summary)
+        }
+        "codex" => {
+            let state_db = home.join(".codex").join("state_5.sqlite");
+            if let Ok(conn) = open_sqlite_readonly(&state_db)
+                && let Ok((title, cwd, updated_at, rollout_path, git_branch, provider)) = conn
+                    .query_row(
+                        "SELECT title, cwd, updated_at, rollout_path, git_branch, model_provider \
+                         FROM threads WHERE id = ?1 LIMIT 1",
+                        [native_id],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0).unwrap_or_default(),
+                                row.get::<_, String>(1).unwrap_or_default(),
+                                row.get::<_, i64>(2).unwrap_or(0),
+                                row.get::<_, String>(3).unwrap_or_default(),
+                                row.get::<_, Option<String>>(4).ok().flatten(),
+                                row.get::<_, String>(5).unwrap_or_default(),
+                            ))
+                        },
+                    )
+            {
+                let rpath = PathBuf::from(&rollout_path);
+                if rpath.is_file() {
+                    let clean_title = if title.trim().is_empty() {
+                        format!("Codex {}", &native_id[..native_id.len().min(8)])
+                    } else {
+                        truncate_chars(title.trim(), 90)
+                    };
+                    let summary = ExternalChatSessionSummary {
+                        id: external_import_id.to_string(),
+                        native_session_id: native_id.to_string(),
+                        source: ExternalHistorySource::Codex,
+                        title: clean_title.clone(),
+                        preview: truncate_chars(&clean_title, 160),
+                        workspace_paths: if cwd.trim().is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![PathBuf::from(cwd.trim())]
+                        },
+                        git_branch: git_branch.filter(|b| !b.trim().is_empty()),
+                        model: (!provider.trim().is_empty()).then_some(provider),
+                        updated_at_unix: normalize_unix_secs(updated_at.max(0) as u64),
+                        message_count_hint: 4,
+                        artifact_paths: Vec::new(),
+                        locator: ExternalSessionLocator::CodexRollout { path: rpath },
+                    };
+                    return load_external_transcript(&summary);
+                }
+            }
+            let sessions = scan_codex_sessions(&home, 500);
+            let sum = sessions
+                .into_iter()
+                .find(|s| s.id == external_import_id)
+                .context("Codex session not found on disk")?;
+            load_external_transcript(&sum)
+        }
+        "cursor" => {
+            let config_dir = dirs::config_dir().context("could not resolve config directory")?;
+            let db_path = config_dir
+                .join("Cursor")
+                .join("User")
+                .join("globalStorage")
+                .join("state.vscdb");
+            let conn = open_sqlite_readonly(&db_path)?;
+            let key = format!("composerData:{native_id}");
+            let raw: String = conn.query_row(
+                "SELECT value FROM cursorDiskKV WHERE key = ?1",
+                [&key],
+                |r| r.get(0),
+            )?;
+            let v: Value = serde_json::from_str(&raw)?;
+            let name = v
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Cursor Chat {}", &native_id[..native_id.len().min(8)]));
+            let subtitle = v
+                .get("subtitle")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let updated_ms = v
+                .get("lastUpdatedAt")
+                .or_else(|| v.get("createdAt"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let summary = ExternalChatSessionSummary {
+                id: external_import_id.to_string(),
+                native_session_id: native_id.to_string(),
+                source: ExternalHistorySource::Cursor,
+                title: truncate_chars(&name, 90),
+                preview: truncate_chars(subtitle, 160),
+                workspace_paths: extract_cursor_workspace_hints(&v),
+                git_branch: None,
+                model: v
+                    .pointer("/modelConfig/modelName")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                updated_at_unix: normalize_unix_secs(updated_ms),
+                message_count_hint: 4,
+                artifact_paths: Vec::new(),
+                locator: ExternalSessionLocator::CursorGlobalDb {
+                    db_path,
+                    composer_id: native_id.to_string(),
+                },
+            };
+            load_external_transcript(&summary)
+        }
+        "opencode" => {
+            let db_path = home
+                .join(".local")
+                .join("share")
+                .join("opencode")
+                .join("opencode.db");
+            let conn = open_sqlite_readonly(&db_path)?;
+            let (title, directory, model, time_updated): (String, String, Option<String>, i64) =
+                conn.query_row(
+                    "SELECT title, directory, model, time_updated FROM session WHERE id = ?1 LIMIT 1",
+                    [native_id],
+                    |row| {
+                        Ok((
+                            row.get(0).unwrap_or_default(),
+                            row.get(1).unwrap_or_default(),
+                            row.get(2).ok().flatten(),
+                            row.get(3).unwrap_or(0),
+                        ))
+                    },
+                )?;
+            let clean_title = if title.trim().is_empty() {
+                format!("OpenCode {}", &native_id[..native_id.len().min(10)])
+            } else {
+                title.trim().to_string()
+            };
+            let summary = ExternalChatSessionSummary {
+                id: external_import_id.to_string(),
+                native_session_id: native_id.to_string(),
+                source: ExternalHistorySource::OpenCode,
+                title: truncate_chars(&clean_title, 90),
+                preview: truncate_chars(&clean_title, 160),
+                workspace_paths: if directory.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![PathBuf::from(directory.trim())]
+                },
+                git_branch: None,
+                model,
+                updated_at_unix: normalize_unix_secs(time_updated.max(0) as u64),
+                message_count_hint: 4,
+                artifact_paths: Vec::new(),
+                locator: ExternalSessionLocator::OpenCodeDb {
+                    db_path,
+                    session_id: native_id.to_string(),
+                },
+            };
+            load_external_transcript(&summary)
+        }
+        "claude" => {
+            let sessions = scan_claude_code_sessions(&home, 400);
+            let sum = sessions
+                .into_iter()
+                .find(|s| s.id == external_import_id)
+                .context("Claude Code session not found on disk")?;
+            load_external_transcript(&sum)
+        }
+        "gemini" => {
+            let sessions = scan_gemini_cli_sessions(&home, 200);
+            let sum = sessions
+                .into_iter()
+                .find(|s| s.id == external_import_id)
+                .context("Gemini CLI session not found on disk")?;
+            load_external_transcript(&sum)
+        }
+        _ => bail!("Direct re-sync not supported for source '{src_id}'"),
+    }
 }
 
 /// Imports an arbitrary exported chat file (ChatGPT Web `conversations.json`, Claude Web export,
@@ -419,17 +793,22 @@ pub fn parse_export_file_transcripts(path: &Path) -> Result<Vec<ExternalChatTran
 
     if ext == "jsonl" {
         // Auto-detect Antigravity / Codex / Claude JSONL format.
-        let msgs = load_codex_rollout_messages(path)
+        let (msgs, plan_steps) = load_codex_rollout_data(path)
             .ok()
-            .filter(|m| !m.is_empty())
-            .or_else(|| load_claude_jsonl_messages(path).ok().filter(|m| !m.is_empty()))
+            .filter(|(m, _)| !m.is_empty())
+            .or_else(|| {
+                load_claude_jsonl_data(path)
+                    .ok()
+                    .filter(|(m, _, _)| !m.is_empty())
+                    .map(|(m, p, _)| (m, p))
+            })
             .or_else(|| {
                 let raw = fs::read_to_string(path).ok()?;
-                let parsed = parse_antigravity_transcript_str(&raw);
+                let (parsed, steps) = parse_antigravity_transcript_with_plan(&raw);
                 if parsed.is_empty() {
                     None
                 } else {
-                    Some(parsed)
+                    Some((parsed, steps))
                 }
             })
             .unwrap_or_default();
@@ -465,6 +844,7 @@ pub fn parse_export_file_transcripts(path: &Path) -> Result<Vec<ExternalChatTran
             summary,
             messages: msgs,
             artifacts: Vec::new(),
+            plan_steps,
         }]);
     }
 
@@ -498,6 +878,7 @@ pub fn parse_export_file_transcripts(path: &Path) -> Result<Vec<ExternalChatTran
             summary,
             messages: msgs,
             artifacts: Vec::new(),
+            plan_steps: Vec::new(),
         }]);
     }
 
@@ -712,6 +1093,7 @@ fn parse_single_chatgpt_web_conversation(
         },
         messages,
         artifacts: Vec::new(),
+        plan_steps: Vec::new(),
     })
 }
 
@@ -795,6 +1177,7 @@ fn parse_single_claude_web_conversation(
         },
         messages,
         artifacts: Vec::new(),
+        plan_steps: Vec::new(),
     })
 }
 
@@ -867,6 +1250,7 @@ fn parse_generic_messages_conversation(
         },
         messages,
         artifacts: Vec::new(),
+        plan_steps: Vec::new(),
     })
 }
 
@@ -947,17 +1331,31 @@ pub fn build_attached_context(
         }
     }
 
+    if !transcript.plan_steps.is_empty() {
+        body.push_str("\n#### Plan Steps\n");
+        for step in transcript.plan_steps.iter().take(20) {
+            let mark = match step.status {
+                PlanStepStatus::Done => "x",
+                PlanStepStatus::InProgress => "/",
+                PlanStepStatus::Failed => "!",
+                PlanStepStatus::Skipped => "-",
+                PlanStepStatus::Pending => " ",
+            };
+            body.push_str(&format!("- [{mark}] {}\n", step.title));
+        }
+    }
+
     let mut attached_art_count = 0usize;
     if include_artifacts && art_budget > 0 {
         let mut art_used = 0usize;
-        for (name, content) in &transcript.artifacts {
+        for art in &transcript.artifacts {
             let remaining = art_budget.saturating_sub(art_used);
             if remaining < 120 {
                 break;
             }
-            let snippet = truncate_chars(content.trim(), remaining.saturating_sub(40));
-            body.push_str(&format!("\n#### Artifact: {name}\n{snippet}\n"));
-            art_used += snippet.chars().count() + name.len() + 20;
+            let snippet = truncate_chars(art.content.trim(), remaining.saturating_sub(40));
+            body.push_str(&format!("\n#### Artifact: {}\n{snippet}\n", art.name));
+            art_used += snippet.chars().count() + art.name.len() + 20;
             attached_art_count += 1;
         }
     }
@@ -1084,11 +1482,7 @@ fn scan_antigravity_sessions(home: &Path, limit: usize) -> Vec<ExternalChatSessi
             for row in rows.flatten() {
                 let (conv_id, title, preview, step_count, last_mod, ws_uris) = row;
                 let brain_dir = brain_root.join(&conv_id);
-                let has_transcript = brain_dir
-                    .join(".system_generated")
-                    .join("logs")
-                    .join("transcript.jsonl")
-                    .is_file();
+                let has_transcript = resolve_antigravity_transcript_path(&brain_dir).is_some();
                 let artifacts = collect_antigravity_brain_artifacts(&brain_dir);
                 if !has_transcript && artifacts.is_empty() && preview.trim().is_empty() {
                     continue;
@@ -1139,22 +1533,16 @@ fn scan_antigravity_sessions(home: &Path, limit: usize) -> Vec<ExternalChatSessi
             if seen_conv_ids.contains(&name) {
                 continue;
             }
-            let tfile = p
-                .join(".system_generated")
-                .join("logs")
-                .join("transcript.jsonl");
-            if tfile.is_file() {
+            if let Some(tfile) = resolve_antigravity_transcript_path(&p) {
                 dirs_with_mtime.push((file_mtime_unix(&tfile), p, name));
             }
         }
         dirs_with_mtime.sort_by(|a, b| b.0.cmp(&a.0));
         let remaining = limit.saturating_sub(results.len());
         for (mtime, brain_dir, conv_id) in dirs_with_mtime.into_iter().take(remaining) {
-            let tfile = brain_dir
-                .join(".system_generated")
-                .join("logs")
-                .join("transcript.jsonl");
-            let first_prompt = peek_first_antigravity_user_prompt(&tfile).unwrap_or_default();
+            let first_prompt = resolve_antigravity_transcript_path(&brain_dir)
+                .and_then(|tfile| peek_first_antigravity_user_prompt(&tfile))
+                .unwrap_or_default();
             let title = if first_prompt.is_empty() {
                 format!("Antigravity {}", &conv_id[..conv_id.len().min(8)])
             } else {
@@ -1200,24 +1588,26 @@ fn collect_antigravity_brain_artifacts(brain_dir: &Path) -> Vec<PathBuf> {
             out.push(p);
         }
     }
-    // Prioritize plan/walkthrough/task artifacts first.
-    out.sort_by_key(|p| {
-        let lower = p
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if lower.contains("plan") {
-            0
-        } else if lower.contains("walkthrough") {
-            1
-        } else if lower.contains("task") {
-            2
-        } else {
-            3
-        }
-    });
+    sort_artifact_paths_by_priority(&mut out);
     out
+}
+
+/// Prefers Antigravity's untruncated `transcript_full.jsonl` over the compact truncated `transcript.jsonl`.
+fn resolve_antigravity_transcript_path(brain_dir: &Path) -> Option<PathBuf> {
+    let logs_dir = brain_dir.join(".system_generated").join("logs");
+    let full = logs_dir.join("transcript_full.jsonl");
+    if full.is_file()
+        && fs::metadata(&full)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false)
+    {
+        return Some(full);
+    }
+    let compact = logs_dir.join("transcript.jsonl");
+    if compact.is_file() {
+        return Some(compact);
+    }
+    None
 }
 
 fn peek_first_antigravity_user_prompt(transcript_path: &Path) -> Option<String> {
@@ -1239,22 +1629,26 @@ fn peek_first_antigravity_user_prompt(transcript_path: &Path) -> Option<String> 
     None
 }
 
-fn load_antigravity_transcript_messages(brain_dir: &Path) -> Result<Vec<PersistedMessage>> {
-    let tfile = brain_dir
-        .join(".system_generated")
-        .join("logs")
-        .join("transcript.jsonl");
-    if !tfile.is_file() {
-        return Ok(Vec::new());
-    }
+fn load_antigravity_transcript_data(
+    brain_dir: &Path,
+) -> Result<(Vec<PersistedMessage>, Vec<PlanStep>)> {
+    let Some(tfile) = resolve_antigravity_transcript_path(brain_dir) else {
+        return Ok((Vec::new(), Vec::new()));
+    };
     let raw = fs::read_to_string(&tfile)
         .with_context(|| format!("failed to read Antigravity transcript '{}'", tfile.display()))?;
-    Ok(parse_antigravity_transcript_str(&raw))
+    Ok(parse_antigravity_transcript_with_plan(&raw))
 }
 
-/// Parses Antigravity `transcript.jsonl` lines into clean [`PersistedMessage`] turns.
+/// Parses Antigravity `transcript_full.jsonl` / `transcript.jsonl` lines into clean [`PersistedMessage`] turns.
 pub fn parse_antigravity_transcript_str(raw: &str) -> Vec<PersistedMessage> {
+    parse_antigravity_transcript_with_plan(raw).0
+}
+
+/// Parses Antigravity transcript lines into `(messages, latest_plan_steps)`.
+pub fn parse_antigravity_transcript_with_plan(raw: &str) -> (Vec<PersistedMessage>, Vec<PlanStep>) {
     let mut messages: Vec<PersistedMessage> = Vec::new();
+    let mut latest_plan_steps: Vec<PlanStep> = Vec::new();
     let mut seq = 0usize;
 
     for line in raw.lines() {
@@ -1291,7 +1685,7 @@ pub fn parse_antigravity_transcript_str(raw: &str) -> Vec<PersistedMessage> {
                             role: PersistedMessageRole::System,
                             content: format!(
                                 "Prior compacted Antigravity session summary:\n{}",
-                                truncate_chars(&ctx_summary, 4_500)
+                                truncate_chars(&ctx_summary, MAX_IMPORTED_CONTEXT_SUMMARY_CHARS)
                             ),
                             thinking: None,
                             tool_calls: Vec::new(),
@@ -1336,9 +1730,17 @@ pub fn parse_antigravity_transcript_str(raw: &str) -> Vec<PersistedMessage> {
                             .and_then(Value::as_str)
                             .unwrap_or("tool")
                             .to_string();
-                        let args_json = tc
-                            .get("arguments")
-                            .or_else(|| tc.get("args"))
+                        let raw_args_val = tc.get("arguments").or_else(|| tc.get("args"));
+
+                        // Extract live structured plan checklist updates (`update_steps`).
+                        if name == "update_steps"
+                            && let Some(parsed_steps) =
+                                extract_plan_steps_from_tool_args(raw_args_val)
+                        {
+                            latest_plan_steps = parsed_steps;
+                        }
+
+                        let args_json = raw_args_val
                             .map(|a| {
                                 if let Some(s) = a.as_str() {
                                     s.to_string()
@@ -1354,7 +1756,7 @@ pub fn parse_antigravity_transcript_str(raw: &str) -> Vec<PersistedMessage> {
                                 .map(str::to_string)
                                 .unwrap_or_else(|| format!("agy-tc-{seq}-{ti}")),
                             name,
-                            arguments_json: truncate_chars(&args_json, 500),
+                            arguments_json: truncate_chars(&args_json, MAX_IMPORTED_TOOL_ARGS_CHARS),
                             status: "completed".to_string(),
                             output: None,
                         });
@@ -1375,10 +1777,8 @@ pub fn parse_antigravity_transcript_str(raw: &str) -> Vec<PersistedMessage> {
                         }
                         last.content.push_str(text);
                     }
-                    if let Some(th) = thinking
-                        && last.thinking.is_none()
-                    {
-                        last.thinking = Some(truncate_chars(th, 2_000));
+                    if let Some(th) = thinking {
+                        append_thinking_bounded(&mut last.thinking, th);
                     }
                     last.tool_calls.extend(tool_calls);
                     if ts > 0 {
@@ -1390,7 +1790,7 @@ pub fn parse_antigravity_transcript_str(raw: &str) -> Vec<PersistedMessage> {
                         id: format!("agy-a-{seq}"),
                         role: PersistedMessageRole::Assistant,
                         content: text.to_string(),
-                        thinking: thinking.map(|t| truncate_chars(t, 2_000)),
+                        thinking: thinking.map(|t| truncate_chars(t, MAX_IMPORTED_THINKING_CHARS)),
                         tool_calls,
                         attachments: Vec::new(),
                         timestamp_unix: ts,
@@ -1401,10 +1801,8 @@ pub fn parse_antigravity_transcript_str(raw: &str) -> Vec<PersistedMessage> {
         }
     }
 
-    // Drop assistant turns that only had tool calls with no final text if huge noise,
-    // or keep compact tool-only summary if needed.
     messages.retain(|m| !m.content.trim().is_empty() || !m.tool_calls.is_empty());
-    messages
+    (messages, latest_plan_steps)
 }
 
 fn extract_antigravity_context_summary(raw: &str) -> Option<String> {
@@ -1659,12 +2057,20 @@ fn peek_codex_rollout_summary(
     })
 }
 
+#[cfg(test)]
 fn load_codex_rollout_messages(path: &Path) -> Result<Vec<PersistedMessage>> {
+    Ok(load_codex_rollout_data(path)?.0)
+}
+
+fn load_codex_rollout_data(path: &Path) -> Result<(Vec<PersistedMessage>, Vec<PlanStep>)> {
     let file = fs::File::open(path)
         .with_context(|| format!("failed to open Codex rollout '{}'", path.display()))?;
     let reader = BufReader::new(file);
     let mut event_msgs: Vec<PersistedMessage> = Vec::new();
     let mut response_msgs: Vec<PersistedMessage> = Vec::new();
+    let mut latest_plan_steps: Vec<PlanStep> = Vec::new();
+    let mut pending_thinking: Option<String> = None;
+    let mut pending_tool_calls: Vec<PersistedToolCall> = Vec::new();
     let mut seq = 0usize;
 
     for line in reader.lines().flatten() {
@@ -1689,6 +2095,8 @@ fn load_codex_rollout_messages(path: &Path) -> Result<Vec<PersistedMessage>> {
             let ptype = payload.get("type").and_then(Value::as_str).unwrap_or("");
             match ptype {
                 "user_message" => {
+                    pending_thinking = None;
+                    pending_tool_calls.clear();
                     let msg = payload
                         .get("message")
                         .and_then(Value::as_str)
@@ -1707,6 +2115,22 @@ fn load_codex_rollout_messages(path: &Path) -> Result<Vec<PersistedMessage>> {
                         });
                     }
                 }
+                "agent_reasoning" => {
+                    let text = payload
+                        .get("text")
+                        .or_else(|| payload.get("message"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !text.is_empty() {
+                        append_thinking_bounded(&mut pending_thinking, text);
+                    }
+                }
+                "plan_update" | "update_plan" => {
+                    if let Some(steps) = extract_plan_steps_from_tool_args(Some(payload)) {
+                        latest_plan_steps = steps;
+                    }
+                }
                 "agent_message" => {
                     let msg = payload
                         .get("message")
@@ -1714,47 +2138,153 @@ fn load_codex_rollout_messages(path: &Path) -> Result<Vec<PersistedMessage>> {
                         .map(str::trim)
                         .unwrap_or("");
                     if !msg.is_empty() {
-                        append_or_coalesce_assistant(&mut event_msgs, msg, None, ts, &mut seq, "codex");
+                        let th = pending_thinking.take();
+                        let tcs = std::mem::take(&mut pending_tool_calls);
+                        append_or_coalesce_assistant_with_tools(
+                            &mut event_msgs,
+                            msg,
+                            th.as_deref(),
+                            tcs,
+                            ts,
+                            &mut seq,
+                            "codex",
+                        );
+                    }
+                }
+                "task_complete" => {
+                    let last_msg = payload
+                        .get("last_agent_message")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !last_msg.is_empty() {
+                        let already_at_tail = event_msgs
+                            .last()
+                            .filter(|m| m.role == PersistedMessageRole::Assistant)
+                            .is_some_and(|m| m.content.trim().ends_with(last_msg));
+                        if !already_at_tail {
+                            let th = pending_thinking.take();
+                            let tcs = std::mem::take(&mut pending_tool_calls);
+                            append_or_coalesce_assistant_with_tools(
+                                &mut event_msgs,
+                                last_msg,
+                                th.as_deref(),
+                                tcs,
+                                ts,
+                                &mut seq,
+                                "codex",
+                            );
+                        }
                     }
                 }
                 _ => {}
             }
-        } else if top_type == "response_item"
-            && payload.get("type").and_then(Value::as_str) == Some("message")
-        {
-            let role = match payload.get("role").and_then(Value::as_str).unwrap_or("") {
-                "user" => PersistedMessageRole::User,
-                "assistant" => PersistedMessageRole::Assistant,
-                _ => continue,
-            };
-            let text = extract_flexible_content(payload.get("content"));
-            let clean = text.trim();
-            if clean.is_empty() || clean.starts_with("<environment_context>") {
-                continue;
-            }
-            if role == PersistedMessageRole::Assistant {
-                append_or_coalesce_assistant(&mut response_msgs, clean, None, ts, &mut seq, "codex-r");
-            } else {
-                seq += 1;
-                response_msgs.push(PersistedMessage {
-                    id: format!("codex-ru-{seq}"),
-                    role,
-                    content: clean.to_string(),
-                    thinking: None,
-                    tool_calls: Vec::new(),
-                    attachments: Vec::new(),
-                    timestamp_unix: ts,
-                });
+        } else if top_type == "response_item" {
+            let rtype = payload.get("type").and_then(Value::as_str).unwrap_or("");
+            match rtype {
+                "message" => {
+                    let role = match payload.get("role").and_then(Value::as_str).unwrap_or("") {
+                        "user" => PersistedMessageRole::User,
+                        "assistant" => PersistedMessageRole::Assistant,
+                        _ => continue,
+                    };
+                    let text = extract_flexible_content(payload.get("content"));
+                    let clean = text.trim();
+                    if clean.is_empty()
+                        || clean.starts_with("<environment_context>")
+                        || clean.starts_with("<permissions instructions>")
+                        || clean.starts_with("# AGENTS.md instructions")
+                    {
+                        continue;
+                    }
+                    if role == PersistedMessageRole::Assistant {
+                        append_or_coalesce_assistant(
+                            &mut response_msgs,
+                            clean,
+                            None,
+                            ts,
+                            &mut seq,
+                            "codex-r",
+                        );
+                    } else {
+                        seq += 1;
+                        response_msgs.push(PersistedMessage {
+                            id: format!("codex-ru-{seq}"),
+                            role,
+                            content: clean.to_string(),
+                            thinking: None,
+                            tool_calls: Vec::new(),
+                            attachments: Vec::new(),
+                            timestamp_unix: ts,
+                        });
+                    }
+                }
+                "function_call" | "custom_tool_call" => {
+                    let name = payload
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool")
+                        .to_string();
+                    let raw_args = payload
+                        .get("arguments")
+                        .or_else(|| payload.get("input"));
+                    if matches!(name.as_str(), "update_plan" | "update_steps")
+                        && let Some(steps) = extract_plan_steps_from_tool_args(raw_args)
+                    {
+                        latest_plan_steps = steps;
+                    }
+                    let args_str = raw_args
+                        .map(|a| {
+                            if let Some(s) = a.as_str() {
+                                s.to_string()
+                            } else {
+                                a.to_string()
+                            }
+                        })
+                        .unwrap_or_default();
+                    let tc = PersistedToolCall {
+                        id: payload
+                            .get("call_id")
+                            .or_else(|| payload.get("id"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("codex-tc-{seq}")),
+                        name,
+                        arguments_json: truncate_chars(&args_str, MAX_IMPORTED_TOOL_ARGS_CHARS),
+                        status: "completed".to_string(),
+                        output: None,
+                    };
+                    if let Some(last) = event_msgs.last_mut()
+                        && last.role == PersistedMessageRole::Assistant
+                    {
+                        last.tool_calls.push(tc);
+                    } else {
+                        pending_tool_calls.push(tc);
+                    }
+                }
+                "reasoning" => {
+                    if let Some(summary_arr) = payload.get("summary").and_then(Value::as_array) {
+                        for item in summary_arr {
+                            if let Some(t) = item.get("text").and_then(Value::as_str)
+                                && !t.trim().is_empty()
+                            {
+                                append_thinking_bounded(&mut pending_thinking, t.trim());
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
 
     // Prefer clean `event_msg` stream when present (Codex logs both `event_msg` and duplicate `response_item`).
-    if !event_msgs.is_empty() {
-        Ok(event_msgs)
+    let msgs = if !event_msgs.is_empty() {
+        event_msgs
     } else {
-        Ok(response_msgs)
-    }
+        response_msgs
+    };
+    Ok((msgs, latest_plan_steps))
 }
 
 // =============================================================================
@@ -1931,7 +2461,7 @@ fn load_claude_memory_files_messages(files: &[PathBuf]) -> Result<Vec<PersistedM
         messages.push(PersistedMessage {
             id: format!("cld-mem-{i}"),
             role: PersistedMessageRole::System,
-            content: format!("### Claude Code Memory: {name}\n{}", truncate_chars(trimmed, 8_000)),
+            content: format!("### Claude Code Memory: {name}\n{}", truncate_chars(trimmed, 64_000)),
             thinking: None,
             tool_calls: Vec::new(),
             attachments: Vec::new(),
@@ -2036,11 +2566,15 @@ fn peek_claude_jsonl_summary(path: &Path, mtime: u64) -> Option<ExternalChatSess
     })
 }
 
-fn load_claude_jsonl_messages(path: &Path) -> Result<Vec<PersistedMessage>> {
+fn load_claude_jsonl_data(
+    path: &Path,
+) -> Result<(Vec<PersistedMessage>, Vec<PlanStep>, Vec<PathBuf>)> {
     let file = fs::File::open(path)
         .with_context(|| format!("failed to open Claude transcript '{}'", path.display()))?;
     let reader = BufReader::new(file);
     let mut messages = Vec::new();
+    let mut latest_plan_steps = Vec::new();
+    let mut extra_artifacts = Vec::new();
     let mut seq = 0usize;
 
     for line in reader.lines().flatten() {
@@ -2064,11 +2598,64 @@ fn load_claude_jsonl_messages(path: &Path) -> Result<Vec<PersistedMessage>> {
             raw_text
         };
         let thinking = extract_thinking_block(content_val);
+        let mut tool_calls = Vec::new();
+
+        if kind == "assistant"
+            && let Some(arr) = content_val.and_then(Value::as_array)
+        {
+            for (ti, item) in arr.iter().enumerate() {
+                if item.get("type").and_then(Value::as_str) != Some("tool_use") {
+                    continue;
+                }
+                let name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool")
+                    .to_string();
+                let input_val = item.get("input");
+                if matches!(name.as_str(), "TodoWrite" | "todo_write" | "update_plan" | "update_steps")
+                    && let Some(steps) = extract_plan_steps_from_tool_args(input_val)
+                {
+                    latest_plan_steps = steps;
+                }
+                // Detect Claude plan markdown files written to `~/.claude/plans/*.md`.
+                if matches!(name.as_str(), "Write" | "Edit" | "write_file")
+                    && let Some(fp) = input_val
+                        .and_then(|inp| inp.get("file_path").or_else(|| inp.get("path")))
+                        .and_then(Value::as_str)
+                {
+                    let candidate = PathBuf::from(fp);
+                    let lower = fp.to_ascii_lowercase().replace('\\', "/");
+                    if candidate.is_file()
+                        && lower.ends_with(".md")
+                        && (lower.contains("/.claude/plans/") || lower.ends_with(".plan.md"))
+                    {
+                        extra_artifacts.push(candidate);
+                    }
+                }
+                let args_str = input_val.map(Value::to_string).unwrap_or_default();
+                tool_calls.push(PersistedToolCall {
+                    id: item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("cld-tc-{seq}-{ti}")),
+                    name,
+                    arguments_json: truncate_chars(&args_str, MAX_IMPORTED_TOOL_ARGS_CHARS),
+                    status: "completed".to_string(),
+                    output: None,
+                });
+            }
+        }
+
         let clean = text.trim();
-        if clean.is_empty() {
+        if clean.is_empty() && tool_calls.is_empty() {
             continue;
         }
         if kind == "user" {
+            if clean.is_empty() {
+                continue;
+            }
             seq += 1;
             messages.push(PersistedMessage {
                 id: format!("cld-u-{seq}"),
@@ -2080,10 +2667,18 @@ fn load_claude_jsonl_messages(path: &Path) -> Result<Vec<PersistedMessage>> {
                 timestamp_unix: ts,
             });
         } else {
-            append_or_coalesce_assistant(&mut messages, clean, thinking.as_deref(), ts, &mut seq, "cld");
+            append_or_coalesce_assistant_with_tools(
+                &mut messages,
+                clean,
+                thinking.as_deref(),
+                tool_calls,
+                ts,
+                &mut seq,
+                "cld",
+            );
         }
     }
-    Ok(messages)
+    Ok((messages, latest_plan_steps, extra_artifacts))
 }
 
 fn strip_claude_ide_tags(raw: &str) -> String {
@@ -2327,10 +2922,10 @@ fn extract_cursor_workspace_hints(v: &Value) -> Vec<PathBuf> {
     dirs_seen
 }
 
-fn load_cursor_composer_messages(
+fn load_cursor_composer_data(
     db_path: &Path,
     composer_id: &str,
-) -> Result<Vec<PersistedMessage>> {
+) -> Result<(Vec<PersistedMessage>, Vec<PlanStep>, Vec<PathBuf>)> {
     let conn = open_sqlite_readonly(db_path)
         .with_context(|| format!("failed to open Cursor DB '{}'", db_path.display()))?;
     let key = format!("composerData:{composer_id}");
@@ -2353,6 +2948,10 @@ fn load_cursor_composer_messages(
             .unwrap_or(0),
     );
 
+    let mut latest_plan_steps = extract_plan_steps_from_tool_args(Some(&val)).unwrap_or_default();
+    let mut extra_artifacts: Vec<PathBuf> = Vec::new();
+    collect_cursor_plan_paths_from_value(&val, &mut extra_artifacts);
+
     let mut stmt = conn.prepare("SELECT value FROM cursorDiskKV WHERE key = ?1")?;
     let mut messages = Vec::new();
     let mut seq = 0usize;
@@ -2369,17 +2968,66 @@ fn load_cursor_composer_messages(
             continue;
         };
         let btype = bv.get("type").and_then(Value::as_i64).unwrap_or(0);
-        let text = bv
+        let mut text = bv
             .get("text")
             .and_then(Value::as_str)
             .map(str::trim)
-            .unwrap_or("");
+            .unwrap_or("")
+            .to_string();
+        if text.is_empty()
+            && let Some(rt) = bv.get("richText")
+        {
+            text = extract_cursor_richtext_plain(rt);
+        }
         let thinking = bv
             .pointer("/thinking/text")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        if text.is_empty() {
+
+        let mut tool_calls = Vec::new();
+        if let Some(tfd) = bv.get("toolFormerData").filter(|v| v.is_object()) {
+            let tname = tfd
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_string();
+            let raw_args = tfd.get("rawArgs").or_else(|| tfd.get("params"));
+            if matches!(
+                tname.as_str(),
+                "todo_write" | "update_todos" | "TodoWrite" | "update_plan" | "create_plan"
+            ) && let Some(steps) = extract_plan_steps_from_tool_args(raw_args)
+            {
+                latest_plan_steps = steps;
+            }
+            collect_cursor_plan_paths_from_value(tfd, &mut extra_artifacts);
+            let args_str = raw_args
+                .map(|a| {
+                    if let Some(s) = a.as_str() {
+                        s.to_string()
+                    } else {
+                        a.to_string()
+                    }
+                })
+                .unwrap_or_default();
+            tool_calls.push(PersistedToolCall {
+                id: tfd
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("cur-tc-{seq}")),
+                name: tname,
+                arguments_json: truncate_chars(&args_str, MAX_IMPORTED_TOOL_ARGS_CHARS),
+                status: tfd
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("completed")
+                    .to_string(),
+                output: None,
+            });
+        }
+
+        if text.is_empty() && tool_calls.is_empty() {
             continue;
         }
         let ts = bv
@@ -2388,21 +3036,32 @@ fn load_cursor_composer_messages(
             .and_then(parse_iso_timestamp_to_unix)
             .unwrap_or(base_ts);
         if btype == 1 {
+            if text.is_empty() {
+                continue;
+            }
             seq += 1;
             messages.push(PersistedMessage {
                 id: format!("cur-u-{seq}"),
                 role: PersistedMessageRole::User,
-                content: text.to_string(),
+                content: text,
                 thinking: None,
                 tool_calls: Vec::new(),
                 attachments: Vec::new(),
                 timestamp_unix: ts,
             });
         } else if btype == 2 {
-            append_or_coalesce_assistant(&mut messages, text, thinking, ts, &mut seq, "cur");
+            append_or_coalesce_assistant_with_tools(
+                &mut messages,
+                &text,
+                thinking,
+                tool_calls,
+                ts,
+                &mut seq,
+                "cur",
+            );
         }
     }
-    Ok(messages)
+    Ok((messages, latest_plan_steps, extra_artifacts))
 }
 
 // =============================================================================
@@ -2468,10 +3127,10 @@ fn scan_opencode_sessions(home: &Path, limit: usize) -> Vec<ExternalChatSessionS
     results
 }
 
-fn load_opencode_session_messages(
+fn load_opencode_session_data(
     db_path: &Path,
     session_id: &str,
-) -> Result<Vec<PersistedMessage>> {
+) -> Result<(Vec<PersistedMessage>, Vec<PlanStep>)> {
     let conn = open_sqlite_readonly(db_path)
         .with_context(|| format!("failed to open OpenCode DB '{}'", db_path.display()))?;
 
@@ -2501,6 +3160,9 @@ fn load_opencode_session_messages(
     }
 
     let mut parts_by_msg: HashMap<String, Vec<String>> = HashMap::new();
+    let mut reasoning_by_msg: HashMap<String, Vec<String>> = HashMap::new();
+    let mut tools_by_msg: HashMap<String, Vec<PersistedToolCall>> = HashMap::new();
+    let mut latest_plan_steps: Vec<PlanStep> = Vec::new();
     {
         let mut stmt = conn.prepare(
             "SELECT message_id, data FROM part WHERE session_id = ?1 ORDER BY time_created ASC",
@@ -2510,19 +3172,66 @@ fn load_opencode_session_messages(
             let data: String = row.get(1)?;
             Ok((mid, data))
         })?;
-        for row in rows.flatten() {
+        for (pi, row) in rows.flatten().enumerate() {
             let (mid, data) = row;
             let Ok(v) = serde_json::from_str::<Value>(&data) else {
                 continue;
             };
-            if v.get("type").and_then(Value::as_str) == Some("text")
-                && let Some(t) = v.get("text").and_then(Value::as_str)
-                && !t.trim().is_empty()
-            {
-                parts_by_msg
-                    .entry(mid)
-                    .or_default()
-                    .push(t.trim().to_string());
+            match v.get("type").and_then(Value::as_str).unwrap_or("") {
+                "text" => {
+                    if let Some(t) = v.get("text").and_then(Value::as_str)
+                        && !t.trim().is_empty()
+                    {
+                        parts_by_msg
+                            .entry(mid)
+                            .or_default()
+                            .push(t.trim().to_string());
+                    }
+                }
+                "reasoning" => {
+                    if let Some(t) = v
+                        .get("text")
+                        .or_else(|| v.get("reasoning"))
+                        .and_then(Value::as_str)
+                        && !t.trim().is_empty()
+                    {
+                        reasoning_by_msg
+                            .entry(mid)
+                            .or_default()
+                            .push(t.trim().to_string());
+                    }
+                }
+                "tool" | "tool-invocation" => {
+                    let tname = v
+                        .get("tool")
+                        .or_else(|| v.get("toolName"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool")
+                        .to_string();
+                    let raw_input = v.pointer("/state/input").or_else(|| v.get("args"));
+                    if matches!(tname.as_str(), "todowrite" | "todo_write" | "update_plan")
+                        && let Some(steps) = extract_plan_steps_from_tool_args(raw_input)
+                    {
+                        latest_plan_steps = steps;
+                    }
+                    let args_str = raw_input.map(Value::to_string).unwrap_or_default();
+                    tools_by_msg
+                        .entry(mid)
+                        .or_default()
+                        .push(PersistedToolCall {
+                            id: v
+                                .get("callID")
+                                .or_else(|| v.get("toolCallId"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("oc-tc-{pi}")),
+                            name: tname,
+                            arguments_json: truncate_chars(&args_str, MAX_IMPORTED_TOOL_ARGS_CHARS),
+                            status: "completed".to_string(),
+                            output: None,
+                        });
+                }
+                _ => {}
             }
         }
     }
@@ -2530,16 +3239,25 @@ fn load_opencode_session_messages(
     let mut messages = Vec::new();
     let mut seq = 0usize;
     for (mid, role, ts) in msg_roles {
-        let Some(parts) = parts_by_msg.remove(&mid) else {
-            continue;
-        };
+        let parts = parts_by_msg.remove(&mid).unwrap_or_default();
+        let reasoning = reasoning_by_msg.remove(&mid).unwrap_or_default();
+        let tools = tools_by_msg.remove(&mid).unwrap_or_default();
         let text = parts.join("\n\n");
-        if text.trim().is_empty() {
+        let thinking = (!reasoning.is_empty()).then(|| reasoning.join("\n\n"));
+        if text.trim().is_empty() && tools.is_empty() {
             continue;
         }
         if role == PersistedMessageRole::Assistant {
-            append_or_coalesce_assistant(&mut messages, &text, None, ts, &mut seq, "oc");
-        } else {
+            append_or_coalesce_assistant_with_tools(
+                &mut messages,
+                &text,
+                thinking.as_deref(),
+                tools,
+                ts,
+                &mut seq,
+                "oc",
+            );
+        } else if !text.trim().is_empty() {
             seq += 1;
             messages.push(PersistedMessage {
                 id: format!("oc-u-{seq}"),
@@ -2552,7 +3270,7 @@ fn load_opencode_session_messages(
             });
         }
     }
-    Ok(messages)
+    Ok((messages, latest_plan_steps))
 }
 
 // =============================================================================
@@ -2643,7 +3361,55 @@ fn load_gemini_session_messages(path: &Path) -> Result<Vec<PersistedMessage>> {
             _ => continue,
         };
         let text = extract_flexible_content(item.get("content").or_else(|| item.get("message")));
-        if text.trim().is_empty() {
+        let thinking = item.get("thoughts").and_then(|th| {
+            if let Some(s) = th.as_str() {
+                let t = s.trim();
+                (!t.is_empty()).then(|| truncate_chars(t, MAX_IMPORTED_THINKING_CHARS))
+            } else if let Some(arr) = th.as_array() {
+                let parts: Vec<String> = arr
+                    .iter()
+                    .filter_map(|x| {
+                        x.as_str()
+                            .or_else(|| x.get("description").and_then(Value::as_str))
+                            .or_else(|| x.get("text").and_then(Value::as_str))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .collect();
+                (!parts.is_empty())
+                    .then(|| truncate_chars(&parts.join("\n"), MAX_IMPORTED_THINKING_CHARS))
+            } else {
+                None
+            }
+        });
+        let mut tool_calls = Vec::new();
+        if let Some(tcs) = item.get("toolCalls").and_then(Value::as_array) {
+            for (ti, tc) in tcs.iter().enumerate() {
+                let tname = tc
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool")
+                    .to_string();
+                let args_str = tc
+                    .get("args")
+                    .or_else(|| tc.get("arguments"))
+                    .map(Value::to_string)
+                    .unwrap_or_default();
+                tool_calls.push(PersistedToolCall {
+                    id: tc
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("gem-tc-{i}-{ti}")),
+                    name: tname,
+                    arguments_json: truncate_chars(&args_str, MAX_IMPORTED_TOOL_ARGS_CHARS),
+                    status: "completed".to_string(),
+                    output: None,
+                });
+            }
+        }
+        if text.trim().is_empty() && tool_calls.is_empty() {
             continue;
         }
         let ts = item
@@ -2655,8 +3421,8 @@ fn load_gemini_session_messages(path: &Path) -> Result<Vec<PersistedMessage>> {
             id: format!("gem-{i}"),
             role,
             content: text.trim().to_string(),
-            thinking: None,
-            tool_calls: Vec::new(),
+            thinking,
+            tool_calls,
             attachments: Vec::new(),
             timestamp_unix: ts,
         });
@@ -2674,7 +3440,7 @@ fn load_markdown_file_messages(path: &Path) -> Result<Vec<PersistedMessage>> {
     Ok(vec![PersistedMessage {
         id: "md-0".to_string(),
         role: PersistedMessageRole::User,
-        content: truncate_chars(trimmed, 24_000),
+        content: truncate_chars(trimmed, 128_000),
         thinking: None,
         tool_calls: Vec::new(),
         attachments: Vec::new(),
@@ -2698,6 +3464,30 @@ fn open_sqlite_readonly(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+fn append_thinking_bounded(slot: &mut Option<String>, addition: &str) {
+    let clean = addition.trim();
+    if clean.is_empty() {
+        return;
+    }
+    match slot {
+        Some(existing) => {
+            if existing.chars().count() >= MAX_IMPORTED_THINKING_CHARS {
+                return;
+            }
+            if !existing.is_empty() {
+                existing.push_str("\n\n");
+            }
+            let remaining = MAX_IMPORTED_THINKING_CHARS.saturating_sub(existing.chars().count());
+            if remaining > 0 {
+                existing.push_str(&truncate_chars(clean, remaining));
+            }
+        }
+        None => {
+            *slot = Some(truncate_chars(clean, MAX_IMPORTED_THINKING_CHARS));
+        }
+    }
+}
+
 fn append_or_coalesce_assistant(
     messages: &mut Vec<PersistedMessage>,
     text: &str,
@@ -2706,18 +3496,31 @@ fn append_or_coalesce_assistant(
     seq: &mut usize,
     prefix: &str,
 ) {
+    append_or_coalesce_assistant_with_tools(messages, text, thinking, Vec::new(), ts, seq, prefix);
+}
+
+fn append_or_coalesce_assistant_with_tools(
+    messages: &mut Vec<PersistedMessage>,
+    text: &str,
+    thinking: Option<&str>,
+    tool_calls: Vec<PersistedToolCall>,
+    ts: u64,
+    seq: &mut usize,
+    prefix: &str,
+) {
     if let Some(last) = messages.last_mut()
         && last.role == PersistedMessageRole::Assistant
     {
-        if !last.content.is_empty() {
-            last.content.push_str("\n\n");
+        if !text.is_empty() {
+            if !last.content.is_empty() {
+                last.content.push_str("\n\n");
+            }
+            last.content.push_str(text);
         }
-        last.content.push_str(text);
-        if let Some(th) = thinking
-            && last.thinking.is_none()
-        {
-            last.thinking = Some(truncate_chars(th, 2_000));
+        if let Some(th) = thinking {
+            append_thinking_bounded(&mut last.thinking, th);
         }
+        last.tool_calls.extend(tool_calls);
         if ts > 0 {
             last.timestamp_unix = ts;
         }
@@ -2728,11 +3531,320 @@ fn append_or_coalesce_assistant(
         id: format!("{prefix}-a-{seq}"),
         role: PersistedMessageRole::Assistant,
         content: text.to_string(),
-        thinking: thinking.map(|t| truncate_chars(t, 2_000)),
-        tool_calls: Vec::new(),
+        thinking: thinking.map(|t| truncate_chars(t, MAX_IMPORTED_THINKING_CHARS)),
+        tool_calls,
         attachments: Vec::new(),
         timestamp_unix: ts,
     });
+}
+
+fn sort_artifact_paths_by_priority(paths: &mut [PathBuf]) {
+    paths.sort_by(|a, b| {
+        let rank = |p: &Path| -> u8 {
+            let lower = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if lower.contains("plan") {
+                0
+            } else if lower.contains("walkthrough") {
+                1
+            } else if lower.contains("task") {
+                2
+            } else if lower.contains("audit") || lower.contains("report") || lower.contains("review") {
+                3
+            } else {
+                4
+            }
+        };
+        rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+    });
+}
+
+fn load_external_artifact_from_path(art_path: &Path) -> Option<ExternalChatArtifact> {
+    let raw = fs::read_to_string(art_path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let name = art_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact.md")
+        .to_string();
+    let (kind, title) = infer_artifact_kind_and_title(&name, trimmed);
+    let (summary, request_feedback, meta_ts) = read_artifact_companion_metadata(art_path);
+    let content = if trimmed.chars().count() > MAX_IMPORTED_ARTIFACT_CHARS {
+        truncate_chars(trimmed, MAX_IMPORTED_ARTIFACT_CHARS)
+    } else {
+        trimmed.to_string()
+    };
+    let updated_at_unix = meta_ts.unwrap_or_else(|| file_mtime_unix(art_path));
+    Some(ExternalChatArtifact {
+        name,
+        title,
+        kind,
+        content,
+        path: Some(art_path.to_path_buf()),
+        summary,
+        request_feedback,
+        updated_at_unix,
+    })
+}
+
+fn infer_artifact_kind_and_title(name: &str, content: &str) -> (TaskArtifactKind, String) {
+    let lower = name.to_ascii_lowercase();
+    let kind = if lower.contains("plan") || lower.ends_with(".plan.md") {
+        TaskArtifactKind::Plan
+    } else if lower.contains("diff") {
+        TaskArtifactKind::DiffSummary
+    } else if lower.contains("test") || lower.contains("verify") || lower.contains("log") {
+        TaskArtifactKind::TestLog
+    } else if lower.contains("walkthrough")
+        || lower.contains("audit")
+        || lower.contains("report")
+        || lower.contains("review")
+        || lower.contains("summary")
+    {
+        TaskArtifactKind::Report
+    } else {
+        TaskArtifactKind::Custom
+    };
+
+    // Extract optional Markdown H1 heading (skipping YAML frontmatter if present).
+    let mut lines = content.lines().peekable();
+    if lines.peek().is_some_and(|l| l.trim() == "---") {
+        lines.next();
+        for l in lines.by_ref() {
+            if l.trim() == "---" {
+                break;
+            }
+        }
+    }
+    let h1 = lines.take(15).find_map(|line| {
+        let t = line.trim();
+        t.strip_prefix("# ")
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(|h| truncate_chars(h, 80))
+    });
+
+    let title = match h1 {
+        Some(heading) if !heading.eq_ignore_ascii_case(name) => format!("{name} — {heading}"),
+        _ => name.to_string(),
+    };
+    (kind, title)
+}
+
+fn read_artifact_companion_metadata(art_path: &Path) -> (Option<String>, bool, Option<u64>) {
+    let meta_path = PathBuf::from(format!("{}.metadata.json", art_path.display()));
+    let Ok(raw) = fs::read_to_string(&meta_path) else {
+        return (None, false, None);
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return (None, false, None);
+    };
+    let summary = val
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let request_feedback = val
+        .get("requestFeedback")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let updated_at = val
+        .get("updatedAt")
+        .and_then(Value::as_str)
+        .and_then(parse_iso_timestamp_to_unix);
+    (summary, request_feedback, updated_at)
+}
+
+fn extract_plan_steps_from_tool_args(raw: Option<&Value>) -> Option<Vec<PlanStep>> {
+    let val = raw?;
+    let owned: Value;
+    let obj_val = if let Some(s) = val.as_str() {
+        owned = serde_json::from_str(s).ok()?;
+        &owned
+    } else {
+        val
+    };
+
+    let arr = obj_val
+        .get("steps")
+        .or_else(|| obj_val.get("plan"))
+        .or_else(|| obj_val.get("todos"))
+        .and_then(Value::as_array)
+        .or_else(|| obj_val.as_array())?;
+
+    let mut out = Vec::new();
+    for (ix, item) in arr.iter().take(48).enumerate() {
+        let title = item
+            .get("title")
+            .or_else(|| item.get("step"))
+            .or_else(|| item.get("content"))
+            .or_else(|| item.get("text"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(title) = title else {
+            continue;
+        };
+        let status_raw = item
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("pending")
+            .to_ascii_lowercase();
+        let status = match status_raw.as_str() {
+            "done" | "completed" | "complete" => PlanStepStatus::Done,
+            "in_progress" | "in-progress" | "running" | "active" => PlanStepStatus::InProgress,
+            "failed" | "error" => PlanStepStatus::Failed,
+            "skipped" | "cancelled" | "canceled" => PlanStepStatus::Skipped,
+            _ => PlanStepStatus::Pending,
+        };
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("step-{}", ix + 1));
+        out.push(PlanStep {
+            id,
+            title: title.to_string(),
+            status,
+        });
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn parse_markdown_checklist_steps(md: &str) -> Vec<PlanStep> {
+    let mut out = Vec::new();
+    let mut in_fence = false;
+    for line in md.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let rest = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .map(str::trim_start);
+        let Some(after_bullet) = rest else {
+            continue;
+        };
+        let (status, body) = if let Some(b) = after_bullet
+            .strip_prefix("[x] ")
+            .or_else(|| after_bullet.strip_prefix("[X] "))
+        {
+            (PlanStepStatus::Done, b)
+        } else if let Some(b) = after_bullet.strip_prefix("[/] ") {
+            (PlanStepStatus::InProgress, b)
+        } else if let Some(b) = after_bullet.strip_prefix("[-] ") {
+            (PlanStepStatus::Skipped, b)
+        } else if let Some(b) = after_bullet.strip_prefix("[ ] ") {
+            (PlanStepStatus::Pending, b)
+        } else {
+            continue;
+        };
+        let clean = body.trim();
+        if !clean.is_empty() {
+            out.push(PlanStep {
+                id: format!("md-step-{}", out.len() + 1),
+                title: clean.to_string(),
+                status,
+            });
+            if out.len() >= 40 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn extract_cursor_richtext_plain(val: &Value) -> String {
+    fn collect_text(v: &Value, parts: &mut Vec<String>) {
+        match v {
+            Value::String(s) => {
+                if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+                    collect_text(&parsed, parts);
+                } else if !s.trim().is_empty() {
+                    parts.push(s.trim().to_string());
+                }
+            }
+            Value::Object(map) => {
+                if let Some(t) = map.get("text").and_then(Value::as_str)
+                    && !t.is_empty()
+                {
+                    parts.push(t.to_string());
+                }
+                if let Some(root) = map.get("root") {
+                    collect_text(root, parts);
+                }
+                if let Some(children) = map.get("children").and_then(Value::as_array) {
+                    for child in children {
+                        collect_text(child, parts);
+                    }
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    collect_text(item, parts);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut parts = Vec::new();
+    collect_text(val, &mut parts);
+    parts.join(" ").trim().to_string()
+}
+
+fn collect_cursor_plan_paths_from_value(val: &Value, out: &mut Vec<PathBuf>) {
+    fn maybe_push_plan_path(raw: &str, out: &mut Vec<PathBuf>) {
+        let p = decode_file_uri_or_path(raw);
+        let lower = p.to_string_lossy().to_ascii_lowercase().replace('\\', "/");
+        if (lower.ends_with(".plan.md") || lower.contains("/.cursor/plans/"))
+            && p.is_file()
+            && !out.contains(&p)
+        {
+            out.push(p);
+        }
+    }
+
+    for ptr in ["/planUri", "/planFilePath", "/planPath", "/uri/fsPath", "/uri/path"] {
+        if let Some(s) = val.pointer(ptr).and_then(Value::as_str) {
+            maybe_push_plan_path(s, out);
+        }
+    }
+    if let Some(arr) = val.get("newlyCreatedFiles").and_then(Value::as_array) {
+        for f in arr {
+            if let Some(uri) = f
+                .pointer("/uri/fsPath")
+                .or_else(|| f.pointer("/uri/path"))
+                .and_then(Value::as_str)
+            {
+                maybe_push_plan_path(uri, out);
+            }
+        }
+    }
+    if let Some(raw_args) = val
+        .get("rawArgs")
+        .or_else(|| val.get("params"))
+        .or_else(|| val.get("result"))
+        .and_then(Value::as_str)
+        && let Ok(parsed) = serde_json::from_str::<Value>(raw_args)
+    {
+        for key in ["planFilePath", "filePath", "path", "planUri", "uri"] {
+            if let Some(s) = parsed.get(key).and_then(Value::as_str) {
+                maybe_push_plan_path(s, out);
+            }
+        }
+    }
 }
 
 fn extract_flexible_content(val: Option<&Value>) -> String {
@@ -3260,13 +4372,154 @@ mod tests {
                 let loaded = load_external_transcript(sample)
                     .unwrap_or_else(|e| panic!("failed loading {:?} sample '{}': {e}", src, sample.title));
                 eprintln!(
-                    "  [{:?}] '{}' -> {} msgs, {} artifacts",
+                    "  [{:?}] '{}' -> {} msgs, {} artifacts, {} plan steps",
                     src,
                     loaded.summary.title,
                     loaded.messages.len(),
-                    loaded.artifacts.len()
+                    loaded.artifacts.len(),
+                    loaded.plan_steps.len()
                 );
             }
         }
+    }
+
+    #[test]
+    fn antigravity_prefers_transcript_full_extracts_plan_steps_and_preserves_large_artifacts() {
+        let root = std::env::temp_dir().join(format!(
+            "tylos_agy_full_test_{}",
+            std::process::id()
+        ));
+        let logs = root.join(".system_generated").join("logs");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&logs).unwrap();
+
+        let long_reply = format!("Start of detailed response.\n{}\nEND_MARKER_UNTRUNCATED", "A".repeat(12_000));
+        let truncated_reply = "Start of detailed response... [truncated]";
+
+        let compact_jsonl = format!(
+            "{{\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-14T10:00:00Z\",\"content\":\"<USER_REQUEST>Build diploma module</USER_REQUEST>\"}}\n\
+             {{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-14T10:00:10Z\",\"content\":{},\"truncated_fields\":[\"content\"]}}\n",
+            serde_json::to_string(truncated_reply).unwrap()
+        );
+        let full_jsonl = format!(
+            "{{\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-14T10:00:00Z\",\"content\":\"<USER_REQUEST>Build diploma module</USER_REQUEST>\"}}\n\
+             {{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-14T10:00:05Z\",\"thinking\":\"Inspecting schema\",\"tool_calls\":[{{\"id\":\"tc1\",\"name\":\"update_steps\",\"args\":{{\"steps\":[{{\"title\":\"Design DB tables\",\"status\":\"done\"}},{{\"title\":\"Implement API\",\"status\":\"in_progress\"}}]}}}}]}}\n\
+             {{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-14T10:00:10Z\",\"thinking\":\"Finalizing response\",\"content\":{}}}\n",
+            serde_json::to_string(&long_reply).unwrap()
+        );
+        fs::write(logs.join("transcript.jsonl"), compact_jsonl).unwrap();
+        fs::write(logs.join("transcript_full.jsonl"), full_jsonl).unwrap();
+
+        let big_plan = format!(
+            "# Diploma Implementation Plan\n\n{}\n\nFINAL_TABLE_ROW_UNTRUNCATED",
+            "| `Col` | `INT UNSIGNED NOT NULL DEFAULT 0` | Desc |\n".repeat(450)
+        );
+        assert!(big_plan.chars().count() > 20_000);
+        let plan_path = root.join("implementation_plan.md");
+        fs::write(&plan_path, &big_plan).unwrap();
+        fs::write(
+            root.join("implementation_plan.md.metadata.json"),
+            r#"{"summary":"Full DB and API plan","requestFeedback":true,"updatedAt":"2026-12-14T10:01:00Z"}"#,
+        )
+        .unwrap();
+
+        let summary = ExternalChatSessionSummary {
+            id: "antigravity:test-conv".into(),
+            native_session_id: "test-conv".into(),
+            source: ExternalHistorySource::Antigravity,
+            title: "Build diploma module".into(),
+            preview: "Build diploma module".into(),
+            workspace_paths: Vec::new(),
+            git_branch: None,
+            model: None,
+            updated_at_unix: 1_700_000_000,
+            message_count_hint: 2,
+            artifact_paths: vec![plan_path.clone()],
+            locator: ExternalSessionLocator::Antigravity {
+                brain_dir: root.clone(),
+                conversation_id: "test-conv".into(),
+            },
+        };
+
+        let loaded = load_external_transcript(&summary).unwrap();
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(loaded.messages.len(), 2);
+        assert!(loaded.messages[1].content.contains("END_MARKER_UNTRUNCATED"));
+        assert!(loaded.messages[1].content.chars().count() > 12_000);
+        let th = loaded.messages[1].thinking.as_deref().unwrap_or("");
+        assert!(th.contains("Inspecting schema"));
+        assert!(th.contains("Finalizing response"));
+
+        assert_eq!(loaded.plan_steps.len(), 2);
+        assert_eq!(loaded.plan_steps[0].title, "Design DB tables");
+        assert_eq!(loaded.plan_steps[0].status, PlanStepStatus::Done);
+        assert_eq!(loaded.plan_steps[1].status, PlanStepStatus::InProgress);
+
+        assert_eq!(loaded.artifacts.len(), 1);
+        let art = &loaded.artifacts[0];
+        assert_eq!(art.name, "implementation_plan.md");
+        assert_eq!(art.kind, TaskArtifactKind::Plan);
+        assert!(art.title.contains("Diploma Implementation Plan"));
+        assert!(art.request_feedback);
+        assert!(art.content.contains("FINAL_TABLE_ROW_UNTRUNCATED"));
+        assert!(art.content.chars().count() > 20_000);
+    }
+
+    #[test]
+    fn codex_rollout_extracts_plan_reasoning_and_task_complete_final_message() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tylos_codex_plan_test_{}.jsonl",
+            std::process::id()
+        ));
+        let sample = r#"{"timestamp":"2026-12-10T06:35:10Z","type":"session_meta","payload":{"id":"codex-2","cwd":"D:/Work"}}
+{"timestamp":"2026-12-10T06:35:11Z","type":"event_msg","payload":{"type":"user_message","message":"Refactor parser"}}
+{"timestamp":"2026-12-10T06:35:12Z","type":"event_msg","payload":{"type":"agent_reasoning","text":"Checking edge cases"}}
+{"timestamp":"2026-12-10T06:35:13Z","type":"response_item","payload":{"type":"function_call","call_id":"c1","name":"update_plan","arguments":"{\"plan\":[{\"step\":\"Audit parser\",\"status\":\"completed\"},{\"step\":\"Add tests\",\"status\":\"in_progress\"}]}"}}
+{"timestamp":"2026-12-10T06:35:15Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Finished refactoring parser cleanly."}}"#;
+        fs::write(&tmp, sample).unwrap();
+        let (msgs, steps) = load_codex_rollout_data(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1].content, "Finished refactoring parser cleanly.");
+        assert_eq!(msgs[1].thinking.as_deref(), Some("Checking edge cases"));
+        assert_eq!(msgs[1].tool_calls.len(), 1);
+        assert_eq!(msgs[1].tool_calls[0].name, "update_plan");
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].status, PlanStepStatus::Done);
+        assert_eq!(steps[1].status, PlanStepStatus::InProgress);
+    }
+
+    #[test]
+    fn claude_jsonl_extracts_todowrite_plan_steps_and_tool_calls() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tylos_claude_todo_test_{}.jsonl",
+            std::process::id()
+        ));
+        let sample = r#"{"type":"user","timestamp":"2026-12-10T07:00:00Z","message":{"content":"Audit history loader"}}
+{"type":"assistant","timestamp":"2026-12-10T07:00:05Z","message":{"content":[{"type":"thinking","thinking":"Inspecting TodoWrite"},{"type":"tool_use","id":"tu1","name":"TodoWrite","input":{"todos":[{"id":"1","content":"Read parser","status":"completed"},{"id":"2","content":"Fix cutoff","status":"pending"}]}},{"type":"text","text":"Audit complete."}]}}"#;
+        fs::write(&tmp, sample).unwrap();
+        let (msgs, steps, _) = load_claude_jsonl_data(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1].content, "Audit complete.");
+        assert_eq!(msgs[1].thinking.as_deref(), Some("Inspecting TodoWrite"));
+        assert_eq!(msgs[1].tool_calls.len(), 1);
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].title, "Read parser");
+        assert_eq!(steps[0].status, PlanStepStatus::Done);
+        assert_eq!(steps[1].status, PlanStepStatus::Pending);
+    }
+
+    #[test]
+    fn parses_markdown_checklist_fallback_from_task_doc() {
+        let md = "# Task\n- [x] Done item\n- [/] Working item\n- [ ] Pending item\n```md\n- [x] Ignored in code fence\n```\n";
+        let steps = parse_markdown_checklist_steps(md);
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].status, PlanStepStatus::Done);
+        assert_eq!(steps[1].status, PlanStepStatus::InProgress);
+        assert_eq!(steps[2].status, PlanStepStatus::Pending);
     }
 }

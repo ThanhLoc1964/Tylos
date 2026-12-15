@@ -546,14 +546,53 @@ async fn execute_mcp_tool(
         }
         "tylos_list_jobs" => {
             let jobs = AgentJobRegistry::global().list_jobs();
-            if jobs.is_empty() {
-                return Ok("No active agent terminal jobs in this process.".to_string());
+            if !jobs.is_empty() {
+                return Ok(jobs
+                    .into_iter()
+                    .map(|j| format!("- {} [{}] `{}`", j.job_id, j.status.label(), j.command))
+                    .collect::<Vec<_>>()
+                    .join("\n"));
             }
-            Ok(jobs
-                .into_iter()
-                .map(|j| format!("- {} [{}] `{}`", j.job_id, j.status.label(), j.command))
-                .collect::<Vec<_>>()
-                .join("\n"))
+            // Fall back to querying live tasks from the running `tylosd` daemon over IPC
+            // so external MCP clients still see active background agent runs.
+            let client = tylos_ipc::IpcClient::new(tylos_ipc::IpcEndpoint::default_endpoint());
+            if let Ok(Ok(tylos_ipc::DaemonResponse::TaskList { tasks })) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                client.request(tylos_ipc::DaemonRequest::ListTasks { project_root: None }),
+            )
+            .await
+            {
+                let live: Vec<String> = tasks
+                    .into_iter()
+                    .filter(|t| {
+                        matches!(
+                            t.status,
+                            tylos_workspace::PersistedTaskStatus::Running
+                                | tylos_workspace::PersistedTaskStatus::WaitingForInput
+                                | tylos_workspace::PersistedTaskStatus::Idle
+                        )
+                    })
+                    .take(25)
+                    .map(|t| {
+                        let branch = match &t.workspace_kind {
+                            tylos_workspace::TaskWorkspaceKind::Worktree { branch, .. } => branch.as_str(),
+                            tylos_workspace::TaskWorkspaceKind::CurrentTree => "local",
+                        };
+                        format!(
+                            "- {} [{:?}] {} (profile: {}, branch: {})",
+                            t.id,
+                            t.status,
+                            t.title,
+                            t.agent_profile_id,
+                            branch
+                        )
+                    })
+                    .collect();
+                if !live.is_empty() {
+                    return Ok(format!("Live daemon tasks:\n{}", live.join("\n")));
+                }
+            }
+            Ok("No active agent terminal jobs or running daemon tasks.".to_string())
         }
         other => bail!("unknown Tylos MCP tool '{other}'"),
     }

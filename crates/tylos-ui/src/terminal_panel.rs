@@ -1,11 +1,16 @@
 //! Integrated GPU-rendered terminal panel backed by ConPTY / `tylos-terminal`,
 //! with dynamic glyph metrics, mouse drag text selection, and Ctrl+Click file:line jump.
 
+use crate::actions::{
+    TerminalBackTabKey, TerminalEscapeKey, TerminalInterruptOrCopy, TerminalNextPane,
+    TerminalPrevPane, TerminalTabKey,
+};
 use crate::state::{OverlayMode, TerminalTab, TylosAppView};
 use crate::theme::*;
 use futures_util::StreamExt as _;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
@@ -19,7 +24,10 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
-use tylos_terminal::{TerminalColor, TerminalSession, TerminalSnapshot, open_external_terminal};
+use tylos_terminal::{
+    TerminalColor, TerminalSession, TerminalSnapshot, TerminalSpawnOptions,
+    encode_bracketed_paste, encode_terminal_key, open_external_terminal,
+};
 
 fn ansi_to_hsla(color: TerminalColor, is_fg: bool) -> Hsla {
     match color {
@@ -150,6 +158,366 @@ pub(crate) fn extract_selected_text(
     lines.join("\n")
 }
 
+fn detect_url_at_col(line_text: &str, target_col: usize) -> Option<String> {
+    static URL_RE: OnceLock<Regex> = OnceLock::new();
+    let re = URL_RE.get_or_init(|| {
+        Regex::new(r#"https?://[^\s<>'"()\[\]]+"#).expect("valid url regex")
+    });
+    for m in re.find_iter(line_text) {
+        let start_col = line_text[..m.start()].chars().count();
+        let end_col = start_col + m.as_str().chars().count();
+        if target_col >= start_col && target_col <= end_col {
+            let trimmed = m
+                .as_str()
+                .trim_end_matches(['.', ',', ';', ':', ')', ']', '!']);
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_osc7_cwd(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if let Some(after_scheme) = trimmed.strip_prefix("file://") {
+        // Strip optional host segment (`file://hostname/C:/path` or `file:///home/user`)
+        let path_part = match after_scheme.find('/') {
+            Some(slash_idx) => &after_scheme[slash_idx..],
+            None => after_scheme,
+        };
+        let decoded = percent_decode_path(path_part);
+        #[cfg(windows)]
+        let normalized = {
+            let stripped = decoded.strip_prefix('/').unwrap_or(&decoded);
+            if stripped.len() >= 2 && stripped.as_bytes()[1] == b':' {
+                stripped.replace('/', "\\")
+            } else {
+                decoded
+            }
+        };
+        #[cfg(not(windows))]
+        let normalized = decoded;
+        PathBuf::from(normalized)
+    } else {
+        PathBuf::from(trimmed)
+    };
+    if candidate.is_dir() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn find_search_match_cols(line_text: &str, needle_lower: &str) -> Vec<(usize, usize)> {
+    if needle_lower.is_empty() {
+        return Vec::new();
+    }
+    let chars: Vec<char> = line_text.chars().collect();
+    let lower_chars: Vec<char> = chars
+        .iter()
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let pat: Vec<char> = needle_lower.chars().collect();
+    if pat.is_empty() || pat.len() > lower_chars.len() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    let mut i = 0usize;
+    while i + pat.len() <= lower_chars.len() {
+        if lower_chars[i..i + pat.len()] == pat[..] {
+            hits.push((i, i + pat.len()));
+            i += pat.len();
+        } else {
+            i += 1;
+        }
+    }
+    hits
+}
+
+/// Splits a styled terminal span at exact selection and search-match column boundaries
+/// so highlighting never bleeds across an entire style run.
+fn slice_span_by_highlights(
+    text: &str,
+    span_start: usize,
+    row_sel: Option<(usize, usize)>,
+    search_cols: &[(usize, usize)],
+) -> Vec<(String, bool, bool)> {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    let span_end = span_start + len;
+
+    let mut cuts = vec![0usize, len];
+    if let Some((s, e)) = row_sel {
+        if s > span_start && s < span_end {
+            cuts.push(s - span_start);
+        }
+        if e > span_start && e < span_end {
+            cuts.push(e - span_start);
+        }
+    }
+    for &(s, e) in search_cols {
+        if s > span_start && s < span_end {
+            cuts.push(s - span_start);
+        }
+        if e > span_start && e < span_end {
+            cuts.push(e - span_start);
+        }
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let mut out = Vec::with_capacity(cuts.len().saturating_sub(1));
+    for win in cuts.windows(2) {
+        let a = win[0];
+        let b = win[1];
+        if a >= b {
+            continue;
+        }
+        let abs_a = span_start + a;
+        let abs_b = span_start + b;
+        let is_sel = row_sel.is_some_and(|(s, e)| abs_a >= s && abs_b <= e);
+        let is_hit = search_cols.iter().any(|&(s, e)| abs_a >= s && abs_b <= e);
+        let seg: String = chars[a..b].iter().collect();
+        out.push((seg, is_sel, is_hit));
+    }
+    out
+}
+
+fn available_shell_profiles() -> &'static [(&'static str, &'static str, &'static str, &'static [&'static str])] {
+    #[cfg(windows)]
+    {
+        &[
+            ("default", "Default", "", &[]),
+            ("pwsh", "PowerShell 7", "pwsh", &["-NoLogo"]),
+            ("powershell", "PowerShell", "powershell.exe", &["-NoLogo"]),
+            ("cmd", "CMD", "cmd.exe", &[]),
+            ("git-bash", "Git Bash", "C:\\Program Files\\Git\\bin\\bash.exe", &["--login", "-i"]),
+            ("wsl", "WSL", "wsl.exe", &[]),
+        ]
+    }
+    #[cfg(not(windows))]
+    {
+        &[
+            ("default", "Default", "", &[]),
+            ("zsh", "zsh", "zsh", &["-l"]),
+            ("bash", "bash", "bash", &["-l"]),
+            ("sh", "sh", "sh", &[]),
+        ]
+    }
+}
+
+fn shell_profile_label(id: &str) -> &'static str {
+    available_shell_profiles()
+        .iter()
+        .find(|(pid, _, _, _)| *pid == id)
+        .map(|(_, lbl, _, _)| *lbl)
+        .unwrap_or("Default")
+}
+
+fn next_shell_profile_id(current: &str) -> &'static str {
+    let profiles = available_shell_profiles();
+    let idx = profiles
+        .iter()
+        .position(|(pid, _, _, _)| *pid == current)
+        .unwrap_or(0);
+    profiles[(idx + 1) % profiles.len()].0
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TerminalDisplayLabels {
+    /// Compact primary title (folder name or running command — never a raw `C:\WINDOWS\...\powershell.exe` path).
+    primary: String,
+    /// Short shell tag (e.g. `PS`, `pwsh`, `WSL`, `Bash`, `cmd`, `zsh`).
+    shell_tag: String,
+    /// Folder name when `primary` shows a running command instead of the folder.
+    folder_hint: Option<String>,
+}
+
+fn short_shell_tag(raw: &str) -> String {
+    let file_part = raw
+        .trim()
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(raw)
+        .trim();
+    let stem = file_part
+        .strip_suffix(".exe")
+        .or_else(|| file_part.strip_suffix(".EXE"))
+        .or_else(|| file_part.strip_suffix(".cmd"))
+        .or_else(|| file_part.strip_suffix(".bat"))
+        .unwrap_or(file_part);
+    match stem.to_ascii_lowercase().as_str() {
+        "powershell" => "PS".to_string(),
+        "pwsh" => "pwsh".to_string(),
+        "cmd" => "cmd".to_string(),
+        "wsl" => "WSL".to_string(),
+        "bash" | "git-bash" | "sh" => "Bash".to_string(),
+        "zsh" => "zsh".to_string(),
+        "fish" => "fish".to_string(),
+        "nu" | "nushell" => "nu".to_string(),
+        "" => "shell".to_string(),
+        _ => stem.to_string(),
+    }
+}
+
+fn is_shell_binary_title(cleaned: &str) -> bool {
+    let lower = cleaned.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    let last_seg = lower
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(&lower)
+        .trim_end_matches(".exe")
+        .trim_end_matches(".cmd")
+        .trim_end_matches(".bat");
+    let is_known_shell = matches!(
+        last_seg,
+        "powershell"
+            | "pwsh"
+            | "cmd"
+            | "wsl"
+            | "bash"
+            | "git-bash"
+            | "sh"
+            | "zsh"
+            | "fish"
+            | "nu"
+            | "windows powershell"
+            | "command prompt"
+    );
+    // Match either a pure shell name ("powershell.exe") or an executable path ending in a shell binary.
+    is_known_shell
+        && (!lower.contains(' ')
+            || lower.contains(":\\")
+            || lower.starts_with('/')
+            || lower == "windows powershell"
+            || lower == "command prompt")
+}
+
+/// Derives crisp, human-friendly terminal tab & sidebar labels from live OSC title, shell name,
+/// and working directory, preventing raw system binary paths like
+/// `C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe` from bloating terminal tabs.
+fn format_terminal_display_labels(
+    osc_title: Option<&str>,
+    shell_name: &str,
+    cwd: &Path,
+) -> TerminalDisplayLabels {
+    let folder_name = cwd
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let s = cwd.to_string_lossy().trim().to_string();
+            if s.is_empty() { "shell".to_string() } else { s }
+        });
+
+    let raw_osc = osc_title.map(str::trim).filter(|s| !s.is_empty());
+    let mut shell_tag = short_shell_tag(shell_name);
+
+    let primary = if let Some(osc) = raw_osc {
+        let (is_admin, rest) = if let Some(stripped) = osc
+            .strip_prefix("Administrator:")
+            .or_else(|| osc.strip_prefix("Administrator :"))
+        {
+            (true, stripped.trim())
+        } else {
+            (false, osc)
+        };
+
+        if is_shell_binary_title(rest) {
+            // Update shell tag from OSC binary if shell_name was generic.
+            let osc_tag = short_shell_tag(rest);
+            if !osc_tag.is_empty() && osc_tag != "shell" {
+                shell_tag = osc_tag;
+            }
+            if is_admin {
+                format!("Admin · {folder_name}")
+            } else {
+                folder_name.clone()
+            }
+        } else {
+            // If OSC starts with a full executable path followed by args (e.g. `C:\...\node.exe dev.js`),
+            // shorten the executable path to its clean basename (`node dev.js`).
+            let compact = if let Some((first, tail)) = rest.split_once(' ')
+                && (first.contains('\\') || first.contains('/'))
+            {
+                let bin = short_shell_tag(first);
+                let tail_clean = tail.trim();
+                if tail_clean.is_empty() {
+                    bin
+                } else {
+                    format!("{bin} {tail_clean}")
+                }
+            } else if rest.contains('\\') || rest.contains('/') {
+                // Single path-like OSC title (e.g. a directory path): show trailing folder/file name.
+                let trimmed_slash = rest.trim_end_matches(['\\', '/']);
+                let leaf = trimmed_slash
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(rest);
+                leaf.strip_suffix(".exe")
+                    .or_else(|| leaf.strip_suffix(".EXE"))
+                    .unwrap_or(leaf)
+                    .to_string()
+            } else {
+                rest.to_string()
+            };
+            if is_admin {
+                format!("Admin · {compact}")
+            } else {
+                compact
+            }
+        }
+    } else {
+        folder_name.clone()
+    };
+
+    let folder_hint = if primary.eq_ignore_ascii_case(&folder_name)
+        || primary.ends_with(&format!("· {folder_name}"))
+    {
+        None
+    } else {
+        Some(folder_name)
+    };
+
+    TerminalDisplayLabels {
+        primary,
+        shell_tag,
+        folder_hint,
+    }
+}
+
 fn detect_file_location_at_col(
     line_text: &str,
     target_col: usize,
@@ -237,6 +605,18 @@ impl TylosAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let profile = self.term_shell_profile.clone();
+        self.spawn_terminal_tab_with_profile(cwd_override, &profile, false, window, cx);
+    }
+
+    pub fn spawn_terminal_tab_with_profile(
+        &mut self,
+        cwd_override: Option<PathBuf>,
+        profile_id: &str,
+        open_in_split: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let cwd = cwd_override.unwrap_or_else(|| self.preferred_terminal_cwd());
         let folder_name = cwd
             .file_name()
@@ -245,7 +625,33 @@ impl TylosAppView {
             .unwrap_or("shell")
             .to_string();
 
-        match TerminalSession::spawn(cwd.clone(), 16, 100) {
+        let spawn_result = if let Some((_, _, prog, args)) = available_shell_profiles()
+            .iter()
+            .find(|(pid, _, prog, _)| *pid == profile_id && !prog.is_empty())
+        {
+            match TerminalSession::spawn_command(TerminalSpawnOptions {
+                cwd: cwd.clone(),
+                program: (*prog).to_string(),
+                args: args.iter().map(|s| (*s).to_string()).collect(),
+                rows: 16,
+                cols: 100,
+                ..Default::default()
+            }) {
+                Ok(ok) => Ok(ok),
+                Err(err) => {
+                    self.set_notice(
+                        format!("Shell '{profile_id}' unavailable ({err}); falling back to default shell."),
+                        true,
+                        cx,
+                    );
+                    TerminalSession::spawn(cwd.clone(), 16, 100)
+                }
+            }
+        } else {
+            TerminalSession::spawn(cwd.clone(), 16, 100)
+        };
+
+        match spawn_result {
             Ok((session, mut rx)) => {
                 let id = self.next_terminal_id;
                 self.next_terminal_id += 1;
@@ -256,7 +662,12 @@ impl TylosAppView {
                     cwd,
                     session,
                 });
-                self.active_terminal = Some(self.terminals.len() - 1);
+                let new_ix = self.terminals.len() - 1;
+                if open_in_split && self.active_terminal.is_some() {
+                    self.split_terminal = Some(new_ix);
+                } else {
+                    self.active_terminal = Some(new_ix);
+                }
                 self.bottom_tab = crate::state::BottomTab::Terminal;
                 self.terminal_visible = true;
                 self.term_selection = None;
@@ -291,13 +702,24 @@ impl TylosAppView {
         }
         self.terminals.remove(ix);
         self.term_selection = None;
+        if let Some(split_ix) = self.split_terminal {
+            if split_ix == ix {
+                self.split_terminal = None;
+            } else if split_ix > ix {
+                self.split_terminal = Some(split_ix - 1);
+            }
+        }
         if self.terminals.is_empty() {
             self.active_terminal = None;
+            self.split_terminal = None;
             self.terminal_visible = false;
             self.root_focus.focus(window, cx);
         } else {
             let next_ix = ix.min(self.terminals.len() - 1);
             self.active_terminal = Some(next_ix);
+            if self.split_terminal == self.active_terminal {
+                self.split_terminal = None;
+            }
             self.terminal_focus.focus(window, cx);
         }
         cx.notify();
@@ -339,25 +761,57 @@ impl TylosAppView {
         self.terminals.get(ix).map(|tab| (ix, tab))
     }
 
+    pub fn cycle_active_terminal(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let len = self.terminals.len();
+        if len <= 1 {
+            return;
+        }
+        let cur = self.active_terminal.unwrap_or(0).min(len - 1) as isize;
+        let next = (cur + delta).rem_euclid(len as isize) as usize;
+        if self.split_terminal == Some(next) {
+            self.split_terminal = self.active_terminal;
+        }
+        self.active_terminal = Some(next);
+        self.term_selection = None;
+        self.terminal_focus.focus(window, cx);
+        cx.notify();
+    }
+
     fn handle_terminal_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
         let mods = &ks.modifiers;
         let key = ks.key.as_str();
 
-        // Allow global IDE shell shortcuts to bubble up untouched.
-        if key == "f1" {
+        // Ctrl+PageUp / Ctrl+PageDown cycles between open terminal tabs when terminal is focused.
+        if mods.control
+            && !mods.alt
+            && !mods.shift
+            && self.terminals.len() > 1
+            && matches!(key, "pageup" | "pagedown")
+        {
+            let delta = if key == "pageup" { -1 } else { 1 };
+            self.cycle_active_terminal(delta, window, cx);
+            cx.stop_propagation();
             return;
         }
+
+        // Allow only non-conflicting IDE shell shortcuts to bubble up untouched;
+        // keep Ctrl+B (tmux), Ctrl+P (shell history), Ctrl+J (newline), F1..F12 flowing to PTY!
         if mods.control && !mods.alt {
             let is_global_shortcut = (!mods.shift
                 && matches!(
                     key,
-                    "`" | "j" | "p" | "b" | "," | "tab" | "pagedown" | "f4" | "=" | "+" | "-" | "0"
+                    "`" | "," | "tab" | "pagedown" | "f4" | "=" | "+" | "-" | "0"
                 ))
                 || (mods.shift
                     && matches!(
@@ -391,6 +845,18 @@ impl TylosAppView {
             }
         }
 
+        // Ctrl+F opens in-terminal search bar.
+        if (mods.control || mods.platform) && !mods.shift && !mods.alt && matches!(key, "f" | "F") {
+            self.term_search_open = !self.term_search_open;
+            if self.term_search_open {
+                self.term_search_input
+                    .update(cx, |inp, cx| inp.focus(window, cx));
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
         if mods.control && mods.shift && matches!(key, "c" | "C") {
             self.copy_terminal_selection_or_visible(cx);
             cx.stop_propagation();
@@ -402,56 +868,36 @@ impl TylosAppView {
         };
         let session = tab.session.clone();
 
-        // Ctrl+V / Ctrl+Shift+V pastes clipboard text into PTY.
-        if mods.control && matches!(key, "v" | "V") {
+        // Ctrl+V / Ctrl+Shift+V pastes clipboard text into PTY (honoring bracketed paste mode).
+        if (mods.control || mods.platform) && matches!(key, "v" | "V") {
             if let Some(item) = cx.read_from_clipboard()
                 && let Some(text) = item.text()
             {
                 let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
-                session.write_bytes(normalized.as_bytes());
+                let encoded = encode_bracketed_paste(&normalized, session.bracketed_paste());
+                session.write_bytes(&encoded);
                 cx.notify();
             }
             cx.stop_propagation();
             return;
         }
 
-        // Ctrl+A..Ctrl+Z control bytes (excluding handled clipboard shortcuts).
-        if mods.control && !mods.alt && key.len() == 1 {
-            let b = key.as_bytes()[0].to_ascii_lowercase();
-            if (b'a'..=b'z').contains(&b) {
-                session.write_bytes(&[b - b'a' + 1]);
-                cx.stop_propagation();
-                cx.notify();
-                return;
-            }
+        if key == "tab" && mods.shift {
+            session.write_bytes(b"\x1b[Z");
+            self.term_selection = None;
+            cx.stop_propagation();
+            cx.notify();
+            return;
         }
 
-        let seq: Option<&'static [u8]> = match key {
-            "enter" => Some(b"\r"),
-            "backspace" => Some(b"\x7f"),
-            "tab" => {
-                if mods.shift {
-                    Some(b"\x1b[Z")
-                } else {
-                    Some(b"\t")
-                }
-            }
-            "escape" => Some(b"\x1b"),
-            "up" => Some(b"\x1b[A"),
-            "down" => Some(b"\x1b[B"),
-            "right" => Some(b"\x1b[C"),
-            "left" => Some(b"\x1b[D"),
-            "home" => Some(b"\x1b[H"),
-            "end" => Some(b"\x1b[F"),
-            "pageup" => Some(b"\x1b[5~"),
-            "pagedown" => Some(b"\x1b[6~"),
-            "delete" => Some(b"\x1b[3~"),
-            "insert" => Some(b"\x1b[2~"),
-            _ => None,
-        };
-
-        if let Some(bytes) = seq {
-            session.write_bytes(bytes);
+        if let Some(bytes) = encode_terminal_key(
+            key,
+            mods.control,
+            mods.alt,
+            mods.shift,
+            session.application_cursor(),
+        ) {
+            session.write_bytes(&bytes);
             self.term_selection = None;
             cx.stop_propagation();
             cx.notify();
@@ -505,108 +951,176 @@ impl TylosAppView {
         let (cell_w, cell_h) = self.measure_term_cell_size(window);
         let font_family = mono_font_family();
 
+        let show_term_sidebar = self
+            .term_list_sidebar_open
+            .unwrap_or(self.terminals.len() > 1);
+        let term_count = self.terminals.len();
+
+        // Precompute clean display metadata once for both the compact top tab strip and right sidebar.
+        let tab_meta: Vec<(TerminalDisplayLabels, bool, bool, bool)> = self
+            .terminals
+            .iter()
+            .enumerate()
+            .map(|(ix, tab)| {
+                let is_active = active_ix == Some(ix);
+                let is_split = self.split_terminal == Some(ix);
+                let is_exited = tab.session.is_exited();
+                let osc = tab.session.osc_state();
+                let live_cwd = osc
+                    .cwd_osc7
+                    .as_deref()
+                    .and_then(parse_osc7_cwd)
+                    .unwrap_or_else(|| tab.cwd.clone());
+                let labels = format_terminal_display_labels(
+                    osc.title.as_deref(),
+                    tab.session.shell_name(),
+                    &live_cwd,
+                );
+                (labels, is_active, is_split, is_exited)
+            })
+            .collect();
+
         let header = h_flex()
-            .h(rems(2.25))
+            .h(rems(2.15))
             .w_full()
-            .px_2p5()
+            .px_2()
             .bg(bg_surface())
             .border_b_1()
             .border_color(border_subtle())
             .items_center()
             .justify_between()
-            .gap_2()
+            .gap_1p5()
             .child(
                 h_flex()
                     .flex_1()
                     .min_w_0()
                     .gap_1()
                     .items_center()
-                    .overflow_hidden()
-                    .children(self.terminals.iter().enumerate().map(|(ix, tab)| {
-                        let is_active = active_ix == Some(ix);
-                        let is_exited = tab.session.is_exited();
-                        let label = if is_exited {
-                            format!("{} [exited]", tab.title)
-                        } else {
-                            tab.title.clone()
-                        };
-
+                    .child(
                         h_flex()
-                            .id(("term-tab", ix))
-                            .px_2()
-                            .py_0p5()
-                            .gap_1p5()
-                            .rounded(px(5.))
+                            .id("term-tabs-strip")
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
                             .items_center()
-                            .cursor_pointer()
-                            .bg(if is_active {
-                                bg_elevated()
-                            } else {
-                                bg_surface()
-                            })
-                            .hover(|s| s.bg(bg_elevated()))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.active_terminal = Some(ix);
-                                this.term_selection = None;
-                                this.terminal_focus.focus(window, cx);
-                                cx.notify();
-                            }))
-                            .child(
-                                Icon::new(LucideIcon::Terminal)
-                                    .size(icon_sm())
-                                    .text_color(if is_active { accent() } else { text_muted() }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(text_meta())
-                                    .text_color(if is_active {
-                                        text_primary()
+                            .overflow_x_scroll()
+                            .children(tab_meta.iter().enumerate().map(
+                                |(ix, (labels, is_active, is_split, is_exited))| {
+                                    let is_active = *is_active;
+                                    let is_split = *is_split;
+                                    let is_exited = *is_exited;
+                                    let primary_label = labels.primary.clone();
+                                    let shell_tag = labels.shell_tag.clone();
+                                    let status_color = if is_exited {
+                                        danger()
+                                    } else if is_active {
+                                        accent()
+                                    } else if is_split {
+                                        info()
                                     } else {
-                                        text_secondary()
-                                    })
-                                    .truncate()
-                                    .child(SharedString::from(label)),
-                            )
-                            .child(
-                                Button::new(("term-tab-close", ix))
-                                    .ghost()
-                                    .small()
-                                    .icon(Icon::new(LucideIcon::X).size(icon_xs()))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.close_terminal_tab(ix, window, cx);
-                                    })),
-                            )
-                    })),
-            )
-            .child(
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .flex_shrink_0()
-                    .child(
-                        Button::new("term-fix-ai")
-                            .secondary()
-                            .small()
-                            .icon(Icon::new(LucideIcon::Sparkles).size(icon_xs()))
-                            .label("Fix with AI")
-                            .tooltip("Send recent terminal output to Agent Chat for diagnosis")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.fix_terminal_with_ai(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("term-pick-folder")
-                            .secondary()
-                            .small()
-                            .icon(LucideIcon::FolderOpen)
-                            .label("Folder ▾")
-                            .tooltip("Open Terminal in Another Folder / Repo")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.overlay_selected_index = 0;
-                                this.overlay = OverlayMode::TerminalFolderPicker;
-                                cx.notify();
-                            })),
+                                        text_muted()
+                                    };
+
+                                    h_flex()
+                                        .id(("term-tab", ix))
+                                        .flex_shrink_0()
+                                        .min_w(px(76.))
+                                        .max_w(px(164.))
+                                        .h(px(24.))
+                                        .px_2()
+                                        .gap_1()
+                                        .rounded(px(5.))
+                                        .border_1()
+                                        .border_color(if is_active {
+                                            border_strong()
+                                        } else {
+                                            gpui_kit::transparent_black()
+                                        })
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .bg(if is_active {
+                                            bg_elevated()
+                                        } else {
+                                            bg_surface()
+                                        })
+                                        .hover(|s| s.bg(bg_elevated()))
+                                        .on_mouse_down(
+                                            MouseButton::Middle,
+                                            cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.close_terminal_tab(ix, window, cx);
+                                            }),
+                                        )
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if this.split_terminal == Some(ix) {
+                                                this.split_terminal = this.active_terminal;
+                                            }
+                                            this.active_terminal = Some(ix);
+                                            this.term_selection = None;
+                                            this.terminal_focus.focus(window, cx);
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .w(px(6.))
+                                                .h(px(6.))
+                                                .rounded(px(99.))
+                                                .flex_shrink_0()
+                                                .bg(status_color),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .text_size(text_meta())
+                                                .font_weight(if is_active {
+                                                    gpui_kit::FontWeight::MEDIUM
+                                                } else {
+                                                    gpui_kit::FontWeight::NORMAL
+                                                })
+                                                .text_color(if is_active {
+                                                    text_primary()
+                                                } else {
+                                                    text_secondary()
+                                                })
+                                                .truncate()
+                                                .child(SharedString::from(primary_label)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(text_badge())
+                                                .text_color(if is_exited {
+                                                    danger()
+                                                } else if is_split {
+                                                    info()
+                                                } else {
+                                                    text_muted()
+                                                })
+                                                .whitespace_nowrap()
+                                                .child(SharedString::from(if is_exited {
+                                                    "exited".to_string()
+                                                } else if is_split {
+                                                    format!("{shell_tag}·split")
+                                                } else {
+                                                    shell_tag
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new(("term-tab-close", ix))
+                                                .ghost()
+                                                .small()
+                                                .icon(Icon::new(LucideIcon::X).size(icon_xs()))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.close_terminal_tab(ix, window, cx);
+                                                    },
+                                                )),
+                                        )
+                                },
+                            )),
                     )
                     .child(
                         Button::new("term-new")
@@ -616,6 +1130,126 @@ impl TylosAppView {
                             .tooltip("New Terminal (Ctrl+Shift+`)")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.spawn_terminal_tab(None, window, cx);
+                            })),
+                    )
+                    .when(term_count > 1, |el| {
+                        el.child(
+                            Button::new("term-prev")
+                                .ghost()
+                                .small()
+                                .icon(LucideIcon::ChevronLeft)
+                                .tooltip("Previous Terminal (Ctrl+PageUp)")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.cycle_active_terminal(-1, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("term-next")
+                                .ghost()
+                                .small()
+                                .icon(LucideIcon::ChevronRight)
+                                .tooltip("Next Terminal (Ctrl+PageDown)")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.cycle_active_terminal(1, window, cx);
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .flex_shrink_0()
+                    .child(
+                        Button::new("term-shell-profile")
+                            .secondary()
+                            .small()
+                            .icon(Icon::new(LucideIcon::Terminal).size(icon_xs()))
+                            .label(SharedString::from(shell_profile_label(
+                                &self.term_shell_profile,
+                            )))
+                            .tooltip(SharedString::from(format!(
+                                "New terminal shell: {} (click to switch)",
+                                shell_profile_label(&self.term_shell_profile)
+                            )))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.term_shell_profile =
+                                    next_shell_profile_id(&this.term_shell_profile).to_string();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("term-pick-folder")
+                            .ghost()
+                            .small()
+                            .icon(LucideIcon::FolderOpen)
+                            .tooltip("Open New Terminal in Another Folder / Repo")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.overlay_selected_index = 0;
+                                this.overlay = OverlayMode::TerminalFolderPicker;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("term-split-toggle")
+                            .with_variant(if self.split_terminal.is_some() {
+                                gpui_kit::component::button::ButtonVariant::Secondary
+                            } else {
+                                gpui_kit::component::button::ButtonVariant::Ghost
+                            })
+                            .small()
+                            .icon(LucideIcon::Columns2)
+                            .tooltip(if self.split_terminal.is_some() {
+                                "Close Split Terminal Pane"
+                            } else {
+                                "Split Terminal Side-by-Side"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.split_terminal.is_some() {
+                                    this.split_terminal = None;
+                                    cx.notify();
+                                } else {
+                                    let profile = this.term_shell_profile.clone();
+                                    this.spawn_terminal_tab_with_profile(
+                                        None,
+                                        &profile,
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("term-search-toggle")
+                            .with_variant(if self.term_search_open {
+                                gpui_kit::component::button::ButtonVariant::Secondary
+                            } else {
+                                gpui_kit::component::button::ButtonVariant::Ghost
+                            })
+                            .small()
+                            .icon(LucideIcon::Search)
+                            .tooltip("Find in Terminal (Ctrl+F)")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.term_search_open = !this.term_search_open;
+                                if this.term_search_open {
+                                    this.term_search_input
+                                        .update(cx, |inp, cx| inp.focus(window, cx));
+                                } else {
+                                    this.terminal_focus.focus(window, cx);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("term-fix-ai")
+                            .secondary()
+                            .small()
+                            .icon(Icon::new(LucideIcon::Sparkles).size(icon_xs()))
+                            .label("AI Fix")
+                            .tooltip("Send recent terminal output to Agent Chat for diagnosis")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.fix_terminal_with_ai(window, cx);
                             })),
                     )
                     .child(
@@ -647,27 +1281,70 @@ impl TylosAppView {
                                     );
                                 }
                             })),
+                    )
+                    .child(
+                        Button::new("term-list-sidebar-toggle")
+                            .with_variant(if show_term_sidebar {
+                                gpui_kit::component::button::ButtonVariant::Secondary
+                            } else {
+                                gpui_kit::component::button::ButtonVariant::Ghost
+                            })
+                            .small()
+                            .icon(LucideIcon::PanelRight)
+                            .label(SharedString::from(if term_count > 1 {
+                                format!("{term_count}")
+                            } else {
+                                String::new()
+                            }))
+                            .tooltip("Toggle Terminal List Sidebar (VS Code style)")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.term_list_sidebar_open = Some(!show_term_sidebar);
+                                cx.notify();
+                            })),
                     ),
             );
 
-        let body = if let Some(tab) = active_tab {
+        let search_query_lower = if self.term_search_open {
+            self.term_search_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+
+        let render_pane = |pane_ix: usize,
+                           tab: TerminalTab,
+                           is_primary_focused_pane: bool,
+                           sel_for_pane: Option<((usize, usize), (usize, usize))>,
+                           search_needle: &str,
+                           cx: &mut Context<Self>|
+         -> gpui_kit::AnyElement {
             let session_scroll = tab.session.clone();
             let session_reset = tab.session.clone();
             let session_resize = tab.session.clone();
-            let term_cwd = tab.cwd.clone();
+            let live_cwd = tab
+                .session
+                .osc_state()
+                .cwd_osc7
+                .as_deref()
+                .and_then(parse_osc7_cwd)
+                .unwrap_or_else(|| tab.cwd.clone());
             let snap = tab.session.snapshot();
             let surface_origin = Rc::new(Cell::new((0.0_f32, 0.0_f32)));
             let origin_canvas = Rc::clone(&surface_origin);
             let origin_down = Rc::clone(&surface_origin);
             let origin_move = Rc::clone(&surface_origin);
-            let sel = self.term_selection;
-
             let snap_for_click = snap.clone();
+            let needle_owned = search_needle.to_string();
+            let pane_focused = focused && is_primary_focused_pane;
 
             v_flex()
                 .flex_1()
+                .min_w_0()
                 .min_h_0()
-                .w_full()
+                .h_full()
                 .bg(bg_canvas())
                 .when(snap.scrollback_offset > 0, |el| {
                     el.child(
@@ -686,7 +1363,7 @@ impl TylosAppView {
                                     .child(format!("Scrollback (+{} lines)", snap.scrollback_offset)),
                             )
                             .child(
-                                Button::new("term-jump-bottom")
+                                Button::new(("term-jump-bottom", pane_ix))
                                     .secondary()
                                     .small()
                                     .label("Jump to bottom")
@@ -699,8 +1376,78 @@ impl TylosAppView {
                 })
                 .child(
                     div()
-                        .id("tylos-terminal-surface")
-                        .track_focus(&self.terminal_focus)
+                        .id(("tylos-terminal-surface", pane_ix))
+                        .key_context("Terminal")
+                        .when(is_primary_focused_pane, |el| {
+                            el.track_focus(&self.terminal_focus)
+                        })
+                        .on_action(cx.listener(|this, _: &TerminalTabKey, _, cx| {
+                            if let Some((_, tab)) = this.active_terminal_session() {
+                                let session = tab.session.clone();
+                                session.write_bytes(b"\t");
+                                this.term_selection = None;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
+                        .on_action(cx.listener(|this, _: &TerminalBackTabKey, _, cx| {
+                            if let Some((_, tab)) = this.active_terminal_session() {
+                                let session = tab.session.clone();
+                                session.write_bytes(b"\x1b[Z");
+                                this.term_selection = None;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
+                        .on_action(cx.listener(|this, _: &TerminalInterruptOrCopy, _, cx| {
+                            let has_drag_selection = this
+                                .term_selection
+                                .is_some_and(|(a, b)| a != b);
+                            if has_drag_selection {
+                                this.copy_terminal_selection_or_visible(cx);
+                                this.term_selection = None;
+                                cx.stop_propagation();
+                                cx.notify();
+                            } else if let Some((_, tab)) = this.active_terminal_session() {
+                                let session = tab.session.clone();
+                                session.write_bytes(b"\x03");
+                                this.term_selection = None;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
+                        .on_action(cx.listener(|this, _: &TerminalEscapeKey, window, cx| {
+                            if this.term_search_open {
+                                this.term_search_open = false;
+                                this.terminal_focus.focus(window, cx);
+                                cx.stop_propagation();
+                                cx.notify();
+                            } else if this.overlay != OverlayMode::None {
+                                cx.propagate();
+                            } else if let Some((_, tab)) = this.active_terminal_session() {
+                                let session = tab.session.clone();
+                                session.write_bytes(b"\x1b");
+                                this.term_selection = None;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
+                        .on_action(cx.listener(|this, _: &TerminalPrevPane, window, cx| {
+                            if this.terminals.len() > 1 {
+                                this.cycle_active_terminal(-1, window, cx);
+                                cx.stop_propagation();
+                            } else {
+                                cx.propagate();
+                            }
+                        }))
+                        .on_action(cx.listener(|this, _: &TerminalNextPane, window, cx| {
+                            if this.terminals.len() > 1 {
+                                this.cycle_active_terminal(1, window, cx);
+                                cx.stop_propagation();
+                            } else {
+                                cx.propagate();
+                            }
+                        }))
                         .flex_1()
                         .min_h_0()
                         .w_full()
@@ -712,6 +1459,13 @@ impl TylosAppView {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                if this.active_terminal != Some(pane_ix) {
+                                    // Clicking the split pane makes it the active keyboard target
+                                    if this.split_terminal == Some(pane_ix) {
+                                        this.split_terminal = this.active_terminal;
+                                    }
+                                    this.active_terminal = Some(pane_ix);
+                                }
                                 this.terminal_focus.focus(window, cx);
                                 let (ox, oy) = origin_down.get();
                                 let rel_x = (f32::from(ev.position.x) - ox - 8.0).max(0.0);
@@ -719,13 +1473,17 @@ impl TylosAppView {
                                 let row = (rel_y / cell_h).floor() as usize;
                                 let col = (rel_x / cell_w).floor() as usize;
 
-                                if ev.modifiers.control {
+                                if ev.modifiers.control || ev.modifiers.platform {
                                     if let Some(row_data) = snap_for_click.rows.get(row) {
                                         let line_str: String = row_data
                                             .spans
                                             .iter()
                                             .map(|s| s.text.as_str())
                                             .collect();
+                                        if let Some(url) = detect_url_at_col(&line_str, col) {
+                                            let _ = open_url_in_default_browser(&url);
+                                            return;
+                                        }
                                         let ws_roots: Vec<PathBuf> = this
                                             .workspace
                                             .as_ref()
@@ -734,7 +1492,7 @@ impl TylosAppView {
                                         if let Some((path, l, c)) = detect_file_location_at_col(
                                             &line_str,
                                             col,
-                                            &term_cwd,
+                                            &live_cwd,
                                             &ws_roots,
                                         ) {
                                             this.open_file_in_tab_at(
@@ -754,7 +1512,7 @@ impl TylosAppView {
                             }),
                         )
                         .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                            if !this.term_dragging {
+                            if !this.term_dragging || this.active_terminal != Some(pane_ix) {
                                 return;
                             }
                             let (ox, oy) = origin_move.get();
@@ -776,20 +1534,16 @@ impl TylosAppView {
                         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                             this.handle_terminal_key_down(event, window, cx);
                         }))
-                        .on_scroll(cx.listener(
-                            move |_, event: &ScrollEvent, _, cx| {
-                                let delta_lines = match event.delta {
-                                    ScrollDelta::Lines(p) => (p.y * 3.0).round() as isize,
-                                    ScrollDelta::Pixels(p) => {
-                                        (f32::from(p.y) / cell_h).round() as isize
-                                    }
-                                };
-                                if delta_lines != 0 {
-                                    session_scroll.scroll_by(delta_lines);
-                                    cx.notify();
-                                }
-                            },
-                        ))
+                        .on_scroll(cx.listener(move |_, event: &ScrollEvent, _, cx| {
+                            let delta_lines = match event.delta {
+                                ScrollDelta::Lines(p) => (p.y * 3.0).round() as isize,
+                                ScrollDelta::Pixels(p) => (f32::from(p.y) / cell_h).round() as isize,
+                            };
+                            if delta_lines != 0 {
+                                session_scroll.scroll_by(delta_lines);
+                                cx.notify();
+                            }
+                        }))
                         .child(
                             canvas(
                                 move |bounds, _, _| {
@@ -800,10 +1554,8 @@ impl TylosAppView {
                                     let w = (f32::from(bounds.size.width) - 16.0).max(0.0);
                                     let h = (f32::from(bounds.size.height) - 12.0).max(0.0);
                                     if w > 40.0 && h > 24.0 {
-                                        let cols =
-                                            ((w / cell_w).floor() as u16).clamp(30, 260);
-                                        let rows =
-                                            ((h / cell_h).floor() as u16).clamp(4, 120);
+                                        let cols = ((w / cell_w).floor() as u16).clamp(30, 260);
+                                        let rows = ((h / cell_h).floor() as u16).clamp(4, 120);
                                         session_resize.resize(rows, cols);
                                     }
                                 },
@@ -816,32 +1568,41 @@ impl TylosAppView {
                             v_flex()
                                 .w_full()
                                 .children(snap.rows.into_iter().enumerate().map(|(r_ix, row)| {
-                                    let row_sel = row_selection_cols(r_ix, sel);
+                                    let row_sel = row_selection_cols(r_ix, sel_for_pane);
+                                    let search_cols = if needle_owned.is_empty() {
+                                        Vec::new()
+                                    } else {
+                                        let full_line: String =
+                                            row.spans.iter().map(|s| s.text.as_str()).collect();
+                                        find_search_match_cols(&full_line, &needle_owned)
+                                    };
                                     let mut col_cursor = 0usize;
                                     let ff = font_family.clone();
 
-                                    h_flex()
-                                        .h(px(cell_h))
-                                        .w_full()
-                                        .items_center()
-                                        .whitespace_nowrap()
-                                        .font_family(ff)
-                                        .text_size(px(term_font_px))
-                                        .children(row.spans.into_iter().map(|span| {
-                                            let span_chars = span.text.chars().count();
-                                            let span_start = col_cursor;
-                                            let span_end = col_cursor + span_chars;
-                                            col_cursor = span_end;
+                                    let mut seg_elements = Vec::new();
+                                    for span in row.spans {
+                                        let span_chars = span.text.chars().count();
+                                        let span_start = col_cursor;
+                                        col_cursor += span_chars;
 
-                                            let is_selected = row_sel.is_some_and(|(s, e)| {
-                                                span_end > s && span_start < e
-                                            });
+                                        let fg = ansi_to_hsla(span.fg, true);
+                                        let bg = ansi_to_hsla(span.bg, false);
+                                        let has_explicit_bg = span.bg != TerminalColor::Default;
 
-                                            let fg = ansi_to_hsla(span.fg, true);
-                                            let bg = ansi_to_hsla(span.bg, false);
-                                            let has_explicit_bg =
-                                                span.bg != TerminalColor::Default;
+                                        let segments = if span.is_cursor
+                                            || (row_sel.is_none() && search_cols.is_empty())
+                                        {
+                                            vec![(span.text, false, false)]
+                                        } else {
+                                            slice_span_by_highlights(
+                                                &span.text,
+                                                span_start,
+                                                row_sel,
+                                                &search_cols,
+                                            )
+                                        };
 
+                                        for (seg_text, is_selected, is_search_hit) in segments {
                                             let mut cell = div()
                                                 .h(px(cell_h))
                                                 .flex()
@@ -849,18 +1610,22 @@ impl TylosAppView {
                                                 .whitespace_nowrap();
 
                                             if span.is_cursor {
-                                                if focused {
-                                                    cell = cell
-                                                        .bg(accent())
-                                                        .text_color(bg_canvas());
+                                                if pane_focused {
+                                                    cell = cell.bg(accent()).text_color(bg_canvas());
                                                 } else {
                                                     cell = cell
                                                         .border_1()
                                                         .border_color(accent())
                                                         .text_color(fg);
                                                 }
+                                            } else if is_search_hit {
+                                                cell = cell
+                                                    .bg(warning())
+                                                    .text_color(bg_canvas());
                                             } else if is_selected {
-                                                cell = cell.bg(accent_bg()).text_color(text_primary());
+                                                cell = cell
+                                                    .bg(accent_bg())
+                                                    .text_color(text_primary());
                                             } else {
                                                 if has_explicit_bg {
                                                     cell = cell.bg(bg);
@@ -876,13 +1641,100 @@ impl TylosAppView {
                                             if span.underline {
                                                 cell = cell.underline();
                                             }
+                                            seg_elements.push(cell.child(SharedString::from(seg_text)));
+                                        }
+                                    }
 
-                                            cell.child(SharedString::from(span.text))
-                                        }))
+                                    h_flex()
+                                        .h(px(cell_h))
+                                        .w_full()
+                                        .items_center()
+                                        .whitespace_nowrap()
+                                        .font_family(ff)
+                                        .text_size(px(term_font_px))
+                                        .children(seg_elements)
                                 })),
                         ),
                 )
                 .into_any_element()
+        };
+
+        let split_tab = self
+            .split_terminal
+            .filter(|&six| Some(six) != active_ix)
+            .and_then(|six| self.terminals.get(six).cloned().map(|t| (six, t)));
+
+        let search_bar = if self.term_search_open {
+            let match_count = if search_query_lower.is_empty() {
+                0usize
+            } else {
+                active_tab
+                    .as_ref()
+                    .map(|t| {
+                        t.session
+                            .visible_plain_text()
+                            .lines()
+                            .map(|l| find_search_match_cols(l, &search_query_lower).len())
+                            .sum()
+                    })
+                    .unwrap_or(0)
+            };
+            Some(
+                h_flex()
+                    .px_2p5()
+                    .py_1()
+                    .gap_2()
+                    .bg(bg_elevated())
+                    .border_b_1()
+                    .border_color(border_subtle())
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(240.))
+                            .child(Input::new(&self.term_search_input).small().cleanable(true)),
+                    )
+                    .child(
+                        div()
+                            .text_size(text_meta())
+                            .text_color(text_muted())
+                            .child(SharedString::from(if search_query_lower.is_empty() {
+                                "Type to highlight terminal output".to_string()
+                            } else {
+                                format!("{match_count} match(es) visible")
+                            })),
+                    )
+                    .child(
+                        Button::new("term-search-close")
+                            .ghost()
+                            .small()
+                            .icon(LucideIcon::X)
+                            .tooltip("Close Search")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.term_search_open = false;
+                                this.terminal_focus.focus(window, cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+        } else {
+            None
+        };
+
+        let body = if let (Some(aix), Some(tab)) = (active_ix, active_tab) {
+            let left = render_pane(aix, tab, true, self.term_selection, &search_query_lower, cx);
+            if let Some((six, right_tab)) = split_tab {
+                let right = render_pane(six, right_tab, false, None, &search_query_lower, cx);
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(left)
+                    .child(div().w(px(1.)).h_full().bg(border_subtle()))
+                    .child(right)
+                    .into_any_element()
+            } else {
+                left
+            }
         } else {
             v_flex()
                 .flex_1()
@@ -909,11 +1761,291 @@ impl TylosAppView {
                 .into_any_element()
         };
 
+        let terminal_sidebar = if show_term_sidebar && !self.terminals.is_empty() {
+            Some(
+                h_flex()
+                    .h_full()
+                    .flex_shrink_0()
+                    .child(div().w(px(1.)).h_full().bg(border_subtle()))
+                    .child(
+                        v_flex()
+                            .w(px(192.))
+                            .h_full()
+                            .bg(bg_rail())
+                            .child(
+                                h_flex()
+                                    .h(px(28.))
+                                    .px_2()
+                                    .border_b_1()
+                                    .border_color(border_subtle())
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(text_badge())
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(text_muted())
+                                            .child(SharedString::from(format!(
+                                                "TERMINALS ({term_count})"
+                                            ))),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_0p5()
+                                            .items_center()
+                                            .child(
+                                                Button::new("term-sb-new")
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(Icon::new(LucideIcon::Plus).size(icon_xs()))
+                                                    .tooltip("New Terminal")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.spawn_terminal_tab(None, window, cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("term-sb-folder")
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(
+                                                        Icon::new(LucideIcon::FolderOpen)
+                                                            .size(icon_xs()),
+                                                    )
+                                                    .tooltip("New Terminal in Folder / Repo")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.overlay_selected_index = 0;
+                                                        this.overlay =
+                                                            OverlayMode::TerminalFolderPicker;
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("term-sidebar-list")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scrollbar()
+                                    .p_1()
+                                    .child(v_flex().w_full().gap_0p5().children(
+                                        tab_meta.into_iter().enumerate().map(
+                                            |(ix, (labels, is_active, is_split, is_exited))| {
+                                                let status_color = if is_exited {
+                                                    danger()
+                                                } else if is_active {
+                                                    accent()
+                                                } else if is_split {
+                                                    info()
+                                                } else {
+                                                    text_muted()
+                                                };
+                                                h_flex()
+                                                    .id(("term-sb-row", ix))
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .px_1p5()
+                                                    .py_1()
+                                                    .gap_1p5()
+                                                    .rounded(px(5.))
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .cursor_pointer()
+                                                    .border_l_2()
+                                                    .border_color(if is_active {
+                                                        accent()
+                                                    } else if is_split {
+                                                        info()
+                                                    } else {
+                                                        gpui_kit::transparent_black()
+                                                    })
+                                                    .bg(if is_active {
+                                                        bg_elevated()
+                                                    } else {
+                                                        bg_rail()
+                                                    })
+                                                    .hover(|s| s.bg(bg_elevated()))
+                                                    .on_mouse_down(
+                                                        MouseButton::Middle,
+                                                        cx.listener(move |this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            this.close_terminal_tab(ix, window, cx);
+                                                        }),
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            if this.split_terminal == Some(ix) {
+                                                                this.split_terminal =
+                                                                    this.active_terminal;
+                                                            }
+                                                            this.active_terminal = Some(ix);
+                                                            this.term_selection = None;
+                                                            this.terminal_focus.focus(window, cx);
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        h_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
+                                                            .gap_1p5()
+                                                            .items_center()
+                                                            .child(
+                                                                Icon::new(LucideIcon::Terminal)
+                                                                    .size(icon_xs())
+                                                                    .text_color(status_color),
+                                                            )
+                                                            .child(
+                                                                v_flex()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .overflow_hidden()
+                                                                    .child(
+                                                                        div()
+                                                                            .w_full()
+                                                                            .min_w_0()
+                                                                            .overflow_hidden()
+                                                                            .text_size(text_meta())
+                                                                            .font_weight(if is_active {
+                                                                                gpui_kit::FontWeight::MEDIUM
+                                                                            } else {
+                                                                                gpui_kit::FontWeight::NORMAL
+                                                                            })
+                                                                            .text_color(if is_active {
+                                                                                text_primary()
+                                                                            } else {
+                                                                                text_secondary()
+                                                                            })
+                                                                            .truncate()
+                                                                            .child(SharedString::from(
+                                                                                labels.primary,
+                                                                            )),
+                                                                    )
+                                                                    .when_some(labels.folder_hint, |el, folder| {
+                                                                        el.child(
+                                                                            div()
+                                                                                .w_full()
+                                                                                .min_w_0()
+                                                                                .overflow_hidden()
+                                                                                .text_size(text_badge())
+                                                                                .text_color(text_muted())
+                                                                                .truncate()
+                                                                                .child(SharedString::from(folder)),
+                                                                        )
+                                                                    }),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_0p5()
+                                                            .items_center()
+                                                            .flex_shrink_0()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(text_badge())
+                                                                    .text_color(if is_exited {
+                                                                        danger()
+                                                                    } else if is_split {
+                                                                        info()
+                                                                    } else {
+                                                                        text_muted()
+                                                                    })
+                                                                    .whitespace_nowrap()
+                                                                    .child(SharedString::from(
+                                                                        if is_exited {
+                                                                            "exit".to_string()
+                                                                        } else {
+                                                                            labels.shell_tag
+                                                                        },
+                                                                    )),
+                                                            )
+                                                            .when(!is_active, |el| {
+                                                                el.child(
+                                                                    Button::new((
+                                                                        "term-sb-split",
+                                                                        ix,
+                                                                    ))
+                                                                    .ghost()
+                                                                    .small()
+                                                                    .icon(
+                                                                        Icon::new(
+                                                                            LucideIcon::Columns2,
+                                                                        )
+                                                                        .size(icon_xs())
+                                                                        .text_color(if is_split {
+                                                                            info()
+                                                                        } else {
+                                                                            text_muted()
+                                                                        }),
+                                                                    )
+                                                                    .tooltip(if is_split {
+                                                                        "Unsplit this terminal"
+                                                                    } else {
+                                                                        "View side-by-side with active terminal"
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, window, cx| {
+                                                                            cx.stop_propagation();
+                                                                            if this.split_terminal
+                                                                                == Some(ix)
+                                                                            {
+                                                                                this.split_terminal =
+                                                                                    None;
+                                                                            } else {
+                                                                                this.split_terminal =
+                                                                                    Some(ix);
+                                                                            }
+                                                                            this.terminal_focus
+                                                                                .focus(window, cx);
+                                                                            cx.notify();
+                                                                        },
+                                                                    )),
+                                                                )
+                                                            })
+                                                            .child(
+                                                                Button::new(("term-sb-close", ix))
+                                                                    .ghost()
+                                                                    .small()
+                                                                    .icon(
+                                                                        Icon::new(LucideIcon::X)
+                                                                            .size(icon_xs()),
+                                                                    )
+                                                                    .tooltip("Kill terminal")
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, window, cx| {
+                                                                            cx.stop_propagation();
+                                                                            this.close_terminal_tab(
+                                                                                ix, window, cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            ),
+                                                    )
+                                            },
+                                        ),
+                                    )),
+                            ),
+                    ),
+            )
+        } else {
+            None
+        };
+
         v_flex()
             .size_full()
             .bg(bg_canvas())
             .child(header)
-            .child(body)
+            .when_some(search_bar, |el, bar| el.child(bar))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(div().flex_1().min_w_0().min_h_0().h_full().child(body))
+                    .when_some(terminal_sidebar, |el, sb| el.child(sb)),
+            )
     }
 
     fn handle_job_key_down(
@@ -1540,7 +2672,58 @@ impl TylosAppView {
                 .child(
                     div()
                         .id("tylos-job-terminal-surface")
+                        .key_context("Terminal")
                         .track_focus(&self.jobs_focus)
+                        .on_action(cx.listener({
+                            let jid = jid_keys.clone();
+                            move |_, _: &TerminalTabKey, _, cx| {
+                                if let Some(session) =
+                                    tylos_terminal::AgentJobRegistry::global().get_session(&jid)
+                                {
+                                    session.write_bytes(b"\t");
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            }
+                        }))
+                        .on_action(cx.listener({
+                            let jid = jid_keys.clone();
+                            move |_, _: &TerminalBackTabKey, _, cx| {
+                                if let Some(session) =
+                                    tylos_terminal::AgentJobRegistry::global().get_session(&jid)
+                                {
+                                    session.write_bytes(b"\x1b[Z");
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            }
+                        }))
+                        .on_action(cx.listener({
+                            let jid = jid_keys.clone();
+                            move |_, _: &TerminalInterruptOrCopy, _, cx| {
+                                if let Some(session) =
+                                    tylos_terminal::AgentJobRegistry::global().get_session(&jid)
+                                {
+                                    session.write_bytes(b"\x03");
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            }
+                        }))
+                        .on_action(cx.listener({
+                            let jid = jid_keys.clone();
+                            move |this, _: &TerminalEscapeKey, _, cx| {
+                                if this.overlay != OverlayMode::None {
+                                    cx.propagate();
+                                } else if let Some(session) =
+                                    tylos_terminal::AgentJobRegistry::global().get_session(&jid)
+                                {
+                                    session.write_bytes(b"\x1b");
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            }
+                        }))
                         .flex_1()
                         .min_h_0()
                         .w_full()
@@ -1754,5 +2937,75 @@ pub(crate) fn notify_agent_attention_sound() {
         unsafe {
             let _ = MessageBeep(0x0000_0040);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slices_terminal_span_at_exact_selection_and_search_bounds() {
+        let segs = slice_span_by_highlights("hello world", 10, Some((12, 17)), &[(16, 21)]);
+        // 10..12 "he" (none), 12..16 "llo " (sel), 16..17 "w" (sel+hit), 17..21 "orld" (hit)
+        assert_eq!(segs.len(), 4);
+        assert_eq!(segs[0], ("he".to_string(), false, false));
+        assert_eq!(segs[1], ("llo ".to_string(), true, false));
+        assert_eq!(segs[2], ("w".to_string(), true, true));
+        assert_eq!(segs[3], ("orld".to_string(), false, true));
+    }
+
+    #[test]
+    fn detects_http_url_at_cursor_column() {
+        let line = "Server listening at https://example.com/docs/api. (ready)";
+        assert_eq!(
+            detect_url_at_col(line, 24).as_deref(),
+            Some("https://example.com/docs/api")
+        );
+        assert_eq!(detect_url_at_col(line, 2), None);
+    }
+
+    #[test]
+    fn cycles_shell_profiles_cleanly() {
+        let first = next_shell_profile_id("default");
+        assert_ne!(first, "default");
+        assert!(!shell_profile_label(first).is_empty());
+    }
+
+    #[test]
+    fn formats_terminal_titles_without_raw_system_binary_paths() {
+        let cwd = Path::new(r"D:\VAA\Source\vaa-hr-be");
+
+        // Windows PowerShell OSC binary path collapses cleanly to folder + PS tag.
+        let ps = format_terminal_display_labels(
+            Some(r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            "powershell.exe",
+            cwd,
+        );
+        assert_eq!(ps.primary, "vaa-hr-be");
+        assert_eq!(ps.shell_tag, "PS");
+
+        // Elevated Administrator PowerShell path stays short and informative.
+        let admin_ps = format_terminal_display_labels(
+            Some(r"Administrator: C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            "powershell.exe",
+            cwd,
+        );
+        assert_eq!(admin_ps.primary, "Admin · vaa-hr-be");
+        assert_eq!(admin_ps.shell_tag, "PS");
+
+        // Running command in OSC title is preserved cleanly; leading binary path is shortened.
+        let running = format_terminal_display_labels(
+            Some(r"C:\nvm4w\nodejs\node.exe server.js"),
+            "pwsh.exe",
+            cwd,
+        );
+        assert_eq!(running.primary, "node server.js");
+        assert_eq!(running.shell_tag, "pwsh");
+
+        // Empty OSC title falls back to folder name + shell tag.
+        let wsl = format_terminal_display_labels(None, "wsl.exe", cwd);
+        assert_eq!(wsl.primary, "vaa-hr-be");
+        assert_eq!(wsl.shell_tag, "WSL");
     }
 }

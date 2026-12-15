@@ -7,16 +7,21 @@ use anyhow::{Context, Result, anyhow, bail};
 use futures_channel::mpsc;
 use lsp_types::{
     ClientCapabilities, CodeAction, CodeActionClientCapabilities, CodeActionContext,
-    CodeActionOrCommand, CodeActionParams, CompletionClientCapabilities, CompletionContext,
-    CompletionItemCapability, CompletionParams, CompletionResponse, CompletionTriggerKind,
-    Diagnostic, DidChangeTextDocumentParams, DidChangeWatchedFilesParams,
+    CodeActionOrCommand, CodeActionParams, ColorInformation, CompletionClientCapabilities,
+    CompletionContext, CompletionItemCapability, CompletionParams, CompletionResponse,
+    CompletionTriggerKind, Diagnostic, DidChangeTextDocumentParams, DidChangeWatchedFilesParams,
     DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
-    DocumentFormattingParams, FileChangeType, FileEvent, FormattingOptions, GotoDefinitionParams, GotoDefinitionResponse, Hover,
-    HoverClientCapabilities, HoverParams, InitializeParams, InitializedParams, Location,
-    LocationLink, MarkupKind, PartialResultParams, Position, PublishDiagnosticsParams, Range,
-    ReferenceContext, ReferenceParams, RenameClientCapabilities, RenameParams, TextDocumentIdentifier,
-    TextDocumentItem, TextDocumentPositionParams, TextDocumentSyncClientCapabilities, TextEdit,
-    VersionedTextDocumentIdentifier, WorkDoneProgressParams, WorkspaceEdit, WorkspaceFolder,
+    DocumentColorClientCapabilities, DocumentColorParams, DocumentFormattingParams, FileChangeType,
+    FileEvent, FormattingOptions, GotoDefinitionParams, GotoDefinitionResponse, Hover,
+    HoverClientCapabilities, HoverParams, InitializeParams, InitializeResult, InitializedParams,
+    InlayHint, InlayHintClientCapabilities, InlayHintParams, Location, LocationLink, MarkupKind,
+    PartialResultParams, Position, PublishDiagnosticsParams, Range, ReferenceContext,
+    ReferenceParams, RenameClientCapabilities, RenameParams, SemanticTokenType,
+    SemanticTokens, SemanticTokensClientCapabilities, SemanticTokensClientCapabilitiesRequests,
+    SemanticTokensLegend, SemanticTokensRangeParams, SemanticTokensServerCapabilities,
+    TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams,
+    TextDocumentSyncClientCapabilities, TextEdit, TokenFormat, VersionedTextDocumentIdentifier,
+    WorkDoneProgressParams, WorkspaceEdit, WorkspaceFolder,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -51,6 +56,10 @@ pub struct LspClient {
     pending: Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value>>>>>,
     child: Arc<Mutex<Option<Child>>>,
     process_job: Arc<Mutex<Option<ProcessTreeGuard>>>,
+    supports_inlay_hints: AtomicBool,
+    supports_document_color: AtomicBool,
+    supports_semantic_tokens_range: AtomicBool,
+    semantic_tokens_legend: std::sync::RwLock<Option<SemanticTokensLegend>>,
 }
 
 impl LspClient {
@@ -162,6 +171,10 @@ impl LspClient {
             pending,
             child: Arc::new(Mutex::new(Some(child))),
             process_job,
+            supports_inlay_hints: AtomicBool::new(false),
+            supports_document_color: AtomicBool::new(false),
+            supports_semantic_tokens_range: AtomicBool::new(false),
+            semantic_tokens_legend: std::sync::RwLock::new(None),
         });
 
         if let Err(err) = client.initialize(&root).await {
@@ -215,6 +228,49 @@ impl LspClient {
                         prepare_support: Some(false),
                         ..Default::default()
                     }),
+                    inlay_hint: Some(InlayHintClientCapabilities {
+                        dynamic_registration: Some(false),
+                        resolve_support: None,
+                    }),
+                    color_provider: Some(DocumentColorClientCapabilities {
+                        dynamic_registration: Some(false),
+                    }),
+                    semantic_tokens: Some(SemanticTokensClientCapabilities {
+                        dynamic_registration: Some(false),
+                        requests: SemanticTokensClientCapabilitiesRequests {
+                            range: Some(true),
+                            full: None,
+                        },
+                        token_types: vec![
+                            SemanticTokenType::NAMESPACE,
+                            SemanticTokenType::TYPE,
+                            SemanticTokenType::CLASS,
+                            SemanticTokenType::ENUM,
+                            SemanticTokenType::INTERFACE,
+                            SemanticTokenType::STRUCT,
+                            SemanticTokenType::TYPE_PARAMETER,
+                            SemanticTokenType::PARAMETER,
+                            SemanticTokenType::VARIABLE,
+                            SemanticTokenType::PROPERTY,
+                            SemanticTokenType::ENUM_MEMBER,
+                            SemanticTokenType::FUNCTION,
+                            SemanticTokenType::METHOD,
+                            SemanticTokenType::MACRO,
+                            SemanticTokenType::KEYWORD,
+                            SemanticTokenType::MODIFIER,
+                            SemanticTokenType::COMMENT,
+                            SemanticTokenType::STRING,
+                            SemanticTokenType::NUMBER,
+                            SemanticTokenType::REGEXP,
+                            SemanticTokenType::OPERATOR,
+                        ],
+                        token_modifiers: Vec::new(),
+                        formats: vec![TokenFormat::RELATIVE],
+                        overlapping_token_support: Some(false),
+                        multiline_token_support: Some(false),
+                        server_cancel_support: Some(false),
+                        augments_syntax_tokens: Some(true),
+                    }),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -222,13 +278,38 @@ impl LspClient {
             ..Default::default()
         };
 
-        let _ = self
+        let init_val = self
             .request_timeout(
                 "initialize",
                 serde_json::to_value(params)?,
                 Duration::from_secs(12),
             )
             .await?;
+        if let Ok(init_res) = serde_json::from_value::<InitializeResult>(init_val) {
+            let caps = init_res.capabilities;
+            let has_inlay = caps.inlay_hint_provider.is_some();
+            self.supports_inlay_hints.store(has_inlay, Ordering::SeqCst);
+            let has_color = caps.color_provider.is_some();
+            self.supports_document_color.store(has_color, Ordering::SeqCst);
+            if let Some(sem) = caps.semantic_tokens_provider {
+                let (legend, range_supported) = match sem {
+                    SemanticTokensServerCapabilities::SemanticTokensOptions(opts) => {
+                        (opts.legend, opts.range.is_some())
+                    }
+                    SemanticTokensServerCapabilities::SemanticTokensRegistrationOptions(opts) => (
+                        opts.semantic_tokens_options.legend,
+                        opts.semantic_tokens_options.range.is_some(),
+                    ),
+                };
+                if range_supported {
+                    self.supports_semantic_tokens_range
+                        .store(true, Ordering::SeqCst);
+                }
+                if let Ok(mut guard) = self.semantic_tokens_legend.write() {
+                    *guard = Some(legend);
+                }
+            }
+        }
         self.notify("initialized", serde_json::to_value(InitializedParams {})?)?;
         Ok(())
     }
@@ -575,6 +656,91 @@ impl LspClient {
         Ok(serde_json::from_value(val)?)
     }
 
+    pub fn semantic_tokens_legend(&self) -> Option<SemanticTokensLegend> {
+        self.semantic_tokens_legend
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    pub async fn inlay_hints(&self, path: &Path, range: Range) -> Result<Vec<InlayHint>> {
+        if !self.supports_inlay_hints.load(Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
+        let uri = path_to_uri(path)?;
+        let params = InlayHintParams {
+            text_document: TextDocumentIdentifier { uri },
+            range,
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        };
+        let val = self
+            .request_timeout(
+                "textDocument/inlayHint",
+                serde_json::to_value(params)?,
+                Duration::from_secs(4),
+            )
+            .await?;
+        if val.is_null() {
+            return Ok(Vec::new());
+        }
+        Ok(serde_json::from_value(val)?)
+    }
+
+    pub async fn semantic_tokens_range(
+        &self,
+        path: &Path,
+        range: Range,
+    ) -> Result<Option<(SemanticTokens, SemanticTokensLegend)>> {
+        if !self.supports_semantic_tokens_range.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let Some(legend) = self.semantic_tokens_legend() else {
+            return Ok(None);
+        };
+        let uri = path_to_uri(path)?;
+        let params = SemanticTokensRangeParams {
+            text_document: TextDocumentIdentifier { uri },
+            range,
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        };
+        let val = self
+            .request_timeout(
+                "textDocument/semanticTokens/range",
+                serde_json::to_value(params)?,
+                Duration::from_secs(4),
+            )
+            .await?;
+        if val.is_null() {
+            return Ok(None);
+        }
+        let tokens: SemanticTokens = serde_json::from_value(val)?;
+        Ok(Some((tokens, legend)))
+    }
+
+    pub async fn document_colors(&self, path: &Path) -> Result<Vec<ColorInformation>> {
+        if !self.supports_document_color.load(Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
+        let uri = path_to_uri(path)?;
+        let params = DocumentColorParams {
+            text_document: TextDocumentIdentifier { uri },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        };
+        let val = self
+            .request_timeout(
+                "textDocument/documentColor",
+                serde_json::to_value(params)?,
+                Duration::from_secs(4),
+            )
+            .await?;
+        if val.is_null() {
+            return Ok(Vec::new());
+        }
+        Ok(serde_json::from_value(val)?)
+    }
+
     pub async fn shutdown(&self) {
         self.alive.store(false, Ordering::SeqCst);
         let _ = self
@@ -614,10 +780,20 @@ async fn handle_incoming_message(
         return;
     }
 
-    // Server-initiated request: reply with null/empty so servers never stall waiting for ACK
+    // Server-initiated request: reply with spec-compliant null array for `workspace/configuration`
+    // so strict servers (`pyright`, `vscode-*-language-server`) never stall or fail.
     if let (Some(id), Some(method)) = (msg.id.clone(), msg.method.as_deref()) {
         let result = match method {
-            "workspace/configuration" => json!([]),
+            "workspace/configuration" => {
+                let count = msg
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("items"))
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.len())
+                    .unwrap_or(0);
+                Value::Array(vec![Value::Null; count])
+            }
             _ => Value::Null,
         };
         let _ = outgoing_tx.send(json!({

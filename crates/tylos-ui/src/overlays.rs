@@ -1,6 +1,7 @@
 //! Floating Quick Open (`Ctrl+P`), Command Palette (`Ctrl+Shift+P`), Go to Line (`Ctrl+G`),
 //! Rename Symbol (`F2`), Confirmation dialogs, and full Settings modal.
 
+use crate::primitives::{fuzzy_score_command, modal_viewport_size};
 use crate::state::{OverlayMode, PALETTE_COMMANDS, PendingConfirm, SettingsTab, TylosAppView};
 use crate::theme::*;
 use gpui_kit::assets::IconName as LucideIcon;
@@ -30,6 +31,7 @@ impl TylosAppView {
             "down" => {
                 if list_len > 0 {
                     self.overlay_selected_index = (self.overlay_selected_index + 1) % list_len;
+                    self.overlay_scroll.scroll_to_item(self.overlay_selected_index);
                     cx.notify();
                 }
                 cx.stop_propagation();
@@ -41,6 +43,7 @@ impl TylosAppView {
                     } else {
                         self.overlay_selected_index - 1
                     };
+                    self.overlay_scroll.scroll_to_item(self.overlay_selected_index);
                     cx.notify();
                 }
                 cx.stop_propagation();
@@ -75,17 +78,16 @@ impl TylosAppView {
                 }
             }
             OverlayMode::CommandPalette => {
-                let q = self.palette_query.trim().to_ascii_lowercase();
-                let filtered: Vec<_> = PALETTE_COMMANDS
+                let mut scored: Vec<(i32, &crate::state::PaletteCommand)> = PALETTE_COMMANDS
                     .iter()
-                    .filter(|cmd| {
-                        q.is_empty()
-                            || cmd.title.to_ascii_lowercase().contains(&q)
-                            || cmd.category.to_ascii_lowercase().contains(&q)
+                    .filter_map(|cmd| {
+                        fuzzy_score_command(&self.palette_query, cmd.title, cmd.category)
+                            .map(|score| (score, cmd))
                     })
                     .collect();
-                if let Some(cmd) = filtered
-                    .get(self.overlay_selected_index.min(filtered.len().saturating_sub(1)))
+                scored.sort_by(|a, b| b.0.cmp(&a.0));
+                if let Some((_, cmd)) = scored
+                    .get(self.overlay_selected_index.min(scored.len().saturating_sub(1)))
                 {
                     let cmd_id = cmd.id;
                     self.overlay = OverlayMode::None;
@@ -139,27 +141,39 @@ impl TylosAppView {
         }
     }
 
-    pub fn render_overlay(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn render_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.overlay == OverlayMode::None {
             return None;
         }
 
         let modal = match self.overlay {
-            OverlayMode::QuickOpen => self.render_quick_open_modal(cx).into_any_element(),
-            OverlayMode::CommandPalette => self.render_palette_modal(cx).into_any_element(),
+            OverlayMode::QuickOpen => self.render_quick_open_modal(window, cx).into_any_element(),
+            OverlayMode::CommandPalette => self.render_palette_modal(window, cx).into_any_element(),
             OverlayMode::GoToLine => self.render_goto_line_modal(cx).into_any_element(),
-            OverlayMode::GoToSymbol => self.render_symbol_modal(false, cx).into_any_element(),
-            OverlayMode::WorkspaceSymbols => self.render_symbol_modal(true, cx).into_any_element(),
+            OverlayMode::GoToSymbol => self.render_symbol_modal(false, window, cx).into_any_element(),
+            OverlayMode::WorkspaceSymbols => self.render_symbol_modal(true, window, cx).into_any_element(),
             OverlayMode::RenameSymbol => self.render_rename_symbol_modal(cx).into_any_element(),
             OverlayMode::TerminalFolderPicker => {
                 self.render_terminal_folder_picker_modal(cx).into_any_element()
             }
-            OverlayMode::Settings => self.render_settings_modal(cx).into_any_element(),
+            OverlayMode::Settings => self.render_settings_modal(window, cx).into_any_element(),
             OverlayMode::AgentAccounts => {
-                self.render_agent_accounts_modal(cx).into_any_element()
+                self.render_agent_accounts_modal(window, cx).into_any_element()
             }
             OverlayMode::ExternalHistory => {
-                self.render_external_history_modal(cx).into_any_element()
+                self.render_external_history_modal(window, cx).into_any_element()
+            }
+            OverlayMode::JumpPalette => {
+                self.render_jump_palette_modal(window, cx).into_any_element()
+            }
+            OverlayMode::ResourceManager => {
+                self.render_resource_manager_modal(window, cx).into_any_element()
+            }
+            OverlayMode::FloatingDashboard => {
+                self.render_floating_dashboard_modal(window, cx).into_any_element()
+            }
+            OverlayMode::GitPipelines => {
+                self.render_git_pipelines_modal(window, cx).into_any_element()
             }
             OverlayMode::None => unreachable!(),
         };
@@ -172,7 +186,9 @@ impl TylosAppView {
                 .bg(hsla(0., 0., 0., 0.55))
                 .flex()
                 .justify_center()
-                .pt(px(56.))
+                .pt(px(40.))
+                .pb(px(24.))
+                .px(px(20.))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.overlay = OverlayMode::None;
                     cx.notify();
@@ -189,7 +205,12 @@ impl TylosAppView {
         )
     }
 
-    fn render_symbol_modal(&self, workspace_wide: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_symbol_modal(
+        &self,
+        workspace_wide: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let ranked = fuzzy_filter_symbols(&self.symbol_entries, &self.symbol_query, 40);
         let list_len = ranked.len();
         let selected_ix = self.overlay_selected_index.min(list_len.saturating_sub(1));
@@ -198,10 +219,11 @@ impl TylosAppView {
         } else {
             "GO TO SYMBOL IN EDITOR (Ctrl+Shift+O)"
         };
+        let (mw, mh) = modal_viewport_size(window, 44.0, 35.0);
 
         v_flex()
-            .w(rems(44.))
-            .max_h(rems(35.))
+            .w(mw)
+            .max_h(mh)
             .rounded(px(9.))
             .bg(bg_surface())
             .border_1()
@@ -242,7 +264,9 @@ impl TylosAppView {
                     .id("symbol-picker-list")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scrollbar()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.overlay_scroll)
+                    .vertical_scrollbar(&self.overlay_scroll)
                     .p_1p5()
                     .children(if ranked.is_empty() {
                         vec![div()
@@ -319,16 +343,17 @@ impl TylosAppView {
             )
     }
 
-    fn render_quick_open_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_quick_open_modal(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ranked = fuzzy_filter_files(&self.indexed_files, &self.quick_open_query, 30);
         let list_len = ranked.len();
         let selected_ix = self
             .overlay_selected_index
             .min(list_len.saturating_sub(1));
+        let (mw, mh) = modal_viewport_size(window, 42.5, 34.0);
 
         v_flex()
-            .w(rems(42.5))
-            .max_h(rems(34.))
+            .w(mw)
+            .max_h(mh)
             .rounded(px(9.))
             .bg(bg_surface())
             .border_1()
@@ -369,7 +394,9 @@ impl TylosAppView {
                     .id("quick-open-list")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scrollbar()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.overlay_scroll)
+                    .vertical_scrollbar(&self.overlay_scroll)
                     .p_1p5()
                     .children(if ranked.is_empty() {
                         vec![div()
@@ -386,6 +413,11 @@ impl TylosAppView {
                                 let is_sel = ix == selected_ix;
                                 let path = item.entry.full_path.clone();
                                 let display = item.entry.display_path.clone();
+                                let fname = path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or(&display);
+                                let (ficon, fcolor) = file_icon_and_color(fname);
                                 h_flex()
                                     .id(("qo-item", ix))
                                     .px_2p5()
@@ -401,9 +433,9 @@ impl TylosAppView {
                                         this.open_file_in_tab(path.clone(), None, window, cx);
                                     }))
                                     .child(
-                                        Icon::new(LucideIcon::FileCode)
-                                            .size(px(14.))
-                                            .text_color(accent()),
+                                        Icon::new(ficon)
+                                            .size(icon_sm())
+                                            .text_color(fcolor),
                                     )
                                     .child(
                                         div()
@@ -421,24 +453,25 @@ impl TylosAppView {
             )
     }
 
-    fn render_palette_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let q = self.palette_query.trim().to_ascii_lowercase();
-        let filtered: Vec<_> = PALETTE_COMMANDS
+    fn render_palette_modal(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut scored: Vec<(i32, &crate::state::PaletteCommand)> = PALETTE_COMMANDS
             .iter()
-            .filter(|cmd| {
-                q.is_empty()
-                    || cmd.title.to_ascii_lowercase().contains(&q)
-                    || cmd.category.to_ascii_lowercase().contains(&q)
+            .filter_map(|cmd| {
+                fuzzy_score_command(&self.palette_query, cmd.title, cmd.category)
+                    .map(|score| (score, cmd))
             })
             .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        let filtered: Vec<_> = scored.into_iter().map(|(_, c)| c).collect();
         let list_len = filtered.len();
         let selected_ix = self
             .overlay_selected_index
             .min(list_len.saturating_sub(1));
+        let (mw, mh) = modal_viewport_size(window, 42.5, 34.0);
 
         v_flex()
-            .w(rems(42.5))
-            .max_h(rems(34.))
+            .w(mw)
+            .max_h(mh)
             .rounded(px(9.))
             .bg(bg_surface())
             .border_1()
@@ -469,7 +502,7 @@ impl TylosAppView {
                                 div()
                                     .text_size(text_body())
                                     .text_color(text_muted())
-                                    .child("↑↓ Enter"),
+                                    .child("↑↓ Enter · Fuzzy Search"),
                             ),
                     )
                     .child(Input::new(&self.palette_input).cleanable(true)),
@@ -479,7 +512,9 @@ impl TylosAppView {
                     .id("palette-list")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scrollbar()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.overlay_scroll)
+                    .vertical_scrollbar(&self.overlay_scroll)
                     .p_1p5()
                     .children(filtered.into_iter().enumerate().map(|(ix, cmd)| {
                         let is_sel = ix == selected_ix;
@@ -1153,7 +1188,7 @@ impl TylosAppView {
         )
     }
 
-    fn render_settings_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_settings_modal(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let soft_wrap = self.settings.soft_wrap;
         let show_ignored = self.settings.show_ignored_files;
         let auto_save = self.settings.auto_save;
@@ -1166,7 +1201,8 @@ impl TylosAppView {
         let font_family = self.settings.font_family.clone();
         let ui_scale_val = self.settings.clamped_ui_scale();
         let ui_scale_pct = (ui_scale_val * 100.0).round();
-        let installed_mono_fonts = available_mono_fonts(cx);
+        let installed_mono_fonts = self.cached_mono_fonts.clone();
+        let (modal_w, modal_h) = modal_viewport_size(window, 52.0, 46.0);
 
         let mut theme_choices: Vec<ThemePreset> = vec![
             ThemePreset::Obsidian,
@@ -1222,6 +1258,10 @@ impl TylosAppView {
         };
 
         let active_settings_tab = self.settings_tab;
+        let current_studio_root = self.studio_workspace_root();
+        if self.studio_cached_root.as_ref() != Some(&current_studio_root) {
+            self.refresh_studio_project_cache();
+        }
         let studio_tabs: &[(SettingsTab, &'static str)] = &[
             (SettingsTab::General, "General"),
             (SettingsTab::Providers, "Providers"),
@@ -1232,8 +1272,8 @@ impl TylosAppView {
         ];
 
         v_flex()
-            .w(rems(52.))
-            .max_h(rems(46.))
+            .w(modal_w)
+            .max_h(modal_h)
             .rounded(px(10.))
             .bg(bg_surface())
             .border_1()
@@ -1293,8 +1333,16 @@ impl TylosAppView {
                             .label(*label)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.settings_tab = target_tab;
-                                if target_tab == SettingsTab::Automations {
-                                    this.refresh_studio_schedules(cx);
+                                match target_tab {
+                                    SettingsTab::Automations => {
+                                        this.refresh_studio_schedules(cx);
+                                    }
+                                    SettingsTab::Mcp
+                                    | SettingsTab::RulesMemory
+                                    | SettingsTab::Permissions => {
+                                        this.refresh_studio_project_cache();
+                                    }
+                                    _ => {}
                                 }
                                 cx.notify();
                             }))
@@ -1639,6 +1687,46 @@ impl TylosAppView {
                                             ),
                                     ),
                             )
+                            // Reasoning Effort (OpenAI o1/o3/o4/gpt-5 & Anthropic extended thinking)
+                            .child({
+                                let cur_effort = self.settings.reasoning_effort.to_ascii_lowercase();
+                                h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(text_body())
+                                            .text_color(text_secondary())
+                                            .child("AI Reasoning Effort (Native Agents)"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .children(
+                                                [("low", "Low"), ("medium", "Medium"), ("high", "High")]
+                                                    .into_iter()
+                                                    .enumerate()
+                                                    .map(|(eix, (val, lbl))| {
+                                                        let is_sel = cur_effort == val
+                                                            || (cur_effort.is_empty() && val == "medium");
+                                                        Button::new(("set-reasoning-effort", eix))
+                                                            .small()
+                                                            .with_variant(if is_sel {
+                                                                gpui_kit::component::button::ButtonVariant::Primary
+                                                            } else {
+                                                                gpui_kit::component::button::ButtonVariant::Secondary
+                                                            })
+                                                            .label(lbl)
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.settings.reasoning_effort = val.to_string();
+                                                                tylos_ai::set_default_reasoning_effort(val);
+                                                                this.persist_settings_and_sync(cx);
+                                                            }))
+                                                    }),
+                                            ),
+                                    )
+                            })
                             // Show Ignored
                             .child(
                                 h_flex()
@@ -2218,7 +2306,7 @@ impl TylosAppView {
                                                 div()
                                                     .text_size(text_meta())
                                                     .text_color(text_muted())
-                                                    .child("Uses Coding API provider configured in settings.toml (separate from Local Commit AI)"),
+                                                    .child("Uses the Coding API provider configured in Settings → Providers (separate from Local Commit AI)"),
                                             ),
                                     )
                                     .child({
@@ -2593,12 +2681,138 @@ impl TylosAppView {
     }
 
     pub fn refresh_studio_schedules(&mut self, cx: &mut Context<Self>) {
-        if let Ok(db) = tylos_workspace::TylosDatabase::open_default()
-            && let Ok(list) = db.load_schedules()
-        {
-            self.studio_schedules = list;
-            cx.notify();
+        let rt = std::sync::Arc::clone(&self.tokio_rt);
+        cx.spawn(async move |this, cx| {
+            let list = rt
+                .spawn(async {
+                    let client = tylos_ipc::IpcClient::new(tylos_ipc::IpcEndpoint::default());
+                    if let Ok(tylos_ipc::DaemonResponse::ScheduleList { schedules }) = client
+                        .request_timeout(
+                            tylos_ipc::DaemonRequest::ListSchedules,
+                            std::time::Duration::from_millis(800),
+                        )
+                        .await
+                    {
+                        return Some(schedules);
+                    }
+                    tokio::task::spawn_blocking(|| {
+                        tylos_workspace::TylosDatabase::open_default()
+                            .ok()
+                            .and_then(|db| db.load_schedules().ok())
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                })
+                .await
+                .ok()
+                .flatten();
+            if let Some(schedules) = list {
+                let _ = this.update(cx, |view, cx| {
+                    view.studio_schedules = schedules;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn upsert_studio_schedule(
+        &mut self,
+        mut rec: tylos_workspace::ScheduledTaskRecord,
+        notice: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if rec.next_run_unix == 0 {
+            rec.next_run_unix = tylos_workspace::compute_next_schedule_run_unix(&rec, now);
         }
+        let rt = std::sync::Arc::clone(&self.tokio_rt);
+        cx.spawn(async move |this, cx| {
+            let updated_list = rt
+                .spawn(async move {
+                    let client = tylos_ipc::IpcClient::new(tylos_ipc::IpcEndpoint::default());
+                    let mut ipc_rec = rec.clone();
+                    ipc_rec.next_run_unix = 0; // let tylosd compute authoritative schedule time
+                    if let Ok(tylos_ipc::DaemonResponse::ScheduleList { schedules }) = client
+                        .request_timeout(
+                            tylos_ipc::DaemonRequest::UpsertSchedule { schedule: ipc_rec },
+                            std::time::Duration::from_millis(1200),
+                        )
+                        .await
+                    {
+                        return Ok(schedules);
+                    }
+                    tokio::task::spawn_blocking(move || {
+                        let db = tylos_workspace::TylosDatabase::open_default()?;
+                        db.upsert_schedule(&rec)?;
+                        db.load_schedules()
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!("schedule task panicked: {e}"))?
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match updated_list {
+                Ok(Ok(schedules)) => {
+                    view.studio_schedules = schedules;
+                    view.set_notice(notice, false, cx);
+                    cx.notify();
+                }
+                Ok(Err(err)) => {
+                    view.set_notice(format!("Schedule update failed: {err}"), true, cx);
+                }
+                Err(err) => {
+                    view.set_notice(format!("Schedule task failed: {err}"), true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn delete_studio_schedule(&mut self, schedule_id: String, cx: &mut Context<Self>) {
+        let rt = std::sync::Arc::clone(&self.tokio_rt);
+        cx.spawn(async move |this, cx| {
+            let updated_list = rt
+                .spawn(async move {
+                    let client = tylos_ipc::IpcClient::new(tylos_ipc::IpcEndpoint::default());
+                    if let Ok(tylos_ipc::DaemonResponse::ScheduleList { schedules }) = client
+                        .request_timeout(
+                            tylos_ipc::DaemonRequest::DeleteSchedule {
+                                schedule_id: schedule_id.clone(),
+                            },
+                            std::time::Duration::from_millis(1200),
+                        )
+                        .await
+                    {
+                        return Ok(schedules);
+                    }
+                    tokio::task::spawn_blocking(move || {
+                        let db = tylos_workspace::TylosDatabase::open_default()?;
+                        db.delete_schedule(&schedule_id)?;
+                        db.load_schedules()
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!("schedule task panicked: {e}"))?
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match updated_list {
+                Ok(Ok(schedules)) => {
+                    view.studio_schedules = schedules;
+                    view.set_notice("Deleted scheduled automation", false, cx);
+                    cx.notify();
+                }
+                Ok(Err(err)) => {
+                    view.set_notice(format!("Delete failed: {err}"), true, cx);
+                }
+                Err(err) => {
+                    view.set_notice(format!("Delete task failed: {err}"), true, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn studio_workspace_root(&self) -> std::path::PathBuf {
@@ -2607,6 +2821,18 @@ impl TylosAppView {
             .and_then(|w| w.roots.first())
             .map(|r| r.path.clone())
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")))
+    }
+
+    pub fn refresh_studio_project_cache(&mut self) {
+        let proj_root = self.studio_workspace_root();
+        self.studio_cached_project_mcp = tylos_workspace::ProjectConfig::load_for_project(&proj_root)
+            .map(|c| c.mcp_servers)
+            .unwrap_or_default();
+        self.studio_cached_rules = tylos_workspace::load_effective_rules(&proj_root, None, true);
+        self.studio_cached_skills = tylos_workspace::discover_skills(&proj_root);
+        self.studio_cached_memories = tylos_workspace::read_memories(&proj_root);
+        self.studio_cached_hooks = tylos_workspace::load_project_hooks(&proj_root);
+        self.studio_cached_root = Some(proj_root);
     }
 
     fn render_studio_providers_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2627,7 +2853,7 @@ impl TylosAppView {
                 div()
                     .text_size(text_body())
                     .text_color(text_muted())
-                    .child("Configure coding LLM providers used by Tylos Native AI, Ctrl+I Inline Edit, and Ghost-Text Tab FIM. API keys are encrypted via Windows DPAPI."),
+                    .child("Configure coding LLM providers used by Tylos Native AI, Ctrl+I Inline Edit, and Tab AI autocomplete. API keys are stored using OS-protected encryption."),
             )
             .child(
                 v_flex()
@@ -2835,10 +3061,7 @@ impl TylosAppView {
 
     fn render_studio_mcp_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let global_servers = self.settings.mcp_servers.clone();
-        let proj_root = self.studio_workspace_root();
-        let project_servers = tylos_workspace::ProjectConfig::load_for_project(&proj_root)
-            .map(|c| c.mcp_servers)
-            .unwrap_or_default();
+        let project_servers = self.studio_cached_project_mcp.clone();
         let test_status = self.studio_mcp_test_status.clone();
 
         v_flex()
@@ -3094,10 +3317,9 @@ impl TylosAppView {
     }
 
     fn render_studio_rules_memory_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let proj_root = self.studio_workspace_root();
-        let loaded_rules = tylos_workspace::load_effective_rules(&proj_root, None, true);
-        let skills = tylos_workspace::discover_skills(&proj_root);
-        let memories = tylos_workspace::read_memories(&proj_root);
+        let loaded_rules = self.studio_cached_rules.clone();
+        let skills = self.studio_cached_skills.clone();
+        let memories = self.studio_cached_memories.clone();
         let is_global = self.studio_mem_scope_global;
 
         v_flex()
@@ -3318,6 +3540,7 @@ impl TylosAppView {
                                         match tylos_workspace::append_memory_entry(&root, scope, &entry) {
                                             Ok(_) => {
                                                 this.studio_mem_input.update(cx, |i, cx| i.set_value("", window, cx));
+                                                this.refresh_studio_project_cache();
                                                 this.set_notice(format!("Saved {scope} memory"), false, cx);
                                             }
                                             Err(err) => {
@@ -3334,8 +3557,7 @@ impl TylosAppView {
     fn render_studio_permissions_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         use tylos_workspace::PermissionPolicyMode;
         let policy = self.settings.permission_policy.clone();
-        let proj_root = self.studio_workspace_root();
-        let hooks = tylos_workspace::load_project_hooks(&proj_root);
+        let hooks = self.studio_cached_hooks.clone();
         let modes = [
             (PermissionPolicyMode::AlwaysProceed, "Auto-Proceed"),
             (PermissionPolicyMode::RequestReview, "Request Review"),
@@ -3659,22 +3881,21 @@ impl TylosAppView {
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 let mut updated = sched_toggle.clone();
                                                 updated.enabled = !updated.enabled;
-                                                if let Ok(db) = tylos_workspace::TylosDatabase::open_default() {
-                                                    let _ = db.upsert_schedule(&updated);
-                                                }
-                                                this.refresh_studio_schedules(cx);
+                                                updated.next_run_unix = 0;
+                                                this.upsert_studio_schedule(
+                                                    updated,
+                                                    "Updated scheduled automation",
+                                                    cx,
+                                                );
                                             })),
                                     )
                                     .child(
                                         Button::new(("studio-sched-del", six))
                                             .ghost()
                                             .small()
-                                            .icon(Icon::new(LucideIcon::Trash).size(px(11.5)).text_color(danger()))
+                                            .icon(Icon::new(LucideIcon::Trash).size(icon_xs()).text_color(danger()))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Ok(db) = tylos_workspace::TylosDatabase::open_default() {
-                                                    let _ = db.delete_schedule(&sched_del_id);
-                                                }
-                                                this.refresh_studio_schedules(cx);
+                                                this.delete_studio_schedule(sched_del_id.clone(), cx);
                                             })),
                                     ),
                             )
@@ -3720,36 +3941,47 @@ impl TylosAppView {
                                             this.set_notice("Automation name and prompt are required", true, cx);
                                             return;
                                         }
+                                        let effective_cron = if cron.is_empty() {
+                                            "0 9 * * 1-5".to_string()
+                                        } else {
+                                            cron
+                                        };
                                         let now = std::time::SystemTime::now()
                                             .duration_since(std::time::UNIX_EPOCH)
                                             .map(|d| d.as_secs())
                                             .unwrap_or(0);
+                                        let Some(next_run) =
+                                            tylos_workspace::next_cron_match_unix(&effective_cron, now)
+                                        else {
+                                            this.set_notice(
+                                                "Invalid 5-field cron expression (expected: min hour dom month dow, e.g. 0 9 * * 1-5)",
+                                                true,
+                                                cx,
+                                            );
+                                            return;
+                                        };
                                         let rec = tylos_workspace::ScheduledTaskRecord {
                                             id: format!("sched-{now}"),
                                             name,
                                             project_root: this.studio_workspace_root(),
                                             prompt,
                                             agent_profile_id: Some(this.settings.default_agent_profile.clone()),
-                                            cron_expr: if cron.is_empty() {
-                                                Some("0 9 * * 1-5".to_string())
-                                            } else {
-                                                Some(cron)
-                                            },
+                                            cron_expr: Some(effective_cron),
                                             interval_secs: None,
                                             use_worktree: true,
                                             enabled: true,
                                             last_run_unix: None,
-                                            next_run_unix: now.saturating_add(60),
+                                            next_run_unix: next_run,
                                             last_task_id: None,
                                         };
-                                        if let Ok(db) = tylos_workspace::TylosDatabase::open_default() {
-                                            let _ = db.upsert_schedule(&rec);
-                                        }
                                         this.studio_sched_name_input.update(cx, |i, cx| i.set_value("", window, cx));
                                         this.studio_sched_cron_input.update(cx, |i, cx| i.set_value("", window, cx));
                                         this.studio_sched_prompt_input.update(cx, |i, cx| i.set_value("", window, cx));
-                                        this.refresh_studio_schedules(cx);
-                                        this.set_notice("Saved scheduled automation", false, cx);
+                                        this.upsert_studio_schedule(
+                                            rec,
+                                            "Saved scheduled automation",
+                                            cx,
+                                        );
                                     })),
                             ),
                     ),

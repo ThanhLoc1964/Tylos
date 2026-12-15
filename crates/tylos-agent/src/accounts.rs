@@ -308,6 +308,16 @@ fn provider_cli_command(provider: AgentAccountProvider) -> &'static str {
     }
 }
 
+fn apply_env_map(cmd: &mut Command, extra_env: &HashMap<String, String>) {
+    for (k, v) in extra_env {
+        if v == crate::driver::ENV_REMOVE_SENTINEL {
+            cmd.env_remove(k);
+        } else {
+            cmd.env(k, v);
+        }
+    }
+}
+
 fn run_cli_capture(
     raw_cmd: &str,
     args: &[&str],
@@ -325,9 +335,7 @@ fn run_cli_capture(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
+    apply_env_map(&mut cmd, extra_env);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -1230,9 +1238,7 @@ fn build_resolved_command(
     })?;
     let mut cmd = Command::new(&resolved.program);
     cmd.args(&resolved.args);
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
+    apply_env_map(&mut cmd, extra_env);
     Ok(cmd)
 }
 
@@ -1569,9 +1575,7 @@ pub fn launch_interactive_account_login(
         let title = format!("Tylos - {} Sign In", provider.display_name());
         let mut cmd = Command::new("cmd.exe");
         cmd.args(["/C", "start", &title, "cmd.exe", "/K", &login_cmd]);
-        for (k, v) in &extra_env {
-            cmd.env(k, v);
-        }
+        apply_env_map(&mut cmd, &extra_env);
         cmd.spawn()
             .with_context(|| format!("failed to open sign-in terminal for {}", provider.display_name()))?;
         Ok(())
@@ -1585,13 +1589,54 @@ pub fn launch_interactive_account_login(
             }
             AgentAccountProvider::Gemini => {}
         }
-        for (k, v) in &extra_env {
-            cmd.env(k, v);
-        }
+        apply_env_map(&mut cmd, &extra_env);
         cmd.spawn()
             .with_context(|| format!("failed to launch sign-in for {}", provider.display_name()))?;
         Ok(())
     }
+}
+
+/// Picks the next healthy, non-paused account for `provider` when the active account hits a
+/// rate limit or quota exhaustion (`Some(Some(acct))` = switch to custom account,
+/// `Some(None)` = switch back to system default account, `None` = no failover candidate).
+pub fn pick_next_failover_account<'a>(
+    settings: &'a TylosSettings,
+    quotas: &[AccountQuotaSnapshot],
+    provider: AgentAccountProvider,
+) -> Option<Option<&'a AgentAccountConfig>> {
+    let active_id = settings
+        .active_agent_accounts
+        .get(provider.key())
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+
+    let is_paused = |id: &str| settings.paused_account_ids.iter().any(|p| p == id);
+    let is_exhausted = |id: &str| {
+        quotas
+            .iter()
+            .find(|q| q.provider == provider && q.account_id == id)
+            .is_some_and(|q| q.all_models_exhausted() || (!q.signed_in && q.cli_installed))
+    };
+
+    // 1. Prefer another configured custom account that isn't active, paused, or exhausted.
+    for acct in settings
+        .agent_accounts
+        .iter()
+        .filter(|a| a.provider == provider)
+    {
+        if acct.id == active_id || is_paused(&acct.id) || is_exhausted(&acct.id) {
+            continue;
+        }
+        return Some(Some(acct));
+    }
+
+    // 2. Fall back to the system default account if currently on a custom account and default is healthy.
+    if active_id != "default" && !is_paused("default") && !is_exhausted("default") {
+        return Some(None);
+    }
+
+    None
 }
 
 #[cfg(test)]

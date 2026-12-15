@@ -5,10 +5,12 @@ use gpui_kit::component::input::{
     EditorState, GutterDecorationCollection, InputState, LineDecorationCollection,
     OverviewRulerDecorationCollection, TextareaState,
 };
-use gpui_kit::{Entity, FocusHandle, Subscription};
+use gpui_kit::component::text::TextViewState;
+use gpui_kit::{Entity, FocusHandle, ScrollHandle, Subscription};
 use crate::agent_hub::{AgentHubView, DualWorkspaceModeState};
 use crate::inline_edit::InlineEditSession;
 use crate::lsp_bridge::EditorLineMarkers;
+use crate::primitives::ToastItem;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -16,7 +18,7 @@ use std::time::SystemTime;
 use tokio::runtime::Runtime;
 use tylos_ai::{CommitLanguage, CommitStyle, HardwareProfile, ManagedSidecar};
 use tylos_debug::{
-    DapClient, DapStackFrame, DapVariable, LoadedExtension, TaskSpec,
+    DapClient, DapStackFrame, DapVariable, LaunchConfig, LoadedExtension, TaskSpec,
 };
 use tylos_editor::LineEnding;
 use tylos_git::{BlameInfo, CommitEntry, DiffHunk, RepoState};
@@ -90,6 +92,10 @@ pub enum OverlayMode {
     Settings,
     AgentAccounts,
     ExternalHistory,
+    JumpPalette,
+    ResourceManager,
+    FloatingDashboard,
+    GitPipelines,
 }
 
 /// Interactive confirmation dialog before destructive or unsaved actions.
@@ -121,6 +127,15 @@ pub enum ContextMenuTarget {
     },
     GitRepo {
         root: PathBuf,
+    },
+    GitFile {
+        repo_root: PathBuf,
+        rel_path: String,
+        staged: bool,
+        untracked: bool,
+    },
+    EditorTab {
+        tab_index: usize,
     },
 }
 
@@ -178,12 +193,22 @@ pub enum OpenTab {
         diff_state: Entity<DiffState>,
         mode: DiffMode,
     },
+    Image {
+        id: u64,
+        path: PathBuf,
+        title: String,
+        dimensions: Option<(u32, u32)>,
+        size_bytes: u64,
+    },
 }
 
 impl OpenTab {
     pub fn id(&self) -> u64 {
         match self {
-            Self::Editor { id, .. } | Self::Diff { id, .. } | Self::CommitDiff { id, .. } => *id,
+            Self::Editor { id, .. }
+            | Self::Diff { id, .. }
+            | Self::CommitDiff { id, .. }
+            | Self::Image { id, .. } => *id,
         }
     }
 
@@ -191,20 +216,22 @@ impl OpenTab {
         match self {
             Self::Editor { title, .. }
             | Self::Diff { title, .. }
-            | Self::CommitDiff { title, .. } => title,
+            | Self::CommitDiff { title, .. }
+            | Self::Image { title, .. } => title,
         }
     }
 
     pub fn is_dirty(&self) -> bool {
         match self {
             Self::Editor { is_dirty, .. } => *is_dirty,
-            Self::Diff { .. } | Self::CommitDiff { .. } => false,
+            Self::Diff { .. } | Self::CommitDiff { .. } | Self::Image { .. } => false,
         }
     }
 
     pub fn path(&self) -> Option<&PathBuf> {
         match self {
             Self::Editor { path, .. } => path.as_ref(),
+            Self::Image { path, .. } => Some(path),
             _ => None,
         }
     }
@@ -566,6 +593,42 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         category: "AI",
     },
     PaletteCommand {
+        id: "open_jump_palette",
+        title: "Navigation: Universal Jump Palette (Tasks, Ports, Issues, Tabs)",
+        shortcut: "Ctrl+Alt+J",
+        category: "Navigation",
+    },
+    PaletteCommand {
+        id: "open_git_pipelines",
+        title: "Git: View CI/CD Pipelines & Merge Requests (GitLab / GitHub)",
+        shortcut: "Ctrl+Alt+P",
+        category: "Git",
+    },
+    PaletteCommand {
+        id: "open_resource_manager",
+        title: "System: Resource Manager, Dev Ports & Worktree Cleanup",
+        shortcut: "Ctrl+Alt+M",
+        category: "System",
+    },
+    PaletteCommand {
+        id: "toggle_floating_dashboard",
+        title: "AI: Toggle Floating Mini Agent Dashboard",
+        shortcut: "Ctrl+Alt+D",
+        category: "AI",
+    },
+    PaletteCommand {
+        id: "toggle_keep_awake",
+        title: "System: Toggle Keep Awake While Agents Run",
+        shortcut: "",
+        category: "System",
+    },
+    PaletteCommand {
+        id: "toggle_coding_pet",
+        title: "View: Toggle Status Bar Coding Pet Companion",
+        shortcut: "",
+        category: "View",
+    },
+    PaletteCommand {
         id: "toggle_inline_completions",
         title: "AI: Toggle Inline Ghost-Text Autocomplete (Tab)",
         shortcut: "",
@@ -667,6 +730,11 @@ pub struct TylosAppView {
     pub session: SessionState,
     pub status_notice: Option<(String, bool)>,
     pub notice_seq: u64,
+    pub toasts: Vec<ToastItem>,
+    pub overlay_scroll: ScrollHandle,
+    pub cached_mono_fonts: Vec<&'static str>,
+    pub closed_tabs_history: Vec<PathBuf>,
+    pub explorer_focus: FocusHandle,
     pub pending_confirm: Option<PendingConfirm>,
     pub allow_window_close: bool,
 
@@ -677,6 +745,11 @@ pub struct TylosAppView {
     pub expanded_dirs: HashSet<PathBuf>,
     pub dir_cache: HashMap<PathBuf, Vec<tylos_workspace::DirEntry>>,
     pub indexed_files: Vec<FileEntry>,
+    pub explorer_filter_open: bool,
+    pub explorer_filter_input: Entity<InputState>,
+    pub explorer_filter_query: String,
+    pub explorer_selected_path: Option<PathBuf>,
+    pub explorer_hovered_path: Option<PathBuf>,
 
     // Editor, Split Panes & Diff Tabs
     pub tabs: Vec<OpenTab>,
@@ -696,7 +769,10 @@ pub struct TylosAppView {
     pub search_whole_word: bool,
     pub search_show_filters: bool,
     pub search_results: Vec<SearchMatch>,
+    pub search_collapsed_files: HashSet<PathBuf>,
     pub search_running: bool,
+    pub markdown_preview_tabs: HashSet<u64>,
+    pub markdown_preview_cache: HashMap<u64, (u64, Entity<TextViewState>)>,
 
     // Overlays Inputs
     pub quick_open_input: Entity<InputState>,
@@ -722,15 +798,22 @@ pub struct TylosAppView {
     pub git_refreshing_bg: bool,
     pub last_git_refresh_finished: Option<std::time::Instant>,
     pub git_filter_dirty_only: bool,
+    pub git_repos_expanded: bool,
+    pub git_staged_expanded: bool,
+    pub git_changes_expanded: bool,
+    pub git_tree_view: bool,
+    pub git_collapsed_dirs: HashSet<String>,
     pub git_branches_expanded: bool,
     pub git_commits_expanded: bool,
     pub git_stashes_expanded: bool,
     pub git_amend: bool,
+    pub git_hovered_file: Option<(bool, String)>,
     pub branch_input: Entity<InputState>,
     pub stash_message_input: Entity<InputState>,
     pub commit_input: Entity<TextareaState>,
     pub diff_mode: DiffMode,
     pub current_blame: Option<BlameInfo>,
+    pub last_blame_cursor: Option<(PathBuf, u32)>,
 
     // Bottom Dockable Panel (Terminal / Jobs / Problems / Output / Debug Console)
     pub terminal_focus: FocusHandle,
@@ -740,10 +823,17 @@ pub struct TylosAppView {
     pub bottom_tab: BottomTab,
     pub terminals: Vec<TerminalTab>,
     pub active_terminal: Option<usize>,
+    pub split_terminal: Option<usize>,
     pub next_terminal_id: u64,
     pub term_selection: Option<((usize, usize), (usize, usize))>,
     pub term_dragging: bool,
     pub term_cell_size: (f32, f32),
+    pub term_search_open: bool,
+    pub term_search_input: Entity<InputState>,
+    pub term_shell_profile: String,
+    /// `None` = auto-show right terminal list sidebar whenever >1 terminal is open;
+    /// `Some(true/false)` = explicit user toggle.
+    pub term_list_sidebar_open: Option<bool>,
 
     // Context Menu & Filesystem Prompts
     pub context_menu: Option<ContextMenuState>,
@@ -769,16 +859,24 @@ pub struct TylosAppView {
     // DAP Debugger
     pub installed_dap_adapters: Vec<(String, String)>,
     pub selected_dap_adapter: usize,
+    pub launch_configs: Vec<LaunchConfig>,
+    pub selected_launch_config: Option<usize>,
     pub debug_program_input: Entity<InputState>,
     pub debug_args_input: Entity<InputState>,
     pub debug_console_input: Entity<InputState>,
+    pub debug_watch_input: Entity<InputState>,
+    pub debug_watches: Vec<(String, String)>,
     pub debug_console_lines: Vec<String>,
     pub breakpoints: HashMap<PathBuf, Vec<u32>>,
     pub dap_client: Option<Arc<DapClient>>,
     pub dap_running: bool,
     pub dap_paused_thread: Option<i64>,
+    pub dap_last_thread_id: i64,
+    pub dap_selected_frame_id: Option<i64>,
     pub dap_frames: Vec<DapStackFrame>,
     pub dap_variables: Vec<DapVariable>,
+    pub dap_expanded_vars: HashMap<i64, Vec<DapVariable>>,
+    pub dap_loading_vrefs: HashSet<i64>,
     pub active_debug_location: Option<(PathBuf, u32)>,
 
     // Extensions
@@ -850,8 +948,65 @@ pub struct TylosAppView {
     pub studio_sched_name_input: Entity<InputState>,
     pub studio_sched_cron_input: Entity<InputState>,
     pub studio_sched_prompt_input: Entity<InputState>,
+    pub studio_cached_root: Option<PathBuf>,
+    pub studio_cached_project_mcp: Vec<tylos_workspace::McpServerConfig>,
+    pub studio_cached_rules: tylos_workspace::ProjectRules,
+    pub studio_cached_skills: Vec<tylos_workspace::SkillMetadata>,
+    pub studio_cached_memories: Vec<(String, PathBuf, String)>,
+    pub studio_cached_hooks: Vec<tylos_workspace::HookDefinition>,
     pub shell_integration_status: tylos_workspace::WindowsContextMenuStatus,
     pub desktop_app_status: tylos_workspace::WindowsDesktopAppStatus,
     pub update_checking: bool,
     pub update_check_state: Option<Result<tylos_workspace::UpdateCheckResult, String>>,
+
+    // Orca-inspired Universal Jump, Resource Manager, CLI Updater, FTS5 Search, Git Graph/CI & CSV Viewer
+    pub jump_palette_input: Entity<InputState>,
+    pub jump_palette_query: String,
+    pub jump_palette_filter: u8,
+    pub github_issues: Vec<tylos_git::GithubIssueItem>,
+    pub github_issues_loading: bool,
+    pub github_issues_error: Option<String>,
+    pub resource_tab: u8,
+    pub resource_snapshot: tylos_agent::ResourceSnapshot,
+    pub resource_loading: bool,
+    pub cleanup_candidates: Vec<tylos_git::WorktreeCleanupCandidate>,
+    pub cleanup_loading: bool,
+    pub sparse_preset_name_input: Entity<InputState>,
+    pub sparse_preset_dirs_input: Entity<InputState>,
+    pub cli_versions: Vec<tylos_agent::AgentCliVersionInfo>,
+    pub cli_versions_loading: bool,
+    pub cli_updating_id: Option<String>,
+    pub ext_history_fts_mode: bool,
+    pub ext_history_fts_hits: Vec<tylos_agent::SessionSearchHit>,
+    pub ext_history_fts_stats: tylos_agent::SessionSearchStats,
+    pub ext_history_fts_indexing: bool,
+    pub git_graph_open: bool,
+    pub git_graph_commits: Vec<tylos_git::GraphCommit>,
+    pub git_conflicts: Vec<tylos_git::ConflictEntry>,
+    pub git_in_progress_op: Option<&'static str>,
+    pub git_error_banner: Option<(PathBuf, tylos_git::GitFriendlyError)>,
+    pub git_error_details_open: bool,
+    pub pr_checks_report: Option<tylos_git::PrChecksReport>,
+    pub pr_checks_loading: bool,
+    pub git_issues_expanded: bool,
+    pub csv_table_tabs: HashSet<u64>,
+    pub csv_page_by_tab: HashMap<u64, usize>,
+    pub coding_pet_tick: usize,
+    pub active_feature_tip_index: usize,
+
+    // Native GitLab & GitHub CI/CD Pipelines & Merge Requests Viewer
+    pub pipelines_snapshot: Option<tylos_git::ForgePipelinesSnapshot>,
+    pub pipelines_loading: bool,
+    pub pipelines_stages_loading: bool,
+    pub pipelines_error: Option<String>,
+    pub pipelines_selected_id: Option<u64>,
+    pub pipelines_selected_job_id: Option<u64>,
+    pub pipelines_job_log: Option<String>,
+    pub pipelines_job_log_loading: bool,
+    pub pipelines_branch_only: bool,
+    pub pipelines_log_errors_only: bool,
+    pub pipeline_token_panel_open: bool,
+    pub pipeline_token_insecure_http: bool,
+    pub pipeline_token_input: Entity<InputState>,
+    pub pipelines_last_notified: Option<(u64, tylos_git::PipelineStatus)>,
 }

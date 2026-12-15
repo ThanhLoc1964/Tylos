@@ -167,20 +167,26 @@ impl LspManager {
         workspace_root: &Path,
         language: &str,
     ) -> Option<Arc<LspClient>> {
-        let spec_id = {
+        let candidate_ids: Vec<String> = {
             let reg = self.registry.lock().await;
             let lang = language.to_ascii_lowercase();
             reg.iter()
-                .find(|s| s.languages.iter().any(|l| l.eq_ignore_ascii_case(&lang)))
+                .filter(|s| s.languages.iter().any(|l| l.eq_ignore_ascii_case(&lang)))
                 .map(|s| s.id.clone())
-        }?;
-        let key = (workspace_root.to_path_buf(), spec_id);
+                .collect()
+        };
+        if candidate_ids.is_empty() {
+            return None;
+        }
         let mut guard = self.clients.lock().await;
-        if let Some(existing) = guard.get(&key) {
-            if existing.is_alive() {
-                return Some(Arc::clone(existing));
+        for spec_id in candidate_ids {
+            let key = (workspace_root.to_path_buf(), spec_id);
+            if let Some(existing) = guard.get(&key) {
+                if existing.is_alive() {
+                    return Some(Arc::clone(existing));
+                }
+                guard.remove(&key);
             }
-            guard.remove(&key);
         }
         None
     }

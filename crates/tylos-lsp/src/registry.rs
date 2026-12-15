@@ -31,8 +31,9 @@ pub fn build_server_registry(
 
     for (id, cfg) in user_overrides {
         if let Some(existing) = specs.iter_mut().find(|s| &s.id == id) {
-            if !cfg.enabled && cfg.command.trim().is_empty() {
+            if !cfg.enabled {
                 existing.command.clear();
+                existing.fallback_commands.clear();
             } else if !cfg.command.trim().is_empty() {
                 existing.command = cfg.command.clone();
                 existing.args = cfg.args.clone();

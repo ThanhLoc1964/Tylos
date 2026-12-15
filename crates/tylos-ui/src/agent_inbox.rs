@@ -16,7 +16,9 @@ use gpui_kit::{
 use std::path::PathBuf;
 use std::rc::Rc;
 use tylos_agent::AgentStatus;
-use tylos_workspace::{AgentTaskRecord, PersistedTaskStatus, ProjectEntry, TaskWorkspaceKind};
+use tylos_workspace::{
+    AgentTaskRecord, PersistedTaskStatus, ProjectEntry, TaskCardStyle, TaskWorkspaceKind,
+};
 
 /// Activity bucket for the Unified Agent Inbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -55,6 +57,7 @@ pub struct InboxItem {
     pub diff_additions: usize,
     pub diff_deletions: usize,
     pub unresolved_annotations: usize,
+    pub active_ports: Vec<u16>,
     pub updated_at_unix: u64,
 }
 
@@ -88,6 +91,7 @@ impl InboxItem {
             diff_additions: record.diff_additions,
             diff_deletions: record.diff_deletions,
             unresolved_annotations,
+            active_ports: Vec::new(),
             updated_at_unix: record.updated_at_unix,
         }
     }
@@ -256,6 +260,9 @@ pub struct AgentInboxView {
     pub bucket_filter: Option<InboxBucket>,
     pub query: String,
     pub filter_input: Entity<InputState>,
+    pub card_style: TaskCardStyle,
+    pub show_branch: bool,
+    pub show_ports: bool,
     on_select: Option<InboxSelectCallback>,
     on_refresh: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
     _sub: Subscription,
@@ -279,6 +286,9 @@ impl AgentInboxView {
             bucket_filter: None,
             query: String::new(),
             filter_input,
+            card_style: TaskCardStyle::Classic,
+            show_branch: true,
+            show_ports: true,
             on_select: None,
             on_refresh: None,
             _sub: sub,
@@ -291,6 +301,17 @@ impl AgentInboxView {
 
     pub fn set_on_refresh(&mut self, cb: Rc<dyn Fn(&mut Window, &mut App)>) {
         self.on_refresh = Some(cb);
+    }
+
+    pub fn set_card_preferences(
+        &mut self,
+        style: TaskCardStyle,
+        show_branch: bool,
+        show_ports: bool,
+    ) {
+        self.card_style = style;
+        self.show_branch = show_branch;
+        self.show_ports = show_ports;
     }
 
     pub fn set_items(&mut self, items: Vec<InboxItem>, selected_task_id: Option<String>, cx: &mut Context<Self>) {
@@ -413,101 +434,132 @@ impl AgentInboxView {
                                 )
                             }),
                     )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .items_center()
-                                            .child(
-                                                Icon::new(if item.is_worktree {
-                                                    LucideIcon::GitBranch
-                                                } else {
-                                                    LucideIcon::Folder
-                                                })
-                                                .size(px(11.))
-                                                .text_color(text_muted()),
+                    .when(self.card_style != TaskCardStyle::Minimal, |card| {
+                        card.child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .when(self.show_branch, |r| {
+                                            r.child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .items_center()
+                                                    .child(
+                                                        Icon::new(if item.is_worktree {
+                                                            LucideIcon::GitBranch
+                                                        } else {
+                                                            LucideIcon::Folder
+                                                        })
+                                                        .size(px(11.))
+                                                        .text_color(text_muted()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(text_meta())
+                                                            .text_color(text_secondary())
+                                                            .truncate()
+                                                            .child(SharedString::from(
+                                                                item.branch_label.clone(),
+                                                            )),
+                                                    ),
                                             )
-                                            .child(
-                                                div()
-                                                    .text_size(text_meta())
-                                                    .text_color(text_secondary())
-                                                    .truncate()
-                                                    .child(SharedString::from(item.branch_label.clone())),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded(px(4.))
-                                            .bg(bg_rail())
-                                            .text_size(text_badge())
-                                            .text_color(text_muted())
-                                            .flex_shrink_0()
-                                            .child(SharedString::from(item.agent_profile_id.clone())),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .flex_shrink_0()
-                                    .when(item.unresolved_annotations > 0, |el| {
-                                        el.child(
+                                        })
+                                        .child(
                                             div()
                                                 .px_1p5()
                                                 .py_0p5()
                                                 .rounded(px(4.))
-                                                .bg(accent_bg())
+                                                .bg(bg_rail())
                                                 .text_size(text_badge())
-                                                .text_color(warning())
-                                                .child(format!("{} note(s)", item.unresolved_annotations)),
+                                                .text_color(text_muted())
+                                                .flex_shrink_0()
+                                                .child(SharedString::from(
+                                                    item.agent_profile_id.clone(),
+                                                )),
                                         )
-                                    })
-                                    .when(item.has_diff_stats(), |el| {
-                                        el.child(
-                                            h_flex()
-                                                .gap_1()
-                                                .text_size(text_meta())
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .child(
-                                                    div()
-                                                        .text_color(success())
-                                                        .child(format!("+{}", item.diff_additions)),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_color(danger())
-                                                        .child(format!("-{}", item.diff_deletions)),
-                                                ),
+                                        .when(self.show_ports && !item.active_ports.is_empty(), |r| {
+                                            r.children(item.active_ports.iter().take(2).map(|port| {
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded(px(4.))
+                                                    .bg(accent_bg())
+                                                    .text_size(text_badge())
+                                                    .text_color(success())
+                                                    .flex_shrink_0()
+                                                    .child(format!(":{port}"))
+                                            }))
+                                        }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .flex_shrink_0()
+                                        .when(item.unresolved_annotations > 0, |el| {
+                                            el.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded(px(4.))
+                                                    .bg(accent_bg())
+                                                    .text_size(text_badge())
+                                                    .text_color(warning())
+                                                    .child(format!(
+                                                        "{} note(s)",
+                                                        item.unresolved_annotations
+                                                    )),
+                                            )
+                                        })
+                                        .when(item.has_diff_stats(), |el| {
+                                            el.child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .text_size(text_meta())
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .child(
+                                                        div()
+                                                            .text_color(success())
+                                                            .child(format!("+{}", item.diff_additions)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_color(danger())
+                                                            .child(format!("-{}", item.diff_deletions)),
+                                                    ),
+                                            )
+                                        }),
+                                ),
+                        )
+                    })
+                    .when(self.card_style == TaskCardStyle::Classic, |card| {
+                        card.when_some(
+                            item.status_note.as_ref().filter(|s| !s.trim().is_empty()),
+                            |el, note| {
+                                el.child(
+                                    div()
+                                        .text_size(text_meta())
+                                        .text_color(
+                                            if bucket == InboxBucket::FailedOrExited
+                                                && item.status == PersistedTaskStatus::Failed
+                                            {
+                                                danger()
+                                            } else {
+                                                text_muted()
+                                            },
                                         )
-                                    }),
-                            ),
-                    )
-                    .when_some(item.status_note.as_ref().filter(|s| !s.trim().is_empty()), |el, note| {
-                        el.child(
-                            div()
-                                .text_size(text_meta())
-                                .text_color(if bucket == InboxBucket::FailedOrExited
-                                    && item.status == PersistedTaskStatus::Failed
-                                {
-                                    danger()
-                                } else {
-                                    text_muted()
-                                })
-                                .truncate()
-                                .child(SharedString::from(note.clone())),
+                                        .truncate()
+                                        .child(SharedString::from(note.clone())),
+                                )
+                            },
                         )
                     })
             }))
@@ -548,16 +600,32 @@ impl Render for AgentInboxView {
                                     ),
                             )
                             .child(
-                                Button::new("inbox-refresh")
-                                    .ghost()
-                                    .small()
-                                    .icon(LucideIcon::RefreshCw)
-                                    .tooltip("Refresh all project task stores")
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(ref cb) = on_refresh {
-                                            cb(window, cx);
-                                        }
-                                    }),
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        Button::new("inbox-card-style")
+                                            .ghost()
+                                            .small()
+                                            .label(self.card_style.label())
+                                            .tooltip("Cycle task card style: Classic / Minimal / PR Focused")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.card_style = this.card_style.cycle();
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("inbox-refresh")
+                                            .ghost()
+                                            .small()
+                                            .icon(LucideIcon::RefreshCw)
+                                            .tooltip("Refresh all project task stores")
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(ref cb) = on_refresh {
+                                                    cb(window, cx);
+                                                }
+                                            }),
+                                    ),
                             ),
                     )
                     .child(Input::new(&self.filter_input).cleanable(true))
@@ -707,6 +775,7 @@ mod tests {
             diff_additions: additions,
             diff_deletions: deletions,
             unresolved_annotations: 0,
+            active_ports: Vec::new(),
             updated_at_unix: updated_at,
         }
     }

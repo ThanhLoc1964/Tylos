@@ -159,6 +159,9 @@ impl PermissionGate for DenyAllGate {
 /// Shared diagnostics cache populated externally by `LspManager` `diag_rx` drains.
 pub type DiagnosticsCache = Arc<RwLock<HashMap<PathBuf, Vec<Diagnostic>>>>;
 
+/// Optional full-text search callback over past external/local agent sessions (SQLite FTS5).
+pub type SessionSearchFn = Arc<dyn Fn(&str, usize) -> String + Send + Sync>;
+
 /// Built-in workspace tools backed by `tylos-editor`, `tylos-search`, `tylos-git`,
 /// `tylos-lsp`, and `tylos-terminal`.
 pub struct BuiltinWorkspaceTools {
@@ -171,6 +174,8 @@ pub struct BuiltinWorkspaceTools {
     diagnostics_cache: Option<DiagnosticsCache>,
     opened_lsp_docs: Arc<Mutex<HashSet<PathBuf>>>,
     subagent_provider: Option<LlmProviderConfig>,
+    parent_cancel_slot: Option<Arc<std::sync::RwLock<AgentCancellation>>>,
+    session_search_fn: Option<SessionSearchFn>,
 }
 
 impl BuiltinWorkspaceTools {
@@ -191,7 +196,25 @@ impl BuiltinWorkspaceTools {
             diagnostics_cache,
             opened_lsp_docs,
             subagent_provider: None,
+            parent_cancel_slot: None,
+            session_search_fn: None,
         }
+    }
+
+    /// Attaches an FTS5 session search provider so agents can autonomously search past conversations.
+    pub fn with_session_search(mut self, search_fn: SessionSearchFn) -> Self {
+        self.session_search_fn = Some(search_fn);
+        self
+    }
+
+    /// Links spawned subagents to the parent session's active cancellation token slot so
+    /// cancelling the parent turn immediately stops any running subagent.
+    pub fn with_parent_cancel_slot(
+        mut self,
+        slot: Arc<std::sync::RwLock<AgentCancellation>>,
+    ) -> Self {
+        self.parent_cancel_slot = Some(slot);
+        self
     }
 
     /// Configures an LLM provider used by `spawn_subagent` for delegated research/analysis subtasks.
@@ -438,9 +461,9 @@ impl BuiltinWorkspaceTools {
         ))
     }
 
-    async fn notify_lsp_file_updated(&self, resolved: &Path, content: &str) {
+    async fn notify_lsp_file_updated(&self, resolved: &Path, content: &str) -> bool {
         let Some(manager) = &self.lsp_manager else {
-            return;
+            return false;
         };
         let lang = detect_language(resolved);
         match manager.existing_client(&self.workspace_root, lang).await {
@@ -449,21 +472,95 @@ impl BuiltinWorkspaceTools {
                 if opened.contains(resolved) {
                     if client.did_change(resolved, content).is_err() {
                         opened.remove(resolved);
-                        return;
+                        return false;
                     }
                 } else if client.did_open(resolved, lang, content).is_ok() {
                     opened.insert(resolved.to_path_buf());
                 } else {
-                    return;
+                    return false;
                 }
                 let _ = client.did_save(resolved, content);
+                true
             }
             None => {
                 // If no live client exists (e.g. server restarted), ensure the next
                 // LSP query re-opens with fresh content from disk.
                 self.opened_lsp_docs.lock().await.remove(resolved);
+                false
             }
         }
+    }
+
+    /// Waits briefly for active LSP diagnostics after a file mutation and formats
+    /// any Errors/Warnings so the agent can self-correct compile/type issues immediately.
+    async fn post_edit_diagnostics_feedback(&self, resolved: &Path, lsp_notified: bool) -> String {
+        if !lsp_notified {
+            return String::new();
+        }
+        let Some(cache) = &self.diagnostics_cache else {
+            return String::new();
+        };
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let Ok(guard) = cache.read() else {
+            return String::new();
+        };
+        let target_canon = dunce_canonicalize(resolved);
+        let diags = guard.get(resolved).or_else(|| {
+            guard.iter().find_map(|(k, v)| {
+                let kc = dunce_canonicalize(k);
+                if kc == target_canon
+                    || kc
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&target_canon.to_string_lossy())
+                {
+                    Some(v)
+                } else {
+                    None
+                }
+            })
+        });
+        let Some(diags) = diags else {
+            return String::new();
+        };
+        let mut important: Vec<String> = Vec::new();
+        let mut err_cnt = 0usize;
+        let mut warn_cnt = 0usize;
+        for d in diags {
+            let sev = match d.severity {
+                Some(lsp_types::DiagnosticSeverity::ERROR) => {
+                    err_cnt += 1;
+                    "ERROR"
+                }
+                Some(lsp_types::DiagnosticSeverity::WARNING) => {
+                    warn_cnt += 1;
+                    "WARN"
+                }
+                _ => continue,
+            };
+            if important.len() < 10 {
+                important.push(format!(
+                    "  [{sev}] L{}:{}: {}",
+                    d.range.start.line + 1,
+                    d.range.start.character + 1,
+                    d.message.lines().next().unwrap_or(&d.message).trim()
+                ));
+            }
+        }
+        if important.is_empty() {
+            return String::new();
+        }
+        let rel = self.rel_display(resolved);
+        let more = (err_cnt + warn_cnt).saturating_sub(important.len());
+        let suffix = if more > 0 {
+            format!("\n  ... and {more} more diagnostic(s)")
+        } else {
+            String::new()
+        };
+        format!(
+            "\n\nLSP Diagnostics for {rel} ({err_cnt} error(s), {warn_cnt} warning(s)):\n{}{}",
+            important.join("\n"),
+            suffix
+        )
     }
 
     async fn exec_write_file(&self, args: Value) -> Result<String> {
@@ -487,10 +584,14 @@ impl BuiltinWorkspaceTools {
 
         save_text_file(&resolved, content, line_ending)?;
         let normalized_content = content.replace("\r\n", "\n");
-        self.notify_lsp_file_updated(&resolved, &normalized_content)
+        let lsp_notified = self
+            .notify_lsp_file_updated(&resolved, &normalized_content)
+            .await;
+        let diag_note = self
+            .post_edit_diagnostics_feedback(&resolved, lsp_notified)
             .await;
         Ok(format!(
-            "Wrote {} bytes to {}",
+            "Wrote {} bytes to {}{diag_note}",
             content.len(),
             self.rel_display(&resolved)
         ))
@@ -528,10 +629,13 @@ impl BuiltinWorkspaceTools {
             loaded.content.replacen(&old_text, &new_text, 1)
         };
         save_text_file(&resolved, &updated, loaded.line_ending)?;
-        self.notify_lsp_file_updated(&resolved, &updated).await;
+        let lsp_notified = self.notify_lsp_file_updated(&resolved, &updated).await;
+        let diag_note = self
+            .post_edit_diagnostics_feedback(&resolved, lsp_notified)
+            .await;
 
         Ok(format!(
-            "Applied {count} replacement(s) in {}",
+            "Applied {count} replacement(s) in {}{diag_note}",
             self.rel_display(&resolved)
         ))
     }
@@ -799,15 +903,78 @@ impl BuiltinWorkspaceTools {
         if edits.is_empty() {
             bail!("'edits' array must not be empty");
         }
-        let mut applied = Vec::new();
+
+        // Atomic staging: validate & apply every edit in memory first so a failing item
+        // never leaves partial writes on disk.
+        let mut staged: HashMap<PathBuf, (String, LineEnding)> = HashMap::new();
+        let mut order: Vec<PathBuf> = Vec::new();
+        let mut summaries: Vec<String> = Vec::new();
+
         for (i, item) in edits.iter().enumerate() {
-            let msg = self
-                .exec_edit_file(item.clone())
-                .await
-                .with_context(|| format!("batch_edit item #{i} failed"))?;
-            applied.push(msg);
+            let path_str = required_str(item, "path")
+                .with_context(|| format!("batch_edit item #{i} missing path"))?;
+            let old_text = required_str(item, "old_text")
+                .with_context(|| format!("batch_edit item #{i} missing old_text"))?
+                .replace("\r\n", "\n");
+            let new_text = required_str(item, "new_text")
+                .with_context(|| format!("batch_edit item #{i} missing new_text"))?
+                .replace("\r\n", "\n");
+            let replace_all = item
+                .get("replace_all")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if old_text.is_empty() {
+                bail!("batch_edit item #{i}: old_text must not be empty");
+            }
+            let resolved = self
+                .resolve_workspace_path(path_str, true)
+                .with_context(|| format!("batch_edit item #{i} path error"))?;
+            if !staged.contains_key(&resolved) {
+                let loaded = load_text_file(&resolved)
+                    .with_context(|| format!("batch_edit item #{i} load error"))?;
+                staged.insert(resolved.clone(), (loaded.content, loaded.line_ending));
+                order.push(resolved.clone());
+            }
+            let (content, _) = staged.get_mut(&resolved).expect("staged entry");
+            let count = content.matches(&old_text).count();
+            if count == 0 {
+                bail!(
+                    "batch_edit item #{i} failed: old_text was not found in {}",
+                    self.rel_display(&resolved)
+                );
+            }
+            if count > 1 && !replace_all {
+                bail!(
+                    "batch_edit item #{i} failed: old_text matched {count} times in {}; provide more context or set replace_all=true",
+                    self.rel_display(&resolved)
+                );
+            }
+            *content = if replace_all {
+                content.replace(&old_text, &new_text)
+            } else {
+                content.replacen(&old_text, &new_text, 1)
+            };
+            summaries.push(format!(
+                "Applied {count} replacement(s) in {}",
+                self.rel_display(&resolved)
+            ));
         }
-        Ok(applied.join("\n"))
+
+        // All edits succeeded in memory — commit every staged file to disk.
+        let mut diag_notes = Vec::new();
+        for resolved in &order {
+            if let Some((updated, line_ending)) = staged.get(resolved) {
+                save_text_file(resolved, updated, *line_ending)?;
+                let lsp_notified = self.notify_lsp_file_updated(resolved, updated).await;
+                let note = self
+                    .post_edit_diagnostics_feedback(resolved, lsp_notified)
+                    .await;
+                if !note.is_empty() {
+                    diag_notes.push(note);
+                }
+            }
+        }
+        Ok(format!("{}{}", summaries.join("\n"), diag_notes.join("")))
     }
 
     async fn exec_apply_patch(&self, args: Value) -> Result<String> {
@@ -832,31 +999,76 @@ impl BuiltinWorkspaceTools {
                     .next()
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(1);
-                let mut cursor = ((start_1.saturating_sub(1)) as isize + line_delta).max(0) as usize;
+                let expected_cursor =
+                    ((start_1.saturating_sub(1)) as isize + line_delta).max(0) as usize;
                 i += 1;
+
+                // Collect full hunk operations so we validate BOTH context (' ') and removed ('-')
+                // lines strictly as a contiguous block before mutating the buffer.
+                let mut old_block: Vec<&str> = Vec::new();
+                let mut new_block: Vec<String> = Vec::new();
                 while i < patch_lines.len() && !patch_lines[i].starts_with("@@ ") {
                     let pl = patch_lines[i];
                     if let Some(added) = pl.strip_prefix('+') {
-                        let pos = cursor.min(lines.len());
-                        lines.insert(pos, added.to_string());
-                        cursor += 1;
-                        line_delta += 1;
+                        new_block.push(added.to_string());
                     } else if let Some(removed) = pl.strip_prefix('-') {
-                        if cursor < lines.len() && lines[cursor] == removed {
-                            lines.remove(cursor);
-                            line_delta -= 1;
-                        } else if let Some(found) = lines.iter().position(|l| l == removed) {
-                            lines.remove(found);
-                            cursor = found;
-                            line_delta -= 1;
-                        } else {
-                            bail!("apply_patch context mismatch removing line: '{removed}'");
-                        }
-                    } else if pl.starts_with(' ') {
-                        cursor += 1;
+                        old_block.push(removed);
+                    } else if let Some(ctx) = pl.strip_prefix(' ') {
+                        old_block.push(ctx);
+                        new_block.push(ctx.to_string());
+                    } else if pl == r"\ No newline at end of file" {
+                        // Standard unified diff footer marker; ignore.
+                    } else if !pl.is_empty() {
+                        bail!(
+                            "apply_patch malformed hunk line (must start with ' ', '+', or '-'): '{pl}'"
+                        );
                     }
                     i += 1;
                 }
+
+                // Locate exact contiguous `old_block` at `expected_cursor`, or within ±40 lines if shifted.
+                let match_pos = if old_block.is_empty() {
+                    Some(expected_cursor.min(lines.len()))
+                } else {
+                    let matches_at = |pos: usize| -> bool {
+                        pos + old_block.len() <= lines.len()
+                            && old_block
+                                .iter()
+                                .enumerate()
+                                .all(|(k, exp)| lines[pos + k] == *exp)
+                    };
+                    if matches_at(expected_cursor) {
+                        Some(expected_cursor)
+                    } else {
+                        let mut found = None;
+                        const MAX_FUZZ_OFFSET: usize = 40;
+                        for delta in 1..=MAX_FUZZ_OFFSET {
+                            if expected_cursor >= delta && matches_at(expected_cursor - delta) {
+                                found = Some(expected_cursor - delta);
+                                break;
+                            }
+                            if matches_at(expected_cursor + delta) {
+                                found = Some(expected_cursor + delta);
+                                break;
+                            }
+                        }
+                        found
+                    }
+                };
+
+                let Some(pos) = match_pos else {
+                    bail!(
+                        "apply_patch hunk #{} context mismatch near line {} in '{}'; re-read the file before patching",
+                        hunks_applied + 1,
+                        start_1,
+                        self.rel_display(&resolved)
+                    );
+                };
+
+                let old_len = old_block.len();
+                let new_len = new_block.len();
+                lines.splice(pos..(pos + old_len), new_block);
+                line_delta += new_len as isize - old_len as isize;
                 hunks_applied += 1;
                 continue;
             }
@@ -870,9 +1082,12 @@ impl BuiltinWorkspaceTools {
             updated.push('\n');
         }
         save_text_file(&resolved, &updated, loaded.line_ending)?;
-        self.notify_lsp_file_updated(&resolved, &updated).await;
+        let lsp_notified = self.notify_lsp_file_updated(&resolved, &updated).await;
+        let diag_note = self
+            .post_edit_diagnostics_feedback(&resolved, lsp_notified)
+            .await;
         Ok(format!(
-            "Applied {hunks_applied} hunk(s) to '{}'.",
+            "Applied {hunks_applied} hunk(s) to '{}'.{diag_note}",
             self.rel_display(&resolved)
         ))
     }
@@ -941,17 +1156,9 @@ impl BuiltinWorkspaceTools {
 
     async fn exec_web_fetch(&self, args: Value) -> Result<String> {
         let url = required_str(&args, "url")?;
-        if !(url.starts_with("https://") || url.starts_with("http://")) {
-            bail!("web_fetch only supports http:// and https:// URLs");
-        }
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .build()?;
-        let resp = client.get(url).send().await?;
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let text = fetch_url_readable(url).await?;
         Ok(truncate_tool_output_head_tail(
-            &format!("HTTP {status}\n{body}"),
+            &text,
             MAX_SEARCH_OUTPUT_BYTES,
         ))
     }
@@ -1669,8 +1876,25 @@ impl BuiltinWorkspaceTools {
         .with_extra_roots(self.extra_write_roots.clone(), self.extra_read_roots.clone());
 
         let ws_display = self.workspace_root.display().to_string();
+        let parent_cancel = self
+            .parent_cancel_slot
+            .as_ref()
+            .and_then(|s| s.read().ok().map(|g| g.clone()));
         let child_handle = tokio::spawn(async move {
             let cancel = AgentCancellation::new();
+            if let Some(parent) = parent_cancel {
+                if parent.is_cancelled() {
+                    cancel.cancel();
+                } else {
+                    let child_clone = cancel.clone();
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            _ = parent.cancelled() => child_clone.cancel(),
+                            _ = child_clone.cancelled() => {}
+                        }
+                    });
+                }
+            }
             let cfg = AgentLoopConfig {
                 max_turns,
                 permission_policy: PermissionPolicyConfig {
@@ -2186,6 +2410,19 @@ impl ToolExecutor for BuiltinWorkspaceTools {
                 }),
                 requires_approval: false,
             },
+            ToolDefinition {
+                name: "search_past_sessions".to_string(),
+                description: "Full-text search across past local AI agent sessions (Antigravity, Cursor, Codex, Claude Code, OpenCode) to recall earlier fixes, plans, or decisions.".to_string(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Keywords or error phrase to search for" },
+                        "limit": { "type": "integer", "description": "Maximum sessions to return (default 6)" }
+                    },
+                    "required": ["query"]
+                }),
+                requires_approval: false,
+            },
         ]
     }
 
@@ -2227,6 +2464,7 @@ impl ToolExecutor for BuiltinWorkspaceTools {
                 | "search_memory"
                 | "list_memories"
                 | "spawn_subagent"
+                | "search_past_sessions"
         )
     }
 
@@ -2272,6 +2510,31 @@ impl ToolExecutor for BuiltinWorkspaceTools {
                 "search_memory" => self.exec_search_memory(args).await,
                 "list_memories" => self.exec_list_memories().await,
                 "spawn_subagent" => self.exec_spawn_subagent(args).await,
+                "search_past_sessions" => {
+                    let query = args
+                        .get("query")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if query.is_empty() {
+                        bail!("search_past_sessions requires a non-empty `query` string");
+                    }
+                    let limit = args
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .map(|n| n.clamp(1, 20) as usize)
+                        .unwrap_or(6);
+                    if let Some(ref f) = self.session_search_fn {
+                        let f_clone = Arc::clone(f);
+                        let q = query.to_string();
+                        let res = tokio::task::spawn_blocking(move || f_clone(&q, limit))
+                            .await
+                            .unwrap_or_else(|e| format!("session search task failed: {e}"));
+                        Ok(res)
+                    } else {
+                        Ok("Session search index is not connected in this runtime.".to_string())
+                    }
+                }
                 _ => bail!("unknown builtin workspace tool: {name}"),
             }
         })
@@ -2393,6 +2656,232 @@ pub fn estimate_messages_tokens(messages: &[ChatMessage]) -> usize {
         .sum()
 }
 
+fn deterministic_compaction_bullets(middle: &[ChatMessage]) -> String {
+    let mut bullets = Vec::new();
+    for m in middle {
+        match m.role {
+            ChatRole::User => {
+                let first: String = m.content.lines().next().unwrap_or("").chars().take(120).collect();
+                bullets.push(format!("- User: {first}"));
+            }
+            ChatRole::Assistant => {
+                if !m.tool_calls.is_empty() {
+                    let names: Vec<&str> = m.tool_calls.iter().map(|t| t.name.as_str()).collect();
+                    bullets.push(format!("- Assistant called tools: {}", names.join(", ")));
+                } else if !m.content.trim().is_empty() {
+                    let first: String = m.content.lines().next().unwrap_or("").chars().take(120).collect();
+                    bullets.push(format!("- Assistant: {first}"));
+                }
+            }
+            ChatRole::Tool => {
+                let tname = m.tool_name.as_deref().unwrap_or("tool");
+                let status = if m.is_error { "error" } else { "ok" };
+                bullets.push(format!("- Tool {tname} ({status}, {} B)", m.content.len()));
+            }
+            ChatRole::System => {
+                if m.content.starts_with("[Compacted ") {
+                    for line in m.content.lines().skip(1).take(12) {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            bullets.push(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    bullets.truncate(30);
+    bullets.join("\n")
+}
+
+/// Validates a URL against SSRF private/loopback ranges and returns readable text (HTML stripped).
+pub async fn fetch_url_readable(url: &str) -> Result<String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        bail!("fetch_url_readable only supports http:// and https:// URLs");
+    }
+    validate_public_http_url(trimmed)?;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent("Tylos-IDE/1.0")
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects");
+            }
+            if let Err(err) = validate_public_http_url(attempt.url().as_str()) {
+                return attempt.error(err);
+            }
+            attempt.follow()
+        }))
+        .build()?;
+    let resp = client.get(trimmed).send().await?;
+    let status = resp.status();
+    let is_html = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("html"));
+    let raw_body = resp.text().await.unwrap_or_default();
+    let body = if is_html || looks_like_html(&raw_body) {
+        strip_html_to_readable_text(&raw_body)
+    } else {
+        raw_body
+    };
+    Ok(format!("HTTP {status} ({trimmed})\n{body}"))
+}
+
+fn validate_public_http_url(raw: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(raw).context("invalid URL")?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        bail!("only http:// and https:// URLs are allowed");
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("URL is missing host"))?
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host == "metadata.google.internal"
+    {
+        bail!("blocked private/local host '{host}'");
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>()
+        && is_non_public_ip(ip)
+    {
+        bail!("blocked non-public IP address '{ip}'");
+    }
+    Ok(())
+}
+
+fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_multicast()
+                // Carrier-grade NAT 100.64.0.0/10
+                || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // Unique local fc00::/7
+                || (seg0 & 0xfe00) == 0xfc00
+                // Link-local fe80::/10
+                || (seg0 & 0xffc0) == 0xfe80
+                || v6.to_ipv4_mapped().is_some_and(|v4| is_non_public_ip(std::net::IpAddr::V4(v4)))
+        }
+    }
+}
+
+fn looks_like_html(body: &str) -> bool {
+    let head: String = body.chars().take(512).collect::<String>().to_ascii_lowercase();
+    head.contains("<!doctype html") || head.contains("<html") || head.contains("<body")
+}
+
+/// Converts raw HTML into clean readable plain text by stripping script/style/svg blocks and tags.
+pub fn strip_html_to_readable_text(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let bytes = html.as_bytes();
+    let lower_bytes = lower.as_bytes();
+    let mut out = String::with_capacity(html.len() / 2);
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            // Skip `<script>`, `<style>`, `<svg>`, `<noscript>` blocks completely.
+            let rem_lower = &lower[i..];
+            let skip_tag = if rem_lower.starts_with("<script") {
+                Some("</script>")
+            } else if rem_lower.starts_with("<style") {
+                Some("</style>")
+            } else if rem_lower.starts_with("<svg") {
+                Some("</svg>")
+            } else if rem_lower.starts_with("<noscript") {
+                Some("</noscript>")
+            } else if rem_lower.starts_with("<!--") {
+                Some("-->")
+            } else {
+                None
+            };
+            if let Some(close_tok) = skip_tag {
+                if let Some(rel_end) = rem_lower.find(close_tok) {
+                    i += rel_end + close_tok.len();
+                    continue;
+                } else {
+                    break;
+                }
+            }
+
+            // Emit newline for common block/line-break tags.
+            if rem_lower.starts_with("<br")
+                || rem_lower.starts_with("</p")
+                || rem_lower.starts_with("</div")
+                || rem_lower.starts_with("</li")
+                || rem_lower.starts_with("</tr")
+                || rem_lower.starts_with("</h1")
+                || rem_lower.starts_with("</h2")
+                || rem_lower.starts_with("</h3")
+                || rem_lower.starts_with("</h4")
+                || rem_lower.starts_with("</section")
+                || rem_lower.starts_with("</article")
+                || rem_lower.starts_with("</pre")
+            {
+                out.push('\n');
+            }
+            if let Some(gt) = lower_bytes[i..].iter().position(|&b| b == b'>') {
+                i += gt + 1;
+                continue;
+            } else {
+                break;
+            }
+        }
+        // Advance one UTF-8 char
+        let ch = html[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    let decoded = out
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'");
+
+    let mut clean_lines = Vec::new();
+    let mut prev_blank = false;
+    for line in decoded.lines() {
+        let collapsed: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            if !prev_blank && !clean_lines.is_empty() {
+                clean_lines.push(String::new());
+            }
+            prev_blank = true;
+        } else {
+            clean_lines.push(collapsed);
+            prev_blank = false;
+        }
+    }
+    clean_lines.join("\n").trim().to_string()
+}
+
 /// Compacts conversation history when estimated tokens exceed 80% of `max_context_tokens`.
 /// Preserves the System prompt, initial User message, and the most recent 6 messages while
 /// collapsing older middle turns/tool outputs into a concise chronological summary.
@@ -2426,48 +2915,132 @@ pub fn compact_conversation_history(
 
     let middle: Vec<ChatMessage> = messages.drain(head_keep..split_tail).collect();
     let removed = middle.len();
-    let mut bullets = Vec::new();
-    for m in &middle {
-        match m.role {
-            ChatRole::User => {
-                let first: String = m.content.lines().next().unwrap_or("").chars().take(120).collect();
-                bullets.push(format!("- User: {first}"));
-            }
-            ChatRole::Assistant => {
-                if !m.tool_calls.is_empty() {
-                    let names: Vec<&str> = m.tool_calls.iter().map(|t| t.name.as_str()).collect();
-                    bullets.push(format!("- Assistant called tools: {}", names.join(", ")));
-                } else if !m.content.trim().is_empty() {
-                    let first: String = m.content.lines().next().unwrap_or("").chars().take(120).collect();
-                    bullets.push(format!("- Assistant: {first}"));
-                }
-            }
-            ChatRole::Tool => {
-                let tname = m.tool_name.as_deref().unwrap_or("tool");
-                let status = if m.is_error { "error" } else { "ok" };
-                bullets.push(format!("- Tool {tname} ({status}, {} B)", m.content.len()));
-            }
-            ChatRole::System => {
-                // Preserve prior compaction summaries across repeated compactions so history is never wiped.
-                if m.content.starts_with("[Compacted ") {
-                    for line in m.content.lines().skip(1).take(12) {
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty() {
-                            bullets.push(trimmed.to_string());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    bullets.truncate(30);
+    let bullets = deterministic_compaction_bullets(&middle);
     let summary_msg = ChatMessage::system(format!(
-        "[Compacted {removed} earlier messages to stay within context budget]\n{}",
-        bullets.join("\n")
+        "[Compacted {removed} earlier messages to stay within context budget]\n{bullets}"
     ));
     messages.insert(head_keep, summary_msg);
     let new_est = estimate_messages_tokens(messages);
     Some((removed, new_est))
+}
+
+/// Semantic LLM-assisted conversation compaction that summarizes drained middle turns
+/// (preserving decisions, modified file paths, and open work), falling back cleanly to
+/// deterministic compaction if the LLM call fails or times out.
+pub async fn compact_conversation_with_llm(
+    provider: &LlmProviderConfig,
+    messages: &mut Vec<ChatMessage>,
+    max_context_tokens: usize,
+    sidecar: Option<&ManagedSidecar>,
+    hardware: Option<&HardwareProfile>,
+) -> Option<(usize, usize)> {
+    let threshold = (max_context_tokens.saturating_mul(4)) / 5;
+    if threshold == 0 || estimate_messages_tokens(messages) <= threshold || messages.len() <= 8 {
+        return None;
+    }
+    let head_keep = if messages.first().is_some_and(|m| m.role == ChatRole::System) {
+        2.min(messages.len())
+    } else {
+        1.min(messages.len())
+    };
+    let tail_keep = 6usize;
+    if messages.len() <= head_keep + tail_keep {
+        return None;
+    }
+    let mut split_tail = messages.len() - tail_keep;
+    while split_tail > head_keep && messages[split_tail].role == ChatRole::Tool {
+        split_tail -= 1;
+    }
+    if split_tail <= head_keep + 1 {
+        return None;
+    }
+
+    let middle: Vec<ChatMessage> = messages.drain(head_keep..split_tail).collect();
+    let removed = middle.len();
+
+    let mut transcript = String::new();
+    for m in &middle {
+        let role_lbl = match m.role {
+            ChatRole::System => "System",
+            ChatRole::User => "User",
+            ChatRole::Assistant => "Assistant",
+            ChatRole::Tool => m.tool_name.as_deref().unwrap_or("Tool"),
+        };
+        let snippet: String = m.content.chars().take(600).collect();
+        if !snippet.trim().is_empty() {
+            transcript.push_str(&format!("[{role_lbl}]: {}\n", snippet.trim()));
+        } else if !m.tool_calls.is_empty() {
+            let names: Vec<&str> = m.tool_calls.iter().map(|t| t.name.as_str()).collect();
+            transcript.push_str(&format!("[Assistant tools]: {}\n", names.join(", ")));
+        }
+        if transcript.len() > 20_000 {
+            break;
+        }
+    }
+
+    let summary_prompt = vec![
+        ChatMessage::system(
+            "Summarize the following earlier coding session turns into a dense, factual handoff note (max 15 bullet points). Preserve exact file paths, architecture decisions, test results, and pending tasks. Do not invent facts.",
+        ),
+        ChatMessage::user(transcript),
+    ];
+
+    let llm_summary = tokio::time::timeout(
+        Duration::from_secs(15),
+        stream_llm_chat(provider, &summary_prompt, &[], sidecar, hardware, |_| {}),
+    )
+    .await
+    .ok()
+    .and_then(|res| res.ok())
+    .map(|c| c.text.trim().to_string())
+    .filter(|s| !s.is_empty());
+
+    let summary_msg = match llm_summary {
+        Some(text) => ChatMessage::system(format!(
+            "[Compacted {removed} earlier messages via LLM summary]\n{text}"
+        )),
+        None => ChatMessage::system(format!(
+            "[Compacted {removed} earlier messages to stay within context budget]\n{}",
+            deterministic_compaction_bullets(&middle)
+        )),
+    };
+    messages.insert(head_keep, summary_msg);
+    let new_est = estimate_messages_tokens(messages);
+    Some((removed, new_est))
+}
+
+fn execution_mode_denial(mode_raw: &str, tool_name: &str) -> Option<String> {
+    let mode = mode_raw.trim().to_ascii_lowercase();
+    let is_mutating = matches!(
+        tool_name,
+        "write_file"
+            | "edit_file"
+            | "batch_edit"
+            | "apply_patch"
+            | "delete_file"
+            | "move_file"
+            | "run_command"
+            | "git_commit"
+            | "lsp_rename"
+            | "lsp_format"
+    );
+    if mode == "plan" && is_mutating {
+        return Some(format!(
+            "Tool '{tool_name}' is blocked in Plan mode (read-only planning). Use read/search tools, `todo_plan`, or `create_artifact` to draft your plan, then wait for user approval."
+        ));
+    }
+    if mode == "ask"
+        && (is_mutating
+            || matches!(
+                tool_name,
+                "todo_plan" | "create_artifact" | "save_memory"
+            ))
+    {
+        return Some(format!(
+            "Tool '{tool_name}' is blocked in Ask mode (read-only Q&A). Answer using read/search tools without modifying files or running commands."
+        ));
+    }
+    None
 }
 
 /// Runtime parameters controlling [`run_agent_loop`].
@@ -2484,6 +3057,12 @@ pub struct AgentLoopConfig {
     pub always_allowed_tools: Option<Arc<Mutex<HashSet<String>>>>,
     /// Workspace root used to execute `PreToolUse` and `PostToolUse` lifecycle hooks.
     pub workspace_root: Option<PathBuf>,
+    /// Optional live interaction mode (`"agent"`, `"plan"`, or `"ask"`).
+    /// When set to `"plan"` or `"ask"`, mutating tools are hard-blocked at the executor boundary.
+    pub execution_mode: Option<Arc<std::sync::RwLock<String>>>,
+    /// Optional live steering queue: messages pushed while the loop is working are injected
+    /// right before the next LLM iteration so the user can steer the agent mid-run.
+    pub steering_queue: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 impl Default for AgentLoopConfig {
@@ -2497,6 +3076,8 @@ impl Default for AgentLoopConfig {
             hardware: None,
             always_allowed_tools: None,
             workspace_root: None,
+            execution_mode: None,
+            steering_queue: None,
         }
     }
 }
@@ -2557,6 +3138,22 @@ where
                 total_estimated_cost_micros_usd,
                 cancelled: true,
             });
+        }
+
+        // Drain any live steering instructions queued by the user mid-turn.
+        if turn > 0
+            && let Some(ref steer_q) = loop_cfg.steering_queue
+        {
+            let pending: Vec<String> = {
+                let mut guard = steer_q.lock().await;
+                std::mem::take(&mut *guard)
+            };
+            if !pending.is_empty() {
+                let combined = pending.join("\n\n");
+                messages.push(ChatMessage::user(format!(
+                    "[Live user steering instruction while you are working]:\n{combined}"
+                )));
+            }
         }
 
         if let Some((removed, est)) =
@@ -2664,9 +3261,18 @@ where
         }
 
         // Fast parallel execution path when every call in a multi-tool batch is read-only & policy-allowed.
+        let active_mode_snapshot = loop_cfg
+            .execution_mode
+            .as_ref()
+            .and_then(|m| m.read().ok().map(|g| g.clone()));
         let can_run_parallel = loop_cfg.enable_parallel_read_tools
             && completion.tool_calls.len() > 1
             && completion.tool_calls.iter().all(|c| {
+                if let Some(ref mode_str) = active_mode_snapshot
+                    && execution_mode_denial(mode_str, &c.name).is_some()
+                {
+                    return false;
+                }
                 let req_appr = tools
                     .iter()
                     .find(|t| t.name == c.name)
@@ -2794,6 +3400,19 @@ where
             let tool_def = tools.iter().find(|t| t.name == call.name);
             let requires_approval = tool_def.map(|t| t.requires_approval).unwrap_or(true);
             let already_allowed = always_allowed_tools.lock().await.contains(&call.name);
+            if let Some(ref mode_lock) = loop_cfg.execution_mode
+                && let Ok(mode_str) = mode_lock.read()
+                && let Some(reason) = execution_mode_denial(&mode_str, &call.name)
+            {
+                on_event(AgentLoopEvent::ToolCallFinished {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    output: reason.clone(),
+                    is_error: true,
+                });
+                messages.push(ChatMessage::tool_error(&call.id, &call.name, reason));
+                continue;
+            }
             let policy_decision = evaluate_tool_policy(
                 &call.name,
                 &call.arguments_json,
@@ -4201,5 +4820,43 @@ mod tests {
         assert_eq!(r2.final_text, "Done 2");
         assert_eq!(fs::read_to_string(dir.join("p2.txt")).unwrap(), "2");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn html_stripper_removes_scripts_styles_and_decodes_entities() {
+        let html = "<!doctype html><html><head><style>body{color:red}</style><script>alert(1)</script></head><body><h1>Hello &amp; Welcome</h1><p>Price &lt; 10</p></body></html>";
+        let txt = strip_html_to_readable_text(html);
+        assert!(txt.contains("Hello & Welcome"));
+        assert!(txt.contains("Price < 10"));
+        assert!(!txt.contains("alert(1)"));
+        assert!(!txt.contains("color:red"));
+    }
+
+    #[tokio::test]
+    async fn fetch_url_readable_blocks_private_and_loopback_hosts() {
+        for bad in [
+            "http://127.0.0.1:8080/secret",
+            "http://localhost/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://192.168.1.1/status",
+            "http://[::1]:3000/",
+        ] {
+            let err = fetch_url_readable(bad).await.unwrap_err();
+            assert!(
+                err.to_string().contains("blocked"),
+                "expected SSRF block for {bad}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn execution_mode_denies_mutating_tools_in_plan_and_ask() {
+        assert!(execution_mode_denial("agent", "write_file").is_none());
+        assert!(execution_mode_denial("plan", "write_file").is_some());
+        assert!(execution_mode_denial("plan", "run_command").is_some());
+        assert!(execution_mode_denial("plan", "todo_plan").is_none());
+        assert!(execution_mode_denial("plan", "read_file").is_none());
+        assert!(execution_mode_denial("ask", "todo_plan").is_some());
+        assert!(execution_mode_denial("ask", "read_file").is_none());
     }
 }

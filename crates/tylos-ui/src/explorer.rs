@@ -1,6 +1,9 @@
 //! Multi-repo File Explorer sidebar panel with lazy directory loading and smart exclusions.
 
-use crate::state::{ContextMenuState, ContextMenuTarget, FsPromptState, OpenTab, TylosAppView, VisibleTreeRow};
+use crate::state::{
+    ContextMenuState, ContextMenuTarget, FsPromptState, OpenTab, PendingConfirm, TylosAppView,
+    VisibleTreeRow,
+};
 use crate::theme::*;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -8,14 +11,15 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, ClipboardItem, Context, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement as _, Pixels, Point, SharedString,
+    AnyElement, ClipboardItem, Context, InteractiveElement as _, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, hsla,
     prelude::FluentBuilder as _, px, rems,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
 use tylos_editor::move_to_trash;
+use tylos_search::fuzzy_filter_files;
 use tylos_terminal::open_external_terminal;
 use tylos_workspace::list_directory;
 
@@ -91,6 +95,65 @@ fn context_menu_item(
 }
 
 impl TylosAppView {
+    /// Resolves the target directory for Explorer header `New File` / `New Folder` actions
+    /// (selected folder -> selected file's parent -> active editor's parent -> first workspace root).
+    pub fn resolve_explorer_target_dir(&self) -> Option<PathBuf> {
+        if let Some(ref sel) = self.explorer_selected_path {
+            if sel.is_dir() {
+                return Some(sel.clone());
+            }
+            if let Some(parent) = sel.parent() {
+                return Some(parent.to_path_buf());
+            }
+        }
+        if let Some(active_path) = self
+            .focused_tab_index()
+            .and_then(|ix| self.tabs.get(ix))
+            .and_then(|t| t.path())
+        {
+            if let Some(parent) = active_path.parent() {
+                return Some(parent.to_path_buf());
+            }
+        }
+        self.workspace
+            .as_ref()
+            .and_then(|w| w.roots.first().map(|r| r.path.clone()))
+    }
+
+    /// Expands ancestor directories for the active editor file so it becomes visible in Explorer.
+    pub fn reveal_active_file_in_explorer(&mut self, cx: &mut Context<Self>) {
+        let Some(active_path) = self
+            .focused_tab_index()
+            .and_then(|ix| self.tabs.get(ix))
+            .and_then(|t| t.path())
+            .cloned()
+        else {
+            return;
+        };
+        let Some(ws) = self.workspace.clone() else {
+            return;
+        };
+        let active_key = normalize_tree_key(&active_path);
+        for root in &ws.roots {
+            let root_key = normalize_tree_key(&root.path);
+            if active_key == root_key || active_key.starts_with(&format!("{root_key}/")) {
+                let mut cur = active_path.parent().map(Path::to_path_buf);
+                while let Some(dir) = cur {
+                    let dir_key = normalize_tree_key(&dir);
+                    self.expanded_dirs.insert(dir.clone());
+                    if dir_key == root_key {
+                        break;
+                    }
+                    cur = dir.parent().map(Path::to_path_buf);
+                }
+                self.expanded_dirs.insert(root.path.clone());
+                self.explorer_selected_path = Some(active_path);
+                cx.notify();
+                return;
+            }
+        }
+    }
+
     /// Flattens expanded directories across all workspace roots for rendering.
     pub fn build_visible_tree_rows(&mut self) -> Vec<VisibleTreeRow> {
         let Some(ws) = self.workspace.clone() else {
@@ -255,9 +318,29 @@ impl TylosAppView {
                 (count > 0).then(|| (r.summary.root.clone(), count))
             })
             .collect();
+        let branch_by_root: std::collections::HashMap<PathBuf, String> = self
+            .repos
+            .iter()
+            .map(|r| (r.summary.root.clone(), r.summary.branch.clone()))
+            .collect();
         let mut git_file_statuses: std::collections::HashMap<String, tylos_git::FileStatus> =
             std::collections::HashMap::new();
+        let mut git_dirty_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
         for repo in &self.repos {
+            for cf in repo.unstaged.iter().chain(repo.staged.iter()) {
+                let full = repo.summary.root.join(&cf.path);
+                let mut cur = full.parent();
+                while let Some(dir) = cur {
+                    let key = normalize_tree_key(dir);
+                    if !git_dirty_dirs.insert(key) {
+                        break;
+                    }
+                    if dir == repo.summary.root {
+                        break;
+                    }
+                    cur = dir.parent();
+                }
+            }
             for cf in &repo.unstaged {
                 let full = repo.summary.root.join(&cf.path);
                 git_file_statuses.insert(normalize_tree_key(&full), cf.status);
@@ -276,187 +359,614 @@ impl TylosAppView {
                 OpenTab::Editor { path: Some(p), .. } => Some(normalize_tree_key(p)),
                 _ => None,
             });
+        let has_active_file = active_file_key.is_some();
+        let selected_key = self
+            .explorer_selected_path
+            .as_ref()
+            .map(|p| normalize_tree_key(p));
+        let hovered_key = self
+            .explorer_hovered_path
+            .as_ref()
+            .map(|p| normalize_tree_key(p));
         let active_ctx_path = self.context_menu.as_ref().and_then(|cm| match &cm.target {
             ContextMenuTarget::ExplorerItem { path, .. } => Some(path.clone()),
             _ => None,
         });
+        let filter_query = self.explorer_filter_query.trim().to_string();
+        let show_filter_bar = self.explorer_filter_open || !filter_query.is_empty();
+        let show_ignored = self.settings.show_ignored_files;
 
         v_flex()
             .flex_1()
             .min_h_0()
-            .child(
-                div()
-                    .id("explorer-tree-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .py_1()
-                    .children(rows.into_iter().enumerate().map(|(ix, row)| {
-                        let row_key = normalize_tree_key(&row.path);
-                        let is_active_file =
-                            !row.is_dir && active_file_key.as_deref() == Some(row_key.as_str());
-                        let git_status = if !row.is_dir {
-                            git_file_statuses.get(&row_key).copied()
-                        } else {
-                            None
-                        };
-                        let row_path = row.path.clone();
-                        let row_path_rclick = row.path.clone();
-                        let is_dir = row.is_dir;
-                        let is_root = row.is_root;
-                        let is_ctx_target = active_ctx_path.as_ref() == Some(&row.path);
-                        let dirty_count = if row.is_root {
-                            dirty_by_root.get(&row.path).copied().unwrap_or(0)
-                        } else {
-                            0
-                        };
-                        let name_color = if is_active_file {
-                            text_primary()
-                        } else if let Some(st) = git_status {
-                            git_status_color(st)
-                        } else if row.is_dir {
-                            text_primary()
-                        } else {
-                            text_secondary()
-                        };
-                        let (file_icon, file_icon_color) = if row.is_dir {
-                            (
-                                if row.is_expanded {
-                                    LucideIcon::ChevronDown
-                                } else {
-                                    LucideIcon::ChevronRight
-                                },
-                                text_muted(),
-                            )
-                        } else {
-                            file_icon_and_color(&row.name)
-                        };
-
-                        h_flex()
-                            .id(("tree-row", ix))
-                            .relative()
-                            .w_full()
-                            .h(rems(1.875))
-                            .pl_2p5()
-                            .pr_2p5()
-                            .gap_2()
-                            .items_center()
-                            .cursor_pointer()
-                            .when(is_active_file || is_ctx_target, |el| el.bg(bg_elevated()))
-                            .hover(|s| s.bg(bg_elevated()))
-                            .when(is_active_file, |el| {
-                                el.child(
+            // Collapsible inline Filter & Explorer Tools strip (toggled from header)
+            .when(show_filter_bar, |el| {
+                el.child(
+                    v_flex()
+                        .px_2()
+                        .py_1p5()
+                        .gap_1p5()
+                        .border_b_1()
+                        .border_color(border_subtle())
+                        .bg(bg_rail())
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(
                                     div()
-                                        .absolute()
-                                        .left_0()
-                                        .top(px(3.))
-                                        .bottom(px(3.))
-                                        .w(px(2.))
-                                        .rounded_r(px(2.))
-                                        .bg(accent()),
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            Input::new(&self.explorer_filter_input)
+                                                .small()
+                                                .cleanable(true),
+                                        ),
                                 )
-                            })
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.open_context_menu(
-                                        ev.position,
-                                        ContextMenuTarget::ExplorerItem {
-                                            path: row_path_rclick.clone(),
-                                            is_dir,
-                                            is_root,
-                                        },
-                                        cx,
-                                    );
-                                }),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if is_dir {
-                                    this.toggle_dir_expanded(row_path.clone(), cx);
-                                } else {
-                                    this.open_file_in_tab(row_path.clone(), None, window, cx);
-                                }
-                            }))
-                            .when(row.depth > 0, |el| {
-                                el.children((0..row.depth).map(|_| {
-                                    div()
-                                        .w(rems(0.875))
-                                        .h_full()
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .justify_center()
-                                        .child(div().w(px(1.)).h_full().bg(border_subtle()))
-                                }))
-                            })
-                            .child(
-                                Icon::new(file_icon)
-                                    .size(icon_sm())
-                                    .text_color(file_icon_color),
-                            )
-                            .when(row.is_dir, |el| {
-                                el.child(
-                                    Icon::new(if row.is_git_repo {
-                                        LucideIcon::FolderGit2
-                                    } else if row.is_expanded {
-                                        LucideIcon::FolderOpen
-                                    } else {
-                                        LucideIcon::Folder
-                                    })
-                                    .size(icon_sm())
-                                    .text_color(if row.is_git_repo {
-                                        text_secondary()
-                                    } else {
-                                        text_muted()
-                                    }),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(text_body())
-                                    .font_weight(if row.is_root || is_active_file {
-                                        gpui_kit::FontWeight::MEDIUM
-                                    } else {
-                                        gpui_kit::FontWeight::NORMAL
-                                    })
-                                    .text_color(name_color)
-                                    .truncate()
-                                    .child(SharedString::from(row.name)),
-                            )
-                            .when_some(git_status, |el, st| {
-                                el.child(
-                                    div()
-                                        .text_size(text_badge())
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(git_status_color(st))
-                                        .flex_shrink_0()
-                                        .child(git_status_letter(st)),
-                                )
-                            })
-                            .when(dirty_count > 0, |el| {
-                                el.child(
+                                .child(
+                                    Button::new("exp-filter-close")
+                                        .ghost()
+                                        .small()
+                                        .tooltip("Close Filter")
+                                        .icon(LucideIcon::X)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.explorer_filter_open = false;
+                                            this.explorer_filter_query.clear();
+                                            this.explorer_filter_input.update(cx, |inp, cx| {
+                                                inp.set_value("", window, cx);
+                                            });
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .justify_between()
+                                .child(
                                     h_flex()
                                         .gap_1()
                                         .items_center()
                                         .child(
-                                            div()
-                                                .w(px(6.))
-                                                .h(px(6.))
-                                                .rounded(px(99.))
-                                                .bg(warning()),
+                                            Button::new("exp-tools-ignored")
+                                                .small()
+                                                .with_variant(if show_ignored {
+                                                    gpui_kit::component::button::ButtonVariant::Secondary
+                                                } else {
+                                                    gpui_kit::component::button::ButtonVariant::Ghost
+                                                })
+                                                .icon(if show_ignored {
+                                                    LucideIcon::Eye
+                                                } else {
+                                                    LucideIcon::EyeOff
+                                                })
+                                                .label(if show_ignored {
+                                                    "Ignored: On"
+                                                } else {
+                                                    "Ignored: Off"
+                                                })
+                                                .tooltip("Toggle ignored folders (node_modules, target, .next)")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_show_ignored(cx);
+                                                })),
                                         )
-                                        .child(
-                                            div()
-                                                .text_size(text_badge())
-                                                .text_color(text_muted())
-                                                .child(dirty_count.to_string()),
-                                        ),
+                                        .when(has_active_file, |el2| {
+                                            el2.child(
+                                                Button::new("exp-tools-reveal")
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(LucideIcon::LocateFixed)
+                                                    .tooltip("Reveal Active File")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.reveal_active_file_in_explorer(cx);
+                                                    })),
+                                            )
+                                        }),
                                 )
+                                .child(
+                                    Button::new("exp-tools-open-ws")
+                                        .ghost()
+                                        .small()
+                                        .icon(LucideIcon::FolderOpen)
+                                        .tooltip("Open Another Folder / Workspace...")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.pick_and_open_workspace_file(window, cx);
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            .child(if !filter_query.is_empty() {
+                // Fast fuzzy file search across all workspace roots right inside Explorer
+                let hits = fuzzy_filter_files(&self.indexed_files, &filter_query, 60);
+                div()
+                    .id("explorer-filter-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .pl_1p5()
+                    .pr_3p5()
+                    .py_1p5()
+                    .child(v_flex().gap(px(1.)).children(if hits.is_empty() {
+                        vec![div()
+                            .px_2()
+                            .py_3()
+                            .text_size(text_body())
+                            .text_color(text_muted())
+                            .child("No matching files in workspace.")
+                            .into_any_element()]
+                    } else {
+                        hits.into_iter()
+                            .enumerate()
+                            .map(|(ix, hit)| {
+                                let full_path = hit.entry.full_path.clone();
+                                let row_key = normalize_tree_key(&full_path);
+                                let is_active = active_file_key.as_deref() == Some(row_key.as_str());
+                                let git_st = git_file_statuses.get(&row_key).copied();
+                                let disp = hit.entry.display_path.replace('\\', "/");
+                                let (fname, dir_part) = match disp.rsplit_once('/') {
+                                    Some((d, f)) => (f.to_string(), d.to_string()),
+                                    None => (disp.clone(), String::new()),
+                                };
+                                let (ficon, fcolor) = file_icon_and_color(&fname);
+                                let name_color = if is_active {
+                                    text_primary()
+                                } else if let Some(st) = git_st {
+                                    git_status_color(st)
+                                } else {
+                                    text_primary()
+                                };
+
+                                h_flex()
+                                    .id(("exp-hit", ix))
+                                    .relative()
+                                    .w_full()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(5.))
+                                    .gap_2()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .when(is_active, |el| el.bg(bg_elevated()))
+                                    .hover(|s| s.bg(bg_elevated()))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.explorer_selected_path = Some(full_path.clone());
+                                        this.open_file_in_tab(full_path.clone(), None, window, cx);
+                                    }))
+                                    .child(
+                                        Icon::new(ficon)
+                                            .size(icon_sm())
+                                            .text_color(fcolor),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .text_size(text_body())
+                                                    .text_color(name_color)
+                                                    .truncate()
+                                                    .child(SharedString::from(fname)),
+                                            )
+                                            .when(!dir_part.is_empty(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .text_size(text_badge())
+                                                        .text_color(text_muted())
+                                                        .truncate()
+                                                        .child(SharedString::from(dir_part)),
+                                                )
+                                            }),
+                                    )
+                                    .when_some(git_st, |el, st| {
+                                        el.child(
+                                            div()
+                                                .w(px(14.))
+                                                .flex_shrink_0()
+                                                .text_right()
+                                                .text_size(text_badge())
+                                                .font_weight(gpui_kit::FontWeight::BOLD)
+                                                .text_color(git_status_color(st))
+                                                .child(git_status_letter(st)),
+                                        )
+                                    })
+                                    .into_any_element()
                             })
-                    })),
-            )
+                            .collect()
+                    }))
+                    .into_any_element()
+            } else {
+                let rows_for_keys = rows.clone();
+                div()
+                    .id("explorer-tree-scroll")
+                    .track_focus(&self.explorer_focus)
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .pl_1()
+                    .pr_3()
+                    .py_1p5()
+                    .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                        if rows_for_keys.is_empty() {
+                            return;
+                        }
+                        let cur_ix = this
+                            .explorer_selected_path
+                            .as_ref()
+                            .and_then(|sel| rows_for_keys.iter().position(|r| &r.path == sel))
+                            .unwrap_or(0);
+                        match ev.keystroke.key.as_str() {
+                            "down" => {
+                                let next = (cur_ix + 1).min(rows_for_keys.len().saturating_sub(1));
+                                this.explorer_selected_path = Some(rows_for_keys[next].path.clone());
+                                cx.notify();
+                                cx.stop_propagation();
+                            }
+                            "up" => {
+                                let prev = cur_ix.saturating_sub(1);
+                                this.explorer_selected_path = Some(rows_for_keys[prev].path.clone());
+                                cx.notify();
+                                cx.stop_propagation();
+                            }
+                            "right" => {
+                                if let Some(row) = rows_for_keys.get(cur_ix)
+                                    && row.is_dir
+                                    && !row.is_expanded
+                                {
+                                    this.expanded_dirs.insert(row.path.clone());
+                                    cx.notify();
+                                }
+                                cx.stop_propagation();
+                            }
+                            "left" => {
+                                if let Some(row) = rows_for_keys.get(cur_ix) {
+                                    if row.is_dir && row.is_expanded {
+                                        this.expanded_dirs.remove(&row.path);
+                                        cx.notify();
+                                    } else if let Some(parent) = row.path.parent() {
+                                        this.explorer_selected_path = Some(parent.to_path_buf());
+                                        cx.notify();
+                                    }
+                                }
+                                cx.stop_propagation();
+                            }
+                            "enter" => {
+                                if let Some(row) = rows_for_keys.get(cur_ix) {
+                                    if row.is_dir {
+                                        if row.is_expanded {
+                                            this.expanded_dirs.remove(&row.path);
+                                        } else {
+                                            this.expanded_dirs.insert(row.path.clone());
+                                        }
+                                        cx.notify();
+                                    } else {
+                                        this.open_file_in_tab(row.path.clone(), None, window, cx);
+                                    }
+                                }
+                                cx.stop_propagation();
+                            }
+                            "f2" => {
+                                if let Some(row) = rows_for_keys.get(cur_ix)
+                                    && !row.is_root
+                                {
+                                    this.start_fs_prompt(
+                                        FsPromptState::Rename {
+                                            target: row.path.clone(),
+                                            is_dir: row.is_dir,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                cx.stop_propagation();
+                            }
+                            "delete" => {
+                                if let Some(row) = rows_for_keys.get(cur_ix)
+                                    && !row.is_root
+                                {
+                                    this.start_fs_prompt(
+                                        FsPromptState::Delete {
+                                            target: row.path.clone(),
+                                            is_dir: row.is_dir,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                cx.stop_propagation();
+                            }
+                            _ => {}
+                        }
+                    }))
+                    .child(
+                        v_flex().gap(px(1.)).pb_4().children(rows.into_iter().enumerate().map(|(ix, row)| {
+                            let row_key = normalize_tree_key(&row.path);
+                            let is_active_file =
+                                !row.is_dir && active_file_key.as_deref() == Some(row_key.as_str());
+                            let is_selected =
+                                selected_key.as_deref() == Some(row_key.as_str());
+                            let is_hovered =
+                                hovered_key.as_deref() == Some(row_key.as_str());
+                            let git_status = if !row.is_dir {
+                                git_file_statuses.get(&row_key).copied()
+                            } else {
+                                None
+                            };
+                            let is_dirty_dir = row.is_dir && !row.is_root && git_dirty_dirs.contains(&row_key);
+                            let row_path = row.path.clone();
+                            let row_path_rclick = row.path.clone();
+                            let row_path_hover = row.path.clone();
+                            let row_path_new_file = row.path.clone();
+                            let row_path_new_dir = row.path.clone();
+                            let is_dir = row.is_dir;
+                            let is_root = row.is_root;
+                            let is_ctx_target = active_ctx_path.as_ref() == Some(&row.path);
+                            let dirty_count = if row.is_root {
+                                dirty_by_root.get(&row.path).copied().unwrap_or(0)
+                            } else {
+                                0
+                            };
+                            let root_branch = if row.is_root {
+                                branch_by_root.get(&row.path).cloned()
+                            } else {
+                                None
+                            };
+                            let name_color = if is_active_file {
+                                text_primary()
+                            } else if let Some(st) = git_status {
+                                git_status_color(st)
+                            } else if row.is_root || row.is_dir {
+                                text_primary()
+                            } else {
+                                text_secondary()
+                            };
+                            let (file_icon, file_icon_color) = if row.is_dir {
+                                (
+                                    if row.is_expanded {
+                                        LucideIcon::ChevronDown
+                                    } else {
+                                        LucideIcon::ChevronRight
+                                    },
+                                    text_muted(),
+                                )
+                            } else {
+                                file_icon_and_color(&row.name)
+                            };
+
+                            h_flex()
+                                .id(("tree-row", ix))
+                                .relative()
+                                .w_full()
+                                .h(if row.is_root { rems(1.95) } else { rems(1.75) })
+                                .px_1p5()
+                                .rounded(px(5.))
+                                .gap_1p5()
+                                .items_center()
+                                .cursor_pointer()
+                                .when(
+                                    is_active_file || is_selected || is_ctx_target || is_hovered,
+                                    |el| el.bg(bg_elevated()),
+                                )
+                                .hover(|s| s.bg(bg_elevated()))
+                                .when(is_dir, |el| {
+                                    el.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                        if *hovered {
+                                            if this.explorer_hovered_path.as_ref() != Some(&row_path_hover) {
+                                                this.explorer_hovered_path = Some(row_path_hover.clone());
+                                                cx.notify();
+                                            }
+                                        } else if this.explorer_hovered_path.as_ref() == Some(&row_path_hover) {
+                                            this.explorer_hovered_path = None;
+                                            cx.notify();
+                                        }
+                                    }))
+                                })
+                                .when(is_active_file, |el| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .top(px(4.))
+                                            .bottom(px(4.))
+                                            .w(px(2.))
+                                            .rounded_r(px(2.))
+                                            .bg(accent()),
+                                    )
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.explorer_selected_path = Some(row_path_rclick.clone());
+                                        this.open_context_menu(
+                                            ev.position,
+                                            ContextMenuTarget::ExplorerItem {
+                                                path: row_path_rclick.clone(),
+                                                is_dir,
+                                                is_root,
+                                            },
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.explorer_focus.focus(window, cx);
+                                    this.explorer_selected_path = Some(row_path.clone());
+                                    if is_dir {
+                                        this.toggle_dir_expanded(row_path.clone(), cx);
+                                    } else {
+                                        this.open_file_in_tab(row_path.clone(), None, window, cx);
+                                    }
+                                }))
+                                // Tight, zero-gap indent guides (14px per level, VS Code density)
+                                .when(row.depth > 0, |el| {
+                                    el.child(
+                                        h_flex()
+                                            .h_full()
+                                            .flex_shrink_0()
+                                            .children((0..row.depth).map(|_| {
+                                                div()
+                                                    .w(px(14.))
+                                                    .h_full()
+                                                    .flex()
+                                                    .justify_center()
+                                                    .child(
+                                                        div()
+                                                            .w(px(1.))
+                                                            .h_full()
+                                                            .bg(border_subtle()),
+                                                    )
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Icon::new(file_icon)
+                                        .size(icon_sm())
+                                        .text_color(file_icon_color),
+                                )
+                                .when(row.is_dir, |el| {
+                                    el.child(
+                                        Icon::new(if row.is_git_repo {
+                                            LucideIcon::FolderGit2
+                                        } else if row.is_expanded {
+                                            LucideIcon::FolderOpen
+                                        } else {
+                                            LucideIcon::Folder
+                                        })
+                                        .size(icon_sm())
+                                        .text_color(if row.is_git_repo {
+                                            accent()
+                                        } else {
+                                            text_muted()
+                                        }),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(text_body())
+                                        .font_weight(if row.is_root {
+                                            gpui_kit::FontWeight::SEMIBOLD
+                                        } else if is_active_file {
+                                            gpui_kit::FontWeight::MEDIUM
+                                        } else {
+                                            gpui_kit::FontWeight::NORMAL
+                                        })
+                                        .text_color(name_color)
+                                        .truncate()
+                                        .child(SharedString::from(row.name)),
+                                )
+                                // Hover quick-create buttons on folder / workspace root rows
+                                .when(is_dir && is_hovered, |el| {
+                                    el.child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(1.))
+                                            .flex_shrink_0()
+                                            .child(
+                                                Button::new(("exp-row-newfile", ix))
+                                                    .ghost()
+                                                    .small()
+                                                    .tooltip("New File in Folder")
+                                                    .icon(LucideIcon::FilePlus)
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.start_fs_prompt(
+                                                            FsPromptState::NewFile {
+                                                                parent_dir: row_path_new_file.clone(),
+                                                            },
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new(("exp-row-newdir", ix))
+                                                    .ghost()
+                                                    .small()
+                                                    .tooltip("New Subfolder")
+                                                    .icon(LucideIcon::FolderPlus)
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.start_fs_prompt(
+                                                            FsPromptState::NewFolder {
+                                                                parent_dir: row_path_new_dir.clone(),
+                                                            },
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            ),
+                                    )
+                                })
+                                .when(is_dirty_dir && !is_hovered, |el| {
+                                    el.child(
+                                        div()
+                                            .w(px(6.))
+                                            .h(px(6.))
+                                            .mr_1()
+                                            .rounded(px(99.))
+                                            .flex_shrink_0()
+                                            .bg(warning()),
+                                    )
+                                })
+                                .when_some(git_status, |el, st| {
+                                    el.child(
+                                        div()
+                                            .w(px(14.))
+                                            .flex_shrink_0()
+                                            .text_right()
+                                            .text_size(text_badge())
+                                            .font_weight(gpui_kit::FontWeight::BOLD)
+                                            .text_color(git_status_color(st))
+                                            .child(git_status_letter(st)),
+                                    )
+                                })
+                                // Subtle branch label + dirty count badge on workspace root rows when not hovered
+                                .when(row.is_root && !is_hovered, |el| {
+                                    el.child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .flex_shrink_0()
+                                            .when_some(root_branch, |el2, br| {
+                                                el2.child(
+                                                    div()
+                                                        .max_w(px(64.))
+                                                        .text_size(text_badge())
+                                                        .text_color(text_muted())
+                                                        .truncate()
+                                                        .child(SharedString::from(br)),
+                                                )
+                                            })
+                                            .when(dirty_count > 0, |el2| {
+                                                el2.child(
+                                                    div()
+                                                        .min_w(px(20.))
+                                                        .px_1p5()
+                                                        .rounded(px(99.))
+                                                        .bg(bg_surface())
+                                                        .text_center()
+                                                        .text_size(text_badge())
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_color(warning())
+                                                        .child(dirty_count.to_string()),
+                                                )
+                                            }),
+                                    )
+                                })
+                        })),
+                    )
+                    .into_any_element()
+            })
             .into_any_element()
     }
 
@@ -699,6 +1209,14 @@ impl TylosAppView {
                 }
             }
             ContextMenuTarget::GitRepo { .. } => 155.0_f32,
+            ContextMenuTarget::GitFile { staged, .. } => {
+                if *staged {
+                    165.0_f32
+                } else {
+                    198.0_f32
+                }
+            }
+            ContextMenuTarget::EditorTab { .. } => 230.0_f32,
         };
         let left = f32::from(menu.position.x)
             .min((vp_w - menu_w - 8.0).max(8.0))
@@ -939,6 +1457,232 @@ impl TylosAppView {
                         this.set_notice("Copied repository path", false, cx);
                     }),
                 ));
+            }
+            ContextMenuTarget::GitFile {
+                repo_root,
+                rel_path,
+                staged,
+                untracked,
+            } => {
+                let staged = *staged;
+                let untracked = *untracked;
+                let r_diff = repo_root.clone();
+                let p_diff = rel_path.clone();
+                let r_open = repo_root.clone();
+                let p_open = rel_path.clone();
+                let r_stage = repo_root.clone();
+                let p_stage = rel_path.clone();
+                let r_disc = repo_root.clone();
+                let p_disc = rel_path.clone();
+                let p_copy = rel_path.clone();
+
+                items.push(context_menu_item(
+                    "ctx-gf-diff",
+                    LucideIcon::FileDiff,
+                    "Open Changes (Diff)",
+                    false,
+                    cx.listener(move |this, _, window, cx| {
+                        this.context_menu = None;
+                        this.open_diff_tab(
+                            r_diff.clone(),
+                            p_diff.clone(),
+                            staged,
+                            untracked,
+                            window,
+                            cx,
+                        );
+                    }),
+                ));
+                items.push(context_menu_item(
+                    "ctx-gf-open",
+                    LucideIcon::FileCode,
+                    "Open File",
+                    false,
+                    cx.listener(move |this, _, window, cx| {
+                        this.context_menu = None;
+                        this.open_file_in_tab(r_open.join(&p_open), None, window, cx);
+                    }),
+                ));
+                items.push(
+                    div()
+                        .my_1()
+                        .h(px(1.))
+                        .w_full()
+                        .bg(border_subtle())
+                        .into_any_element(),
+                );
+                items.push(context_menu_item(
+                    "ctx-gf-stage",
+                    if staged {
+                        LucideIcon::Minus
+                    } else {
+                        LucideIcon::Plus
+                    },
+                    if staged {
+                        "Unstage Changes"
+                    } else {
+                        "Stage Changes"
+                    },
+                    false,
+                    cx.listener(move |this, _, window, cx| {
+                        this.context_menu = None;
+                        this.git_hovered_file = None;
+                        this.stage_or_unstage_file(
+                            r_stage.clone(),
+                            p_stage.clone(),
+                            !staged,
+                            window,
+                            cx,
+                        );
+                    }),
+                ));
+                if !staged {
+                    items.push(context_menu_item(
+                        "ctx-gf-discard",
+                        LucideIcon::RotateCcw,
+                        if untracked {
+                            "Delete Untracked File..."
+                        } else {
+                            "Discard Changes..."
+                        },
+                        true,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.pending_confirm = Some(PendingConfirm::DiscardGitFile {
+                                repo_root: r_disc.clone(),
+                                rel_path: p_disc.clone(),
+                                is_untracked: untracked,
+                            });
+                            cx.notify();
+                        }),
+                    ));
+                }
+                items.push(
+                    div()
+                        .my_1()
+                        .h(px(1.))
+                        .w_full()
+                        .bg(border_subtle())
+                        .into_any_element(),
+                );
+                items.push(context_menu_item(
+                    "ctx-gf-copy",
+                    LucideIcon::Copy,
+                    "Copy Relative Path",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        cx.write_to_clipboard(ClipboardItem::new_string(p_copy.clone()));
+                        this.set_notice("Copied relative path", false, cx);
+                    }),
+                ));
+            }
+            ContextMenuTarget::EditorTab { tab_index } => {
+                let ix = *tab_index;
+                let tab_path = self.tabs.get(ix).and_then(|t| t.path().cloned());
+                let has_right = ix + 1 < self.tabs.len();
+                let has_others = self.tabs.len() > 1;
+
+                items.push(context_menu_item(
+                    "ctx-tab-close",
+                    LucideIcon::X,
+                    "Close",
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.request_close_tab(ix, crate::state::EditorPane::Primary, cx);
+                    }),
+                ));
+                if has_others {
+                    items.push(context_menu_item(
+                        "ctx-tab-close-others",
+                        LucideIcon::Layers,
+                        "Close Others",
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.close_other_tabs(ix, cx);
+                        }),
+                    ));
+                }
+                if has_right {
+                    items.push(context_menu_item(
+                        "ctx-tab-close-right",
+                        LucideIcon::ArrowRight,
+                        "Close Tabs to the Right",
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.close_tabs_to_right(ix, cx);
+                        }),
+                    ));
+                }
+                items.push(context_menu_item(
+                    "ctx-tab-close-clean",
+                    LucideIcon::Trash,
+                    "Close All Saved Tabs",
+                    false,
+                    cx.listener(|this, _, _, cx| {
+                        this.context_menu = None;
+                        this.close_all_clean_tabs(cx);
+                    }),
+                ));
+                if let Some(p) = tab_path {
+                    items.push(
+                        div()
+                            .my_1()
+                            .h(px(1.))
+                            .w_full()
+                            .bg(border_subtle())
+                            .into_any_element(),
+                    );
+                    let p_abs = p.clone();
+                    let p_rel = p.clone();
+                    let p_rev = p;
+                    items.push(context_menu_item(
+                        "ctx-tab-copy-abs",
+                        LucideIcon::Copy,
+                        "Copy Full Path",
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                p_abs.to_string_lossy().to_string(),
+                            ));
+                            this.set_notice("Copied full path", false, cx);
+                        }),
+                    ));
+                    items.push(context_menu_item(
+                        "ctx-tab-copy-rel",
+                        LucideIcon::FileText,
+                        "Copy Relative Path",
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            let rel = this.compute_relative_path(&p_rel);
+                            cx.write_to_clipboard(ClipboardItem::new_string(rel));
+                            this.set_notice("Copied relative path", false, cx);
+                        }),
+                    ));
+                    items.push(context_menu_item(
+                        "ctx-tab-reveal",
+                        LucideIcon::FolderOpen,
+                        "Reveal in Explorer",
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.active_panel = crate::state::SidebarPanel::Explorer;
+                            this.sidebar_visible = true;
+                            let mut cur = p_rev.parent();
+                            while let Some(d) = cur {
+                                this.expanded_dirs.insert(d.to_path_buf());
+                                cur = d.parent();
+                            }
+                            this.explorer_selected_path = Some(p_rev.clone());
+                            cx.notify();
+                        }),
+                    ));
+                }
             }
         }
 

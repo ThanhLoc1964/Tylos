@@ -141,24 +141,138 @@ pub fn file_mtime(path: &Path) -> Option<std::time::SystemTime> {
     fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
 
-/// Moves a file or folder to the OS Recycle Bin / Trash when supported,
-/// falling back to direct removal on unsupported platforms.
+/// Moves a file or folder to the OS Recycle Bin / Trash.
+///
+/// - Windows: `SHFileOperationW` (`FOF_ALLOWUNDO` → Recycle Bin).
+/// - macOS: moves into `~/.Trash` with collision-safe unique naming.
+/// - Linux / BSD: moves into XDG Trash (`$XDG_DATA_HOME/Trash` or `~/.local/share/Trash`)
+///   with a valid `.trashinfo` descriptor.
 pub fn move_to_trash(path: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         return windows_move_to_trash(path);
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        if path.is_dir() {
-            fs::remove_dir_all(path)
-                .with_context(|| format!("failed to remove directory {}", path.display()))?;
-        } else if path.exists() {
-            fs::remove_file(path)
-                .with_context(|| format!("failed to remove file {}", path.display()))?;
-        }
-        Ok(())
+        return macos_move_to_trash(path);
     }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        return xdg_move_to_trash(path);
+    }
+}
+
+#[cfg(not(windows))]
+fn unique_trash_destination(trash_files_dir: &Path, original_name: &str) -> std::path::PathBuf {
+    let base = trash_files_dir.join(original_name);
+    if !base.exists() {
+        return base;
+    }
+    let stem = Path::new(original_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(original_name);
+    let ext = Path::new(original_name)
+        .extension()
+        .and_then(|e| e.to_str());
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for seq in 1..1000u32 {
+        let candidate_name = match ext {
+            Some(e) => format!("{stem}_{stamp}_{seq}.{e}"),
+            None => format!("{stem}_{stamp}_{seq}"),
+        };
+        let candidate = trash_files_dir.join(candidate_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    trash_files_dir.join(format!("{original_name}_{stamp}"))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_move_to_trash(path: &Path) -> Result<()> {
+    if !path.exists() && fs::symlink_metadata(path).is_err() {
+        return Ok(());
+    }
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .context("HOME environment variable is not set; cannot locate ~/.Trash")?;
+    let trash_dir = home.join(".Trash");
+    fs::create_dir_all(&trash_dir)
+        .with_context(|| format!("failed to prepare Trash directory {}", trash_dir.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("trashed_item");
+    let dest = unique_trash_destination(&trash_dir, name);
+    fs::rename(path, &dest).with_context(|| {
+        format!(
+            "failed to move {} to macOS Trash ({}); refusing to permanently delete",
+            path.display(),
+            dest.display()
+        )
+    })?;
+    Ok(())
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn xdg_move_to_trash(path: &Path) -> Result<()> {
+    if !path.exists() && fs::symlink_metadata(path).is_err() {
+        return Ok(());
+    }
+    let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let trash_root = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .map(|h| h.join(".local").join("share"))
+        })
+        .context("cannot locate XDG Trash directory (HOME/XDG_DATA_HOME unset)")?
+        .join("Trash");
+    let files_dir = trash_root.join("files");
+    let info_dir = trash_root.join("info");
+    fs::create_dir_all(&files_dir)?;
+    fs::create_dir_all(&info_dir)?;
+
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("trashed_item");
+    let dest = unique_trash_destination(&files_dir, name);
+    let dest_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(name);
+
+    let encoded_path: String = abs
+        .to_string_lossy()
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    let info_path = info_dir.join(format!("{dest_name}.trashinfo"));
+    let info_body = format!("[Trash Info]\nPath={encoded_path}\nDeletionDate=1970-01-01T00:00:00\n");
+    fs::write(&info_path, info_body)
+        .with_context(|| format!("failed to write {}", info_path.display()))?;
+    if let Err(err) = fs::rename(path, &dest) {
+        let _ = fs::remove_file(&info_path);
+        bail!(
+            "failed to move {} to XDG Trash ({}): {err}; refusing to permanently delete",
+            path.display(),
+            dest.display()
+        );
+    }
+    Ok(())
 }
 
 #[cfg(windows)]

@@ -17,7 +17,7 @@ use tokio::sync::{Mutex, RwLock, broadcast, watch};
 use tylos_agent::{
     AgentEvent, AgentEventBus, AgentProfile, AgentRegistry, AgentSessionContext,
     AgentSessionHandle, AgentStatus, AgentTier, PermissionDecision, ToolCallStatus,
-    start_agent_session,
+    build_artifacts_and_plan_handoff_message, start_agent_session,
 };
 use tylos_git::{
     WorktreeDiffSummary, WorktreeSetupOptions, create_worktree, default_worktree_path,
@@ -1032,6 +1032,14 @@ impl AgentManager {
                     },
                 }
             }
+            DaemonRequest::CompactContext { task_id } => {
+                match self.compact_task_context(&task_id).await {
+                    Ok(summary) => DaemonResponse::Ok { message: summary },
+                    Err(err) => DaemonResponse::Error {
+                        message: format!("{err:#}"),
+                    },
+                }
+            }
             DaemonRequest::DeleteTask { task_id } => match self.delete_task(&task_id).await {
                 Ok(()) => DaemonResponse::Ok {
                     message: Some(format!("task '{task_id}' deleted")),
@@ -1254,7 +1262,7 @@ impl AgentManager {
     }
 
     async fn rewind_checkpoint(&self, task_id: &str, checkpoint_id: &str) -> Result<()> {
-        let (working_dir, tree_sha) = {
+        let (working_dir, tree_sha, cp_created, cp_label) = {
             let state = self.state.read().await;
             let (_, task) = state
                 .get_task(task_id)
@@ -1264,11 +1272,62 @@ impl AgentManager {
                 .iter()
                 .find(|c| c.id == checkpoint_id)
                 .ok_or_else(|| anyhow::anyhow!("unknown checkpoint '{checkpoint_id}'"))?;
-            (task.working_dir().to_path_buf(), cp.tree_sha.clone())
+            (
+                task.working_dir().to_path_buf(),
+                cp.tree_sha.clone(),
+                cp.created_at_unix,
+                cp.label.clone(),
+            )
         };
         tokio::task::spawn_blocking(move || tylos_git::restore_checkpoint(&working_dir, &tree_sha))
             .await
             .context("rewind_checkpoint panicked")??;
+
+        // Keep persisted chat history consistent with the rewound file state by trimming
+        // messages created after the checkpoint and recording a clear rewind marker.
+        let now = unix_secs();
+        let task_snap = {
+            let mut state = self.state.write().await;
+            if let Some(pid) = state.task_project_index.get(task_id).cloned() {
+                let pname = state
+                    .projects
+                    .get(&pid)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| pid.clone());
+                let live = self.sessions.read().await.get(task_id).map(|h| h.status());
+                state.stores.get_mut(&pid).and_then(|s| {
+                    s.find_task_mut(task_id).map(|t| {
+                        if let Some(thread) = t.threads.first_mut() {
+                            if cp_created > 0 {
+                                thread.messages.retain(|m| m.timestamp_unix <= cp_created);
+                            }
+                            thread.messages.push(PersistedMessage {
+                                id: format!("rewind-{now}"),
+                                role: PersistedMessageRole::System,
+                                content: format!(
+                                    "[Rewound workspace files and conversation history to checkpoint '{cp_label}']"
+                                ),
+                                thinking: None,
+                                tool_calls: Vec::new(),
+                                attachments: Vec::new(),
+                                timestamp_unix: now,
+                            });
+                            thread.updated_at_unix = now;
+                        }
+                        t.checkpoints.retain(|c| c.created_at_unix <= cp_created);
+                        t.updated_at_unix = now;
+                        (t.clone(), pname, live)
+                    })
+                })
+            } else {
+                None
+            }
+        };
+        if let Some((t, pname, live)) = task_snap {
+            self.persist_task_off_lock(t.clone()).await;
+            let ts = self.summarize_task(&t, &pname, live).await;
+            self.emit_daemon_event(DaemonEvent::task_updated(ts));
+        }
         Ok(())
     }
 
@@ -1622,6 +1681,8 @@ impl AgentManager {
             .and_then(|s| s.to_str())
             .map(String::from);
         ctx.mcp_servers = mcp_servers;
+        ctx.active_file = params.active_file.clone();
+        tylos_ai::set_default_reasoning_effort(&settings.reasoning_effort);
         ctx.model_override = params
             .model_id
             .clone()
@@ -1669,6 +1730,12 @@ impl AgentManager {
                 return Err(err);
             }
         };
+
+        if let Some(ref mode_id) = params.initial_mode
+            && !mode_id.trim().is_empty()
+        {
+            let _ = handle.set_mode(mode_id).await;
+        }
 
         let trimmed_prompt = params.prompt.trim().to_string();
         let start_attachments = params.attachments;
@@ -1987,7 +2054,14 @@ impl AgentManager {
         }
         ctx.initial_checkpoint_count = task.checkpoints.len();
         if let Some(last_thread) = task.threads.last() {
-            ctx.initial_history = last_thread.messages.clone();
+            let mut hydrated = Vec::with_capacity(last_thread.messages.len() + 1);
+            if let Some(handoff) =
+                build_artifacts_and_plan_handoff_message(&task.plan_steps, &task.artifacts, 12_000)
+            {
+                hydrated.push(handoff);
+            }
+            hydrated.extend(last_thread.messages.iter().cloned());
+            ctx.initial_history = hydrated;
             ctx.resume_session_id = last_thread.external_session_id.clone();
         }
         ctx.model_override = settings
@@ -2114,6 +2188,13 @@ impl AgentManager {
             handle.set_mode(mode_id).await?;
         }
         Ok(())
+    }
+
+    async fn compact_task_context(&self, task_id: &str) -> Result<Option<String>> {
+        let Some(handle) = self.sessions.read().await.get(task_id).cloned() else {
+            return Ok(None);
+        };
+        handle.compact_context().await
     }
 
     async fn delete_task(&self, task_id: &str) -> Result<()> {

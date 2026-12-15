@@ -3,6 +3,7 @@
 
 pub mod agent_store;
 pub mod hooks;
+pub mod os_runtime;
 pub mod rules;
 pub mod secrets;
 pub mod shell_integration;
@@ -17,9 +18,12 @@ pub use agent_store::{
     PersistedToolCall, PlanStep, PlanStepStatus, ProjectConfig, ProjectEntry, ProjectRegistry,
     ReviewAnnotation, ScheduledTaskRecord, TaskArtifact, TaskArtifactKind, TaskWorkspaceKind,
     TokenUsageSummary, VerificationSummary, WorktreeSetupSettings, attachments_dir,
-    common_workspace_ancestor,
+    common_workspace_ancestor, compute_next_schedule_run_unix, next_cron_match_unix,
 };
 pub use hooks::{HookExecutionResult, load_project_hooks, run_lifecycle_hooks};
+pub use os_runtime::{
+    is_keep_awake_active, query_disk_space_bytes, send_os_notification, set_keep_awake,
+};
 pub use rules::{
     ImportedProjectContextEntry, LoadedRuleFile, MAX_PROJECT_RULES_BYTES, ProjectRules,
     append_memory_entry, clear_project_imported_context, global_memory_path,
@@ -715,6 +719,75 @@ fn default_mono_font_family() -> String {
     }
 }
 
+/// Visual density preset for task cards in Mission Control / Agent Inbox (Orca-style).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskCardStyle {
+    #[default]
+    Classic,
+    Minimal,
+    PrFocused,
+}
+
+impl TaskCardStyle {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic",
+            Self::Minimal => "Minimal",
+            Self::PrFocused => "PR Focused",
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Classic => Self::Minimal,
+            Self::Minimal => Self::PrFocused,
+            Self::PrFocused => Self::Classic,
+        }
+    }
+}
+
+/// Git hosting forge kind for CI/CD Pipelines & MR/PR integration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GitForgeKind {
+    #[default]
+    GitLab,
+    GitHub,
+}
+
+impl GitForgeKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GitLab => "GitLab",
+            Self::GitHub => "GitHub",
+        }
+    }
+}
+
+/// Encrypted per-host Personal Access Token for GitLab (cloud/self-hosted) or GitHub CI/CD APIs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitForgeTokenEntry {
+    /// Lowercase hostname (with optional `:port`, e.g. `gitlab.com`, `git.vaa.edu.vn`, `github.com`).
+    pub host: String,
+    #[serde(default)]
+    pub kind: GitForgeKind,
+    /// DPAPI-encrypted (on Windows) Personal Access Token (`dpapi:...`).
+    pub token_secret: String,
+    /// Optional custom scheme (`https` by default; `http` supported for internal LAN GitLab).
+    #[serde(default)]
+    pub insecure_http: bool,
+}
+
+/// Reusable Git Sparse Checkout directory preset for monorepo worktrees.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SparseCheckoutPreset {
+    pub name: String,
+    pub repo_root: Option<String>,
+    pub directories: Vec<String>,
+}
+
 /// Persistent user preferences stored in `%APPDATA%\Tylos\settings.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -777,6 +850,42 @@ pub struct TylosSettings {
     pub reasoning_effort: String,
     #[serde(default)]
     pub update_manifest_url: String,
+    /// Automatically failover to another healthy account for the same provider when hitting rate limits.
+    #[serde(default = "default_true")]
+    pub auto_switch_accounts: bool,
+    /// Account IDs temporarily excluded from automatic rate-limit failover.
+    #[serde(default)]
+    pub paused_account_ids: Vec<String>,
+    /// Keep the OS awake while any AI agent turn is running.
+    #[serde(default = "default_true")]
+    pub keep_awake_while_agents_run: bool,
+    /// Show the optional status-bar Coding Pet companion reacting to agent states.
+    #[serde(default = "default_true")]
+    pub coding_pet_enabled: bool,
+    /// Sidebar / Inbox task card presentation preset (`classic`, `minimal`, `pr_focused`).
+    #[serde(default)]
+    pub task_card_style: TaskCardStyle,
+    #[serde(default = "default_true")]
+    pub task_card_show_branch: bool,
+    #[serde(default = "default_true")]
+    pub task_card_show_ports: bool,
+    #[serde(default = "default_true")]
+    pub task_card_show_pr: bool,
+    /// Reusable Git sparse-checkout directory presets for fast monorepo worktrees.
+    #[serde(default)]
+    pub sparse_checkout_presets: Vec<SparseCheckoutPreset>,
+    /// Dismissed contextual onboarding / feature tip IDs.
+    #[serde(default)]
+    pub dismissed_feature_tips: Vec<String>,
+    /// Optional local speech-to-text command (e.g. `whisper-cli -m ggml-base.bin -f {wav}`).
+    #[serde(default)]
+    pub voice_dictation_cmd: Option<String>,
+    /// Include Windows WSL distro histories (`\\wsl.localhost\<distro>`) during external history scan.
+    #[serde(default = "default_true")]
+    pub wsl_history_enabled: bool,
+    /// Encrypted per-host GitLab / GitHub Personal Access Tokens for native CI/CD Pipelines & MR/PR viewing.
+    #[serde(default)]
+    pub git_forge_tokens: Vec<GitForgeTokenEntry>,
 }
 
 fn default_true() -> bool {
@@ -825,6 +934,19 @@ impl Default for TylosSettings {
             notifications_enabled: true,
             reasoning_effort: default_reasoning_effort(),
             update_manifest_url: String::new(),
+            auto_switch_accounts: true,
+            paused_account_ids: Vec::new(),
+            keep_awake_while_agents_run: true,
+            coding_pet_enabled: true,
+            task_card_style: TaskCardStyle::Classic,
+            task_card_show_branch: true,
+            task_card_show_ports: true,
+            task_card_show_pr: true,
+            sparse_checkout_presets: Vec::new(),
+            dismissed_feature_tips: Vec::new(),
+            voice_dictation_cmd: None,
+            wsl_history_enabled: true,
+            git_forge_tokens: Vec::new(),
         }
     }
 }
@@ -885,6 +1007,61 @@ impl TylosSettings {
                 .map(String::as_str)
                 .filter(|s| !s.trim().is_empty())
         })
+    }
+
+    /// Resolves and decrypts the saved Git Forge PAT for `host` (case-insensitive).
+    pub fn git_forge_token_for_host(&self, host: &str) -> Option<(String, bool)> {
+        let needle = host.trim().to_ascii_lowercase();
+        let entry = self
+            .git_forge_tokens
+            .iter()
+            .find(|e| e.host.trim().to_ascii_lowercase() == needle)?;
+        let token = unprotect_secret_string(&entry.token_secret).ok()?;
+        let trimmed = token.trim().to_string();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some((trimmed, entry.insecure_http))
+        }
+    }
+
+    /// Saves or updates an encrypted Git Forge Personal Access Token for `host`.
+    pub fn upsert_git_forge_token(
+        &mut self,
+        host: &str,
+        kind: GitForgeKind,
+        plaintext_token: &str,
+        insecure_http: bool,
+    ) -> anyhow::Result<()> {
+        let norm_host = host.trim().to_ascii_lowercase();
+        if norm_host.is_empty() {
+            anyhow::bail!("Git host cannot be empty");
+        }
+        let encrypted = protect_secret_string(plaintext_token.trim())?;
+        if let Some(existing) = self
+            .git_forge_tokens
+            .iter_mut()
+            .find(|e| e.host.trim().to_ascii_lowercase() == norm_host)
+        {
+            existing.kind = kind;
+            existing.token_secret = encrypted;
+            existing.insecure_http = insecure_http;
+        } else {
+            self.git_forge_tokens.push(GitForgeTokenEntry {
+                host: norm_host,
+                kind,
+                token_secret: encrypted,
+                insecure_http,
+            });
+        }
+        Ok(())
+    }
+
+    /// Removes the saved Git Forge token for `host`.
+    pub fn remove_git_forge_token(&mut self, host: &str) {
+        let needle = host.trim().to_ascii_lowercase();
+        self.git_forge_tokens
+            .retain(|e| e.host.trim().to_ascii_lowercase() != needle);
     }
 
     /// Persists the preferred model for `profile_id` (stored under its provider key for built-in CLIs).

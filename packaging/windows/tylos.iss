@@ -3,7 +3,7 @@
 ; Supports CI version override via: ISCC.exe /DMyAppVersion=0.2.0 packaging\windows\tylos.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "0.2.0"
 #endif
 
 #define MyAppName "Tylos"

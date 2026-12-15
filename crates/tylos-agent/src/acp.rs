@@ -103,6 +103,7 @@ pub struct AcpSessionHandle {
     task_id: String,
     thread_id: String,
     session_id: String,
+    available_modes: Vec<String>,
     workspace_root: PathBuf,
     supports_image: bool,
     pending_first_turn_prefix: Arc<Mutex<Option<String>>>,
@@ -230,11 +231,13 @@ impl AcpSessionHandle {
         let status = Arc::new(AtomicU8::new(encode_status(AgentStatus::Idle)));
         let stopped = Arc::new(AtomicBool::new(false));
         let stop_notify = Arc::new(Notify::new());
+        let suppress_updates = Arc::new(AtomicBool::new(false));
 
         let mut handle = Self {
             task_id: ctx.task_id.clone(),
             thread_id: ctx.thread_id.clone(),
             session_id: String::new(),
+            available_modes: Vec::new(),
             workspace_root: ctx.workspace_root.clone(),
             supports_image: false,
             pending_first_turn_prefix: Arc::new(Mutex::new(None)),
@@ -280,6 +283,7 @@ impl AcpSessionHandle {
             let status_bg = Arc::clone(&status);
             let stopped_bg = Arc::clone(&stopped);
             let stop_notify_bg = Arc::clone(&stop_notify);
+            let suppress_updates_bg = Arc::clone(&suppress_updates);
 
             tokio::spawn(async move {
                 let mut reader = BufReader::new(child_stdout).lines();
@@ -318,7 +322,7 @@ impl AcpSessionHandle {
                             tokio::spawn(async move {
                                 handle_incoming_request(ctx_req, req_id, &method, params).await;
                             });
-                        } else {
+                        } else if !suppress_updates_bg.load(Ordering::SeqCst) {
                             let params = msg.get("params").cloned().unwrap_or(Value::Null);
                             handle_incoming_notification(
                                 &task_id,
@@ -489,8 +493,12 @@ impl AcpSessionHandle {
             .collect();
 
         // Attempt native ACP `session/load` when resuming a persisted conversation after restart.
+        // Suppress `session/update` notifications while `session/load` executes so adapters like
+        // `agy acp` that replay prior turns over `session/update` do not duplicate old history
+        // after the user's new prompt.
         let mut resumed_native = false;
         let mut session_id = String::new();
+        let mut available_modes: Vec<String> = Vec::new();
         if supports_load_session
             && let Some(prev_sid) = ctx
                 .resume_session_id
@@ -506,8 +514,9 @@ impl AcpSessionHandle {
             if supports_additional_dirs && !additional_dirs.is_empty() {
                 load_params["additionalDirectories"] = json!(additional_dirs);
             }
-            match tokio::time::timeout(
-                Duration::from_secs(20),
+            suppress_updates.store(true, Ordering::SeqCst);
+            let load_res = tokio::time::timeout(
+                Duration::from_secs(12),
                 send_rpc_request(
                     &stdin,
                     &next_id,
@@ -517,11 +526,13 @@ impl AcpSessionHandle {
                     load_params,
                 ),
             )
-            .await
-            {
-                Ok(Ok(_)) => {
+            .await;
+            suppress_updates.store(false, Ordering::SeqCst);
+            match load_res {
+                Ok(Ok(val)) => {
                     resumed_native = true;
                     session_id = prev_sid.to_string();
+                    available_modes = extract_available_mode_ids(&val);
                 }
                 Ok(Err(err)) => {
                     tracing::debug!(
@@ -594,6 +605,7 @@ impl AcpSessionHandle {
                 }
             };
 
+            available_modes = extract_available_mode_ids(&session_val);
             session_id = session_val
                 .get("sessionId")
                 .or_else(|| session_val.get("session_id"))
@@ -647,6 +659,7 @@ impl AcpSessionHandle {
         };
 
         handle.session_id = session_id;
+        handle.available_modes = available_modes;
         handle.supports_image = supports_image;
         *handle.pending_first_turn_prefix.lock().await = initial_prefix;
 
@@ -682,18 +695,15 @@ impl AcpSessionHandle {
             }
         }
 
-        ctx.event_bus
-            .set_status(
-                &handle.task_id,
-                &handle.thread_id,
-                AgentStatus::Idle,
-                Some(if resumed_native {
-                    "ACP session resumed".to_string()
-                } else {
-                    "ACP session initialized".to_string()
-                }),
-            )
-            .await;
+        // Note: intentionally do NOT broadcast `AgentStatus::Idle` here because callers immediately
+        // follow `spawn` with `send_prompt_with_attachments`; broadcasting `Idle` prematurely clears
+        // the chat spinner / lets double-submits race before the first turn even begins.
+        tracing::debug!(
+            task_id = %handle.task_id,
+            session_id = %handle.session_id,
+            resumed_native,
+            "ACP session ready"
+        );
 
         Ok(Arc::new(handle))
     }
@@ -707,15 +717,22 @@ impl AcpSessionHandle {
     }
 
     pub async fn set_mode(&self, mode_id: &str) -> Result<Value> {
-        send_rpc_request(
-            &self.stdin,
-            &self.next_id,
-            &self.pending_requests,
-            &self.stop_notify,
-            "session/set_mode",
-            json!({ "sessionId": self.session_id, "modeId": mode_id }),
+        let Some(effective_mode) = resolve_acp_mode_id(mode_id, &self.available_modes) else {
+            return Ok(Value::Null);
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            send_rpc_request(
+                &self.stdin,
+                &self.next_id,
+                &self.pending_requests,
+                &self.stop_notify,
+                "session/set_mode",
+                json!({ "sessionId": self.session_id, "modeId": effective_mode }),
+            ),
         )
         .await
+        .map_err(|_| anyhow::anyhow!("ACP session/set_mode timed out after 5s"))?
     }
 
     pub async fn set_model(&self, model_id: &str) -> Result<Value> {
@@ -995,6 +1012,63 @@ async fn stop_child_inner(
     }
     stop_notify.notify_waiters();
     Ok(was_stopped)
+}
+
+fn extract_available_mode_ids(session_val: &Value) -> Vec<String> {
+    session_val
+        .get("modes")
+        .and_then(|m| {
+            m.get("availableModes")
+                .or_else(|| m.get("available_modes"))
+                .and_then(Value::as_array)
+        })
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    item.get("id")
+                        .or_else(|| item.get("modeId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Maps Tylos's logical composer mode (`agent`, `plan`, `ask`) to a mode ID actually
+/// supported by the ACP server's `availableModes`. Returns `None` when the RPC should
+/// be skipped (e.g., `agy acp` rejects unknown `"agent"`/`"ask"` mode IDs and defaults
+/// to normal execution mode unless `"plan"` is requested).
+fn resolve_acp_mode_id(requested: &str, available_modes: &[String]) -> Option<String> {
+    let req = requested.trim();
+    if req.is_empty() {
+        return None;
+    }
+    if available_modes.is_empty() {
+        // Adapter didn't advertise available modes: skip no-op default `"agent"` RPC so
+        // adapters that don't implement `session/set_mode` never error/stall on startup.
+        return if req.eq_ignore_ascii_case("agent") {
+            None
+        } else {
+            Some(req.to_string())
+        };
+    }
+    if let Some(exact) = available_modes.iter().find(|m| m.eq_ignore_ascii_case(req)) {
+        return Some(exact.clone());
+    }
+    match req.to_ascii_lowercase().as_str() {
+        // Default coding mode: avoid overriding adapter's default unless an explicit alias exists.
+        "agent" => None,
+        // Read-only Q&A mode: only send if server advertises a matching read-only mode; otherwise
+        // rely on Tylos's `[ASK MODE]` prompt wrapper.
+        "ask" => available_modes
+            .iter()
+            .find(|m| m.eq_ignore_ascii_case("ask") || m.eq_ignore_ascii_case("read-only"))
+            .cloned(),
+        _ => None,
+    }
 }
 
 fn json_id_key(id: &Value) -> String {
@@ -2066,10 +2140,52 @@ mod tests {
                         "id": id,
                         "result": {
                             "protocolVersion": 1,
-                            "agentInfo": { "name": "MockACP", "version": "1.0.0" }
+                            "agentInfo": { "name": "MockACP", "version": "1.0.0" },
+                            "agentCapabilities": { "loadSession": true }
                         }
                     });
                     writeln!(out, "{resp}").unwrap();
+                    out.flush().unwrap();
+                }
+                "session/load" => {
+                    // Simulate adapters like `agy acp` that replay prior turns over `session/update`
+                    // before returning the `session/load` result.
+                    let sid = msg["params"]["sessionId"].as_str().unwrap_or("mock-sess-42");
+                    writeln!(
+                        out,
+                        "{}",
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": "STALE_REPLAYED_HISTORY" }
+                                }
+                            }
+                        })
+                    )
+                    .unwrap();
+                    writeln!(
+                        out,
+                        "{}",
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "sessionId": sid,
+                                "modes": {
+                                    "currentModeId": "default",
+                                    "availableModes": [
+                                        { "id": "default", "name": "Default" },
+                                        { "id": "plan", "name": "Plan" }
+                                    ]
+                                }
+                            }
+                        })
+                    )
+                    .unwrap();
                     out.flush().unwrap();
                 }
                 "session/new" => {
@@ -2507,5 +2623,94 @@ mod tests {
         assert!(recap.contains("[Assistant]: Found null check in login.ts"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolves_acp_mode_ids_safely_against_server_modes() {
+        let agy_modes = vec![
+            "default".to_string(),
+            "accept-edits".to_string(),
+            "auto".to_string(),
+            "plan".to_string(),
+        ];
+        // `agy acp` rejects `"agent"` and `"ask"` with -32602; both must be skipped cleanly.
+        assert_eq!(resolve_acp_mode_id("agent", &agy_modes), None);
+        assert_eq!(resolve_acp_mode_id("ask", &agy_modes), None);
+        assert_eq!(resolve_acp_mode_id("plan", &agy_modes), Some("plan".to_string()));
+        assert_eq!(resolve_acp_mode_id("PLAN", &agy_modes), Some("plan".to_string()));
+        // When server doesn't advertise modes, skip default `"agent"` no-op.
+        assert_eq!(resolve_acp_mode_id("agent", &[]), None);
+        assert_eq!(resolve_acp_mode_id("plan", &[]), Some("plan".to_string()));
+    }
+
+    #[tokio::test]
+    async fn acp_session_load_suppresses_replayed_history_updates() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let workspace = std::env::temp_dir().join(format!(
+            "tylos_acp_load_test_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&workspace).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let mut env = HashMap::new();
+        env.insert("TYLOS_MOCK_ACP_ROLE".to_string(), "server".to_string());
+        let profile = AgentProfile {
+            id: "mock-acp".to_string(),
+            name: "Mock ACP".to_string(),
+            tier: AgentTier::Acp,
+            command: Some(exe.to_string_lossy().into_owned()),
+            args: vec![
+                "--exact".to_string(),
+                "acp::tests::mock_acp_server_entry".to_string(),
+                "--nocapture".to_string(),
+            ],
+            env,
+            llm_config: None,
+            is_builtin: false,
+            available_hint: None,
+        };
+        let bus = AgentEventBus::new(64);
+        let mut rx = bus.subscribe();
+        let mut ctx = AgentSessionContext::new(
+            "task-load-1",
+            "thread-load-1",
+            workspace.clone(),
+            profile,
+            bus,
+        );
+        ctx.resume_session_id = Some("resumed-sid-99".to_string());
+        let handle = AcpAgentDriver::new().start_session(ctx).await.unwrap();
+        assert_eq!(handle.external_session_id().as_deref(), Some("resumed-sid-99"));
+        // Calling set_mode("agent") must be a fast no-op against `agy`-style availableModes.
+        handle.set_mode("agent").await.unwrap();
+
+        // Drain any immediate events — must NOT contain STALE_REPLAYED_HISTORY or premature Idle!
+        let mut saw_stale = false;
+        let mut saw_premature_idle = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                AgentEvent::MarkdownDelta { delta, .. } if delta.contains("STALE_REPLAYED_HISTORY") => {
+                    saw_stale = true;
+                }
+                AgentEvent::StatusChanged {
+                    status: AgentStatus::Idle,
+                    ..
+                } => {
+                    saw_premature_idle = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(!saw_stale, "replayed session/load notifications must be suppressed");
+        assert!(
+            !saw_premature_idle,
+            "spawn must not broadcast premature Idle status before first prompt"
+        );
+
+        handle.stop().await.unwrap();
+        let _ = fs::remove_dir_all(&workspace);
     }
 }

@@ -9,9 +9,36 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 use tylos_workspace::{AiProviderKindSetting, AiProviderProfileConfig};
+
+static ACTIVE_REASONING_EFFORT: OnceLock<RwLock<String>> = OnceLock::new();
+
+fn normalize_reasoning_effort(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low" => "low".to_string(),
+        "high" => "high".to_string(),
+        _ => "medium".to_string(),
+    }
+}
+
+/// Updates the process-wide default reasoning effort (`"low"`, `"medium"`, `"high"`)
+/// forwarded to OpenAI reasoning models and Anthropic extended thinking.
+pub fn set_default_reasoning_effort(effort: &str) {
+    let lock = ACTIVE_REASONING_EFFORT.get_or_init(|| RwLock::new("medium".to_string()));
+    if let Ok(mut guard) = lock.write() {
+        *guard = normalize_reasoning_effort(effort);
+    }
+}
+
+/// Returns the active normalized reasoning effort (`"low"`, `"medium"`, or `"high"`).
+pub fn default_reasoning_effort() -> String {
+    let lock = ACTIVE_REASONING_EFFORT.get_or_init(|| RwLock::new("medium".to_string()));
+    lock.read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| "medium".to_string())
+}
 
 /// Supported LLM provider backends for Tier 3 Native Built-in Agents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -776,9 +803,9 @@ fn build_openai_request_body(
             || lower_model.contains("/o3")
             || lower_model.contains("/o4")
             || lower_model.contains("/gpt-5");
-        if !is_reasoning_model
-            && let Some(temp) = config.temperature
-        {
+        if is_reasoning_model {
+            obj.insert("reasoning_effort".to_string(), json!(default_reasoning_effort()));
+        } else if let Some(temp) = config.temperature {
             obj.insert("temperature".to_string(), json!(temp));
         }
         if let Some(max_toks) = config.max_tokens {
@@ -1210,9 +1237,22 @@ fn build_anthropic_request_body(
         }
     }
 
+    let lower_model = config.model.to_ascii_lowercase();
+    let supports_thinking = lower_model.contains("claude-3-7")
+        || lower_model.contains("claude-3.7")
+        || lower_model.contains("claude-sonnet-4")
+        || lower_model.contains("claude-opus-4")
+        || lower_model.contains("claude-4");
+    let enable_thinking = supports_thinking && default_reasoning_effort() == "high";
+    let effective_max_tokens = if enable_thinking {
+        config.max_tokens.unwrap_or(8192).max(8192)
+    } else {
+        config.max_tokens.unwrap_or(4096)
+    };
+
     let mut body = json!({
         "model": config.model,
-        "max_tokens": config.max_tokens.unwrap_or(4096),
+        "max_tokens": effective_max_tokens,
         "messages": out_messages,
         "stream": true,
     });
@@ -1228,7 +1268,12 @@ fn build_anthropic_request_body(
                 }]),
             );
         }
-        if let Some(temp) = config.temperature {
+        if enable_thinking {
+            obj.insert(
+                "thinking".to_string(),
+                json!({ "type": "enabled", "budget_tokens": 4096 }),
+            );
+        } else if let Some(temp) = config.temperature {
             obj.insert("temperature".to_string(), json!(temp));
         }
         if !tools.is_empty() {

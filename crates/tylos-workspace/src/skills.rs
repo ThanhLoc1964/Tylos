@@ -48,6 +48,12 @@ pub fn discover_skills_with_global(
 
     if include_global && let Some(home) = dirs::home_dir() {
         roots.push((SkillScope::Global, home.join(".tylos").join("skills")));
+        roots.push((SkillScope::Global, home.join(".agents").join("skills")));
+        roots.push((SkillScope::Global, home.join(".claude").join("skills")));
+        roots.push((
+            SkillScope::Global,
+            home.join(".gemini").join("config").join("skills"),
+        ));
     }
 
     let mut seen = HashSet::new();

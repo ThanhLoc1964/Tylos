@@ -151,7 +151,7 @@ pub fn load_effective_rules(
         ));
     }
 
-    assemble_rules(candidates)
+    assemble_rules(project_root, active_subpath, candidates)
 }
 
 fn collect_dir_rules(
@@ -408,8 +408,100 @@ pub fn search_memories(project_root: &Path, query: &str) -> Vec<(String, String)
     hits
 }
 
-/// Strips optional YAML frontmatter from `.mdc`/`.md` rule files while preserving any `globs:` scope.
-fn normalize_rule_text(raw: &str) -> String {
+struct ParsedRuleText {
+    text: String,
+    globs: Option<String>,
+    always_apply: bool,
+}
+
+/// Glob matcher supporting `**` (any path segments), `*` (within segment), and `?` (single char).
+fn rule_glob_matches(pattern: &str, rel_path: &str) -> bool {
+    let pat = pattern
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .replace('\\', "/");
+    let pat = pat.strip_prefix("./").unwrap_or(&pat);
+    if pat.is_empty() {
+        return true;
+    }
+    let path = rel_path.replace('\\', "/");
+    let path = path.strip_prefix("./").unwrap_or(&path);
+
+    let p: Vec<char> = pat.to_ascii_lowercase().chars().collect();
+    let s: Vec<char> = path.to_ascii_lowercase().chars().collect();
+
+    fn go(p: &[char], s: &[char], pi: usize, si: usize) -> bool {
+        if pi == p.len() {
+            return si == s.len();
+        }
+        // `**` matches across `/` boundaries; optional following `/` can also match zero dirs.
+        if pi + 1 < p.len() && p[pi] == '*' && p[pi + 1] == '*' {
+            let mut next_pi = pi + 2;
+            while next_pi < p.len() && p[next_pi] == '*' {
+                next_pi += 1;
+            }
+            if next_pi < p.len() && p[next_pi] == '/' {
+                // `**/` matches zero directories OR one char + recurse
+                if go(p, s, next_pi + 1, si) {
+                    return true;
+                }
+            }
+            for k in si..=s.len() {
+                if go(p, s, next_pi, k) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if p[pi] == '*' {
+            // Single `*` matches zero or more non-'/' characters
+            let mut k = si;
+            loop {
+                if go(p, s, pi + 1, k) {
+                    return true;
+                }
+                if k >= s.len() || s[k] == '/' {
+                    break;
+                }
+                k += 1;
+            }
+            return false;
+        }
+        if si < s.len() && (p[pi] == '?' || p[pi] == s[si]) {
+            return go(p, s, pi + 1, si + 1);
+        }
+        false
+    }
+
+    if go(&p, &s, 0, 0) {
+        return true;
+    }
+    // Convenience: bare extension / filename patterns without `/` (like `*.rs`) match basename too.
+    if !pat.contains('/')
+        && let Some(file_name) = path.rsplit('/').next()
+    {
+        let f: Vec<char> = file_name.to_ascii_lowercase().chars().collect();
+        return go(&p, &f, 0, 0);
+    }
+    false
+}
+
+fn globs_match_active_file(globs_spec: &str, rel_path: &str) -> bool {
+    let cleaned = globs_spec.trim().trim_start_matches('[').trim_end_matches(']');
+    let patterns: Vec<&str> = cleaned
+        .split(|c| c == ',' || c == ';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if patterns.is_empty() {
+        return true;
+    }
+    patterns.iter().any(|pat| rule_glob_matches(pat, rel_path))
+}
+
+/// Strips optional YAML frontmatter from `.mdc`/`.md` rule files while preserving `globs:` & `alwaysApply:`.
+fn parse_rule_text(raw: &str) -> ParsedRuleText {
     let trimmed = raw.trim();
     if let Some(after_open) = trimmed.strip_prefix("---") {
         let after_nl = after_open
@@ -429,33 +521,58 @@ fn normalize_rule_text(raw: &str) -> String {
                 let fm = &rest[..fm_end];
                 let body = rest[body_start..].trim();
                 let mut globs_hint: Option<String> = None;
+                let mut always_apply = false;
                 for line in fm.lines() {
-                    if let Some((k, v)) = line.split_once(':')
-                        && k.trim().eq_ignore_ascii_case("globs")
-                    {
-                        let cleaned = v.trim().trim_matches('"').trim_matches('\'');
-                        if !cleaned.is_empty() {
-                            globs_hint = Some(cleaned.to_string());
+                    if let Some((k, v)) = line.split_once(':') {
+                        let key = k.trim();
+                        let val = v.trim().trim_matches('"').trim_matches('\'');
+                        if key.eq_ignore_ascii_case("globs") && !val.is_empty() {
+                            globs_hint = Some(val.to_string());
+                        } else if key.eq_ignore_ascii_case("alwaysApply") {
+                            always_apply = val.eq_ignore_ascii_case("true");
                         }
                     }
                 }
                 if body.is_empty() {
-                    return String::new();
+                    return ParsedRuleText {
+                        text: String::new(),
+                        globs: globs_hint,
+                        always_apply,
+                    };
                 }
-                return match globs_hint {
+                let text = match &globs_hint {
                     Some(g) => format!("[Applies to: {g}]\n{body}"),
                     None => body.to_string(),
+                };
+                return ParsedRuleText {
+                    text,
+                    globs: globs_hint,
+                    always_apply,
                 };
             }
         }
     }
-    trimmed.to_string()
+    ParsedRuleText {
+        text: trimmed.to_string(),
+        globs: None,
+        always_apply: false,
+    }
 }
 
-fn assemble_rules(candidates: Vec<(String, PathBuf)>) -> ProjectRules {
+fn assemble_rules(
+    project_root: &Path,
+    active_subpath: Option<&Path>,
+    candidates: Vec<(String, PathBuf)>,
+) -> ProjectRules {
     let mut files = Vec::new();
     let mut combined = String::new();
     let mut truncated = false;
+    let active_rel: Option<String> = active_subpath.map(|sub| {
+        sub.strip_prefix(project_root)
+            .unwrap_or(sub)
+            .to_string_lossy()
+            .replace('\\', "/")
+    });
 
     for (source_name, path) in candidates {
         if !path.is_file() {
@@ -465,8 +582,14 @@ fn assemble_rules(candidates: Vec<(String, PathBuf)>) -> ProjectRules {
             continue;
         };
         let raw_text = String::from_utf8_lossy(&raw_bytes);
-        let normalized = normalize_rule_text(&raw_text);
-        let trimmed = normalized.as_str();
+        let parsed = parse_rule_text(&raw_text);
+        if !parsed.always_apply
+            && let (Some(globs), Some(rel)) = (parsed.globs.as_deref(), active_rel.as_deref())
+            && !globs_match_active_file(globs, rel)
+        {
+            continue;
+        }
+        let trimmed = parsed.text.as_str();
         if trimmed.is_empty() {
             continue;
         }
@@ -693,6 +816,40 @@ mod tests {
         assert_eq!(after_rm.len(), 1);
         clear_project_imported_context(&base).unwrap();
         assert!(load_project_imported_context_entries(&base).is_empty());
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn mdc_glob_filtering_respects_active_file_and_always_apply() {
+        let base = temp_dir("mdc_globs");
+        let rules_dir = base.join(".cursor").join("rules");
+        fs::create_dir_all(&rules_dir).unwrap();
+        fs::write(
+            rules_dir.join("rust.mdc"),
+            "---\nglobs: **/*.rs\nalwaysApply: false\n---\nUse Result in Rust files.\n",
+        )
+        .unwrap();
+        fs::write(
+            rules_dir.join("frontend.mdc"),
+            "---\nglobs: web/**/*.tsx, web/**/*.ts\n---\nUse strict TypeScript.\n",
+        )
+        .unwrap();
+        fs::write(
+            rules_dir.join("global.mdc"),
+            "---\nglobs: **/*.py\nalwaysApply: true\n---\nAlways run CI checks.\n",
+        )
+        .unwrap();
+
+        let rs_rules = load_effective_rules(&base, Some(Path::new("crates/core/src/lib.rs")), false);
+        assert!(rs_rules.combined_system_prompt.contains("Use Result in Rust files."));
+        assert!(!rs_rules.combined_system_prompt.contains("Use strict TypeScript."));
+        assert!(rs_rules.combined_system_prompt.contains("Always run CI checks."));
+
+        let ts_rules = load_effective_rules(&base, Some(Path::new("web/src/App.tsx")), false);
+        assert!(!ts_rules.combined_system_prompt.contains("Use Result in Rust files."));
+        assert!(ts_rules.combined_system_prompt.contains("Use strict TypeScript."));
+        assert!(ts_rules.combined_system_prompt.contains("Always run CI checks."));
 
         let _ = fs::remove_dir_all(base);
     }
