@@ -431,14 +431,20 @@ fn format_terminal_display_labels(
     shell_name: &str,
     cwd: &Path,
 ) -> TerminalDisplayLabels {
-    let folder_name = cwd
-        .file_name()
-        .and_then(|n| n.to_str())
+    let raw_cwd = cwd.to_string_lossy();
+    let trimmed_cwd = raw_cwd.trim();
+    let folder_name = trimmed_cwd
+        .trim_end_matches(['\\', '/'])
+        .rsplit(['\\', '/'])
+        .next()
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| {
-            let s = cwd.to_string_lossy().trim().to_string();
-            if s.is_empty() { "shell".to_string() } else { s }
+            if trimmed_cwd.is_empty() {
+                "shell".to_string()
+            } else {
+                trimmed_cwd.to_string()
+            }
         });
 
     let raw_osc = osc_title.map(str::trim).filter(|s| !s.is_empty());
@@ -3007,5 +3013,11 @@ mod tests {
         let wsl = format_terminal_display_labels(None, "wsl.exe", cwd);
         assert_eq!(wsl.primary, "vaa-hr-be");
         assert_eq!(wsl.shell_tag, "WSL");
+
+        // POSIX paths & Unix shells format cleanly cross-platform.
+        let posix_cwd = Path::new("/Users/dev/vaa-hr-be");
+        let zsh = format_terminal_display_labels(Some("/bin/zsh"), "zsh", posix_cwd);
+        assert_eq!(zsh.primary, "vaa-hr-be");
+        assert_eq!(zsh.shell_tag, "zsh");
     }
 }
